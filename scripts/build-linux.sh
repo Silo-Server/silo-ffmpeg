@@ -41,7 +41,8 @@ if command -v file >/dev/null 2>&1; then
 fi
 
 TARBALL="${OUT_DIR}/silo-ffmpeg-${SILO_FFMPEG_VERSION}-linux-${ARCH}.tar.gz"
-tar -C "${OUT_DIR}/stage-${ARCH}/opt" -czf "$TARBALL" silo-ffmpeg
+tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
+    -C "${OUT_DIR}/stage-${ARCH}/opt" -cf - silo-ffmpeg | gzip -n > "$TARBALL"
 (cd "$OUT_DIR" && sha256sum "$(basename "$TARBALL")" > "$(basename "$TARBALL").sha256")
 rm -rf "${OUT_DIR}/stage-${ARCH}"
 echo "Packaged: $TARBALL"

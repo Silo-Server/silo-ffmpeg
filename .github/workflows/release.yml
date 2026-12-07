@@ -57,17 +57,17 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Create or update GitHub Release
+      - name: Create immutable GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Error: release ${TAG} already exists; published release tarballs are immutable because downstream Dockerfiles pin their SHA-256 digests. Bump SILO_FFMPEG_VERSION and tag a new release instead." >&2
+            exit 1
+          fi
           (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-          else
-            gh release create "$TAG" dist/* \
-              --title "silo-ffmpeg ${TAG}" \
-              --notes "Prebuilt Debian Trixie Linux amd64/arm64 binaries for Silo FFmpeg (${TAG})."
-          fi
+          gh release create "$TAG" dist/* \
+            --title "silo-ffmpeg ${TAG}" \
+            --notes "Prebuilt Debian Trixie Linux amd64/arm64 binaries for Silo FFmpeg (${TAG})."

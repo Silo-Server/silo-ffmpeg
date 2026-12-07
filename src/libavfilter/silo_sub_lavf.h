@@ -187,7 +187,7 @@ static inline int silo_sub_load_track_lavf(void *log_ctx,
         }
     }
 
-    ass_set_fonts(renderer, NULL, "sans-serif", ASS_FONTPROVIDER_AUTODETECT, NULL, 1);
+    ass_set_fonts(renderer, NULL, NULL, ASS_FONTPROVIDER_AUTODETECT, NULL, 1);
 
     dec = avcodec_find_decoder(st->codecpar->codec_id);
     if (!dec) {
