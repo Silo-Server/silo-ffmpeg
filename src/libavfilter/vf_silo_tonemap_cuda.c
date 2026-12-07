@@ -1,0 +1,937 @@
+/*
+ * Silo high-speed CUDA HDR-to-SDR tone-mapping and fused scaling filter.
+ *
+ * Uses the shared Silo unified color science core (silo_color.h/.c) with:
+ *   - Asynchronous on-GPU 3D LUT generation (zero CPU-GPU stalls)
+ *   - 32-bit Linear-Residual RGBA8 3D LUT (17-bit luma via R+A residual +
+ *     C-infinity algebraic-companded Cb/Cr) for high/fast presets at full
+ *     32-bit TMU throughput, plus full RGBA16F for quality=ultra
+ *   - 16-slot GPU 3D texture LRU cache + 32-entry pointer-pinned/content-hashed
+ *     metadata fast cache
+ *   - Vectorized 4x2 pixel-block P010->NV12 kernels with warp-shuffle neighbor
+ *     chroma, zero per-frame cuTexObjectCreate/Destroy, and optional fused scaling
+ *
+ * Copyright (c) 2026 Silo Contributors
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ */
+
+#include <float.h>
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#define SILO_CUDA_SYM(lib, sym) ((void *)GetProcAddress((HMODULE)(lib), (sym)))
+#else
+#include <dlfcn.h>
+#define SILO_CUDA_SYM(lib, sym) dlsym((lib), (sym))
+#endif
+
+#include "libavutil/avassert.h"
+#include "libavutil/buffer.h"
+#include "libavutil/common.h"
+#include "libavutil/cuda_check.h"
+#include "libavutil/hwcontext.h"
+#include "libavutil/hwcontext_cuda_internal.h"
+#include "libavutil/internal.h"
+#include "libavutil/mem.h"
+#include "libavutil/opt.h"
+#include "libavutil/pixdesc.h"
+
+#include "avfilter.h"
+#include "cuda/load_helper.h"
+#include "filters.h"
+#include "formats.h"
+#include "silo_color.h"
+#include "silo_ff_common.h"
+#include "video.h"
+
+#define SILO_LUT_CACHE_SLOTS 16
+#define SILO_RAW_CACHE_SLOTS 32
+
+#define SILO_FMT_P010    0
+#define SILO_FMT_P016    1
+#define SILO_FMT_NV12    2
+#define SILO_FMT_YUV420P 3
+
+#define DIV_UP(a, b) (((a) + (b) - 1) / (b))
+#define CHECK_CU(x)  FF_CUDA_CHECK_DL(ctx, s->hwctx->internal->cuda_dl, x)
+
+typedef unsigned long long CUsurfObject;
+typedef CUresult CUDAAPI tcuSurfObjectCreate(CUsurfObject *pSurfObject, const CUDA_RESOURCE_DESC *pResDesc);
+typedef CUresult CUDAAPI tcuSurfObjectDestroy(CUsurfObject surfObject);
+
+static const enum AVPixelFormat supported_in_formats[] = {
+    AV_PIX_FMT_P010,
+    AV_PIX_FMT_P016,
+    AV_PIX_FMT_NV12,
+    AV_PIX_FMT_YUV420P,
+};
+
+static const enum AVPixelFormat supported_out_formats[] = {
+    AV_PIX_FMT_NV12,
+    AV_PIX_FMT_YUV420P,
+};
+
+typedef struct SiloLutSlot {
+    int valid;
+    uint64_t hash;
+    uint64_t last_used;
+    int lut_n;
+    int is_u8res;
+    CUarray array3d;
+    CUtexObject tex3d;
+    CUsurfObject surf3d;
+    CUdeviceptr d_params;
+    float tex_scale[3];
+    float tex_offset[3];
+} SiloLutSlot;
+
+typedef struct SiloRawMetaEntry {
+    int valid;
+    uint64_t props_key;
+    AVBufferRef *pinned_buf[4];   /* mdcv, cll, dhp, dovi */
+    const uint8_t *pinned_data[4];
+    size_t pinned_size[4];
+    uint64_t content_lo;
+    uint64_t content_hi;
+    uint64_t lut_hash;
+    int slot_idx;
+} SiloRawMetaEntry;
+
+typedef struct SiloTonemapCUDAContext {
+    const AVClass *class;
+
+    SiloTonemapOptions opt;
+    char *format_str;
+
+    AVCUDADeviceContext *hwctx;
+    AVBufferRef *frames_ctx;
+
+    enum AVPixelFormat in_fmt;
+    enum AVPixelFormat out_fmt;
+    int in_fmt_id;
+    int out_fmt_id;
+    float in_inv_max;
+
+    int in_w, in_h;
+    int out_w, out_h;
+    int is_scaled;
+    int lut_n;
+    int use_u8res;
+
+    CUmodule cu_module;
+    CUfunction cu_func_lut_u8res;
+    CUfunction cu_func_lut_f16;
+    CUfunction cu_func_p010_u8res_bilerp;
+    CUfunction cu_func_p010_u8res_fast;
+    CUfunction cu_func_p010_f16_ultra;
+    CUfunction cu_func_generic_2x2;
+    CUfunction cu_func_scale_p010;
+    CUfunction cu_func_scale_generic;
+
+    tcuSurfObjectCreate  *cuSurfObjectCreate;
+    tcuSurfObjectDestroy *cuSurfObjectDestroy;
+
+    SiloColorState color_state;
+    SiloLutSlot lut_cache[SILO_LUT_CACHE_SLOTS];
+    uint64_t lru_clock;
+
+    SiloRawMetaEntry raw_cache[SILO_RAW_CACHE_SLOTS];
+    int raw_cache_next;
+    int last_raw_idx;
+} SiloTonemapCUDAContext;
+
+static int format_in_list(enum AVPixelFormat fmt, const enum AVPixelFormat *list, int count)
+{
+    for (int i = 0; i < count; i++)
+        if (list[i] == fmt)
+            return 1;
+    return 0;
+}
+
+static int pixfmt_to_silo_id(enum AVPixelFormat fmt)
+{
+    switch (fmt) {
+    case AV_PIX_FMT_P010:    return SILO_FMT_P010;
+    case AV_PIX_FMT_P016:    return SILO_FMT_P016;
+    case AV_PIX_FMT_NV12:    return SILO_FMT_NV12;
+    case AV_PIX_FMT_YUV420P: return SILO_FMT_YUV420P;
+    default:                 return -1;
+    }
+}
+
+static inline void hash_mix_u64(uint64_t *h0, uint64_t *h1, uint64_t v)
+{
+    *h0 ^= v;
+    *h0 *= 0x9E3779B97F4A7C15ULL;
+    *h0 ^= *h0 >> 30;
+    *h1 ^= v + 0xBF58476D1CE4E5B9ULL;
+    *h1 *= 0x94D049BB133111EBULL;
+    *h1 ^= *h1 >> 27;
+}
+
+static void hash_bytes_128(uint64_t *h0, uint64_t *h1, const uint8_t *p, size_t len)
+{
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t w;
+        memcpy(&w, p + i, sizeof(w));
+        hash_mix_u64(h0, h1, w);
+    }
+    if (i < len) {
+        uint64_t tail = 0;
+        memcpy(&tail, p + i, len - i);
+        hash_mix_u64(h0, h1, tail);
+    }
+}
+
+static inline void collect_hdr_side_data(const AVFrame *in, const SiloTonemapOptions *opt,
+                                         const AVFrameSideData *sds[4])
+{
+    sds[0] = sds[1] = sds[2] = sds[3] = NULL;
+    for (int i = 0; i < in->nb_side_data; i++) {
+        const AVFrameSideData *sd = in->side_data[i];
+        switch (sd->type) {
+        case AV_FRAME_DATA_MASTERING_DISPLAY_METADATA:
+            if (!sds[0]) sds[0] = sd;
+            break;
+        case AV_FRAME_DATA_CONTENT_LIGHT_LEVEL:
+            if (!sds[1]) sds[1] = sd;
+            break;
+        case AV_FRAME_DATA_DYNAMIC_HDR_PLUS:
+            if (opt->apply_hdr10p && !sds[2]) sds[2] = sd;
+            break;
+        case AV_FRAME_DATA_DOVI_METADATA:
+            if (opt->apply_dovi && !sds[3]) sds[3] = sd;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static inline int raw_entry_ptr_matches(const SiloRawMetaEntry *e, uint64_t props_key,
+                                        const AVFrameSideData *sds[4])
+{
+    if (!e->valid || e->props_key != props_key)
+        return 0;
+    for (int k = 0; k < 4; k++) {
+        const AVFrameSideData *sd = sds[k];
+        if (!sd) {
+            if (e->pinned_data[k] != NULL)
+                return 0;
+        } else {
+            if (!e->pinned_buf[k] || !sd->buf ||
+                e->pinned_buf[k]->buffer != sd->buf->buffer ||
+                e->pinned_data[k] != sd->data ||
+                e->pinned_size[k] != sd->size)
+                return 0;
+        }
+    }
+    return 1;
+}
+
+static void compute_content_hash(uint64_t props_key, const AVFrameSideData *sds[4],
+                                 uint64_t *out_lo, uint64_t *out_hi)
+{
+    uint64_t h0 = 0x243F6A8885A308D3ULL;
+    uint64_t h1 = 0x13198A2E03707344ULL;
+    hash_mix_u64(&h0, &h1, props_key);
+    for (int k = 0; k < 4; k++) {
+        if (sds[k] && sds[k]->size > 0) {
+            hash_mix_u64(&h0, &h1, ((uint64_t)(k + 1) << 56) | sds[k]->size);
+            hash_bytes_128(&h0, &h1, sds[k]->data, sds[k]->size);
+        }
+    }
+    *out_lo = h0;
+    *out_hi = h1;
+}
+
+static void clear_raw_entry(SiloRawMetaEntry *e)
+{
+    for (int k = 0; k < 4; k++) {
+        av_buffer_unref(&e->pinned_buf[k]);
+        e->pinned_data[k] = NULL;
+        e->pinned_size[k] = 0;
+    }
+    e->valid = 0;
+}
+
+static void destroy_lut_slot(AVFilterContext *ctx, SiloLutSlot *slot)
+{
+    SiloTonemapCUDAContext *s = ctx->priv;
+    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
+
+    if (slot->tex3d) {
+        CHECK_CU(cu->cuTexObjectDestroy(slot->tex3d));
+        slot->tex3d = 0;
+    }
+    if (slot->surf3d && s->cuSurfObjectDestroy) {
+        CHECK_CU(s->cuSurfObjectDestroy(slot->surf3d));
+        slot->surf3d = 0;
+    }
+    if (slot->array3d) {
+        CHECK_CU(cu->cuArrayDestroy(slot->array3d));
+        slot->array3d = 0;
+    }
+    if (slot->d_params) {
+        CHECK_CU(cu->cuMemFree(slot->d_params));
+        slot->d_params = 0;
+    }
+    slot->valid = 0;
+    slot->hash = 0;
+    slot->lut_n = 0;
+}
+
+static int ensure_lut_slot_storage(AVFilterContext *ctx, SiloLutSlot *slot, int lut_n, int is_u8res)
+{
+    SiloTonemapCUDAContext *s = ctx->priv;
+    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
+    int ret;
+
+    if (slot->array3d && slot->lut_n == lut_n && slot->is_u8res == is_u8res &&
+        slot->tex3d && slot->surf3d && slot->d_params)
+        return 0;
+
+    destroy_lut_slot(ctx, slot);
+
+    CUDA_ARRAY3D_DESCRIPTOR adesc;
+    memset(&adesc, 0, sizeof(adesc));
+    adesc.Width       = lut_n;
+    adesc.Height      = lut_n;
+    adesc.Depth       = lut_n;
+    adesc.Format      = is_u8res ? CU_AD_FORMAT_UNSIGNED_INT8 : CU_AD_FORMAT_HALF;
+    adesc.NumChannels = 4;
+    adesc.Flags       = CUDA_ARRAY3D_SURFACE_LDST;
+
+    ret = CHECK_CU(cu->cuArray3DCreate(&slot->array3d, &adesc));
+    if (ret < 0)
+        goto fail;
+
+    CUDA_RESOURCE_DESC rdesc;
+    memset(&rdesc, 0, sizeof(rdesc));
+    rdesc.resType = CU_RESOURCE_TYPE_ARRAY;
+    rdesc.res.array.hArray = slot->array3d;
+
+    ret = CHECK_CU(s->cuSurfObjectCreate(&slot->surf3d, &rdesc));
+    if (ret < 0)
+        goto fail;
+
+    CUDA_TEXTURE_DESC tdesc;
+    memset(&tdesc, 0, sizeof(tdesc));
+    tdesc.addressMode[0] = CU_TR_ADDRESS_MODE_CLAMP;
+    tdesc.addressMode[1] = CU_TR_ADDRESS_MODE_CLAMP;
+    tdesc.addressMode[2] = CU_TR_ADDRESS_MODE_CLAMP;
+    tdesc.filterMode     = CU_TR_FILTER_MODE_LINEAR;
+    tdesc.flags          = 2; /* CU_TRSF_NORMALIZED_COORDINATES */
+
+    ret = CHECK_CU(cu->cuTexObjectCreate(&slot->tex3d, &rdesc, &tdesc, NULL));
+    if (ret < 0)
+        goto fail;
+
+    ret = CHECK_CU(cu->cuMemAlloc(&slot->d_params, sizeof(SiloColorResolved)));
+    if (ret < 0)
+        goto fail;
+
+    slot->lut_n = lut_n;
+    slot->is_u8res = is_u8res;
+    return 0;
+
+fail:
+    destroy_lut_slot(ctx, slot);
+    return ret;
+}
+
+static av_cold int init(AVFilterContext *ctx)
+{
+    SiloTonemapCUDAContext *s = ctx->priv;
+    int ret;
+
+    ret = silo_ff_validate_options(ctx, &s->opt);
+    if (ret < 0)
+        return ret;
+
+    if (!s->format_str || !strcmp(s->format_str, "nv12") || !strcmp(s->format_str, "same")) {
+        s->out_fmt = AV_PIX_FMT_NV12;
+    } else {
+        s->out_fmt = av_get_pix_fmt(s->format_str);
+        if (!format_in_list(s->out_fmt, supported_out_formats, FF_ARRAY_ELEMS(supported_out_formats))) {
+            av_log(ctx, AV_LOG_ERROR, "Unsupported output pixel format: %s (expected nv12 or yuv420p)\n",
+                   s->format_str);
+            return AVERROR(EINVAL);
+        }
+    }
+
+    silo_color_state_init(&s->color_state);
+    s->last_raw_idx = -1;
+    return 0;
+}
+
+static av_cold void uninit(AVFilterContext *ctx)
+{
+    SiloTonemapCUDAContext *s = ctx->priv;
+
+    for (int i = 0; i < SILO_RAW_CACHE_SLOTS; i++)
+        clear_raw_entry(&s->raw_cache[i]);
+
+    if (s->hwctx) {
+        CudaFunctions *cu = s->hwctx->internal->cuda_dl;
+        CUcontext dummy;
+        if (CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx)) >= 0) {
+            for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++)
+                destroy_lut_slot(ctx, &s->lut_cache[i]);
+            if (s->cu_module) {
+                CHECK_CU(cu->cuModuleUnload(s->cu_module));
+                s->cu_module = NULL;
+            }
+            CHECK_CU(cu->cuCtxPopCurrent(&dummy));
+        }
+    }
+
+    av_buffer_unref(&s->frames_ctx);
+}
+
+static av_cold int config_props(AVFilterLink *outlink)
+{
+    AVFilterContext *ctx = outlink->src;
+    AVFilterLink *inlink = ctx->inputs[0];
+    FilterLink *inl  = ff_filter_link(inlink);
+    FilterLink *outl = ff_filter_link(outlink);
+    SiloTonemapCUDAContext *s = ctx->priv;
+    AVHWFramesContext *in_frames_ctx;
+    AVHWFramesContext *out_frames_ctx;
+    CudaFunctions *cu;
+    CUcontext dummy;
+    int ret;
+
+    extern const unsigned char ff_silo_tonemap_ptx_data[];
+    extern const unsigned int  ff_silo_tonemap_ptx_len;
+
+    if (!inl->hw_frames_ctx) {
+        av_log(ctx, AV_LOG_ERROR, "No CUDA hardware frames context provided on input\n");
+        return AVERROR(EINVAL);
+    }
+
+    in_frames_ctx = (AVHWFramesContext *)inl->hw_frames_ctx->data;
+    s->in_fmt = in_frames_ctx->sw_format;
+    if (!format_in_list(s->in_fmt, supported_in_formats, FF_ARRAY_ELEMS(supported_in_formats))) {
+        av_log(ctx, AV_LOG_ERROR, "Unsupported input sw format: %s\n",
+               av_get_pix_fmt_name(s->in_fmt));
+        return AVERROR(ENOSYS);
+    }
+
+    s->in_fmt_id  = pixfmt_to_silo_id(s->in_fmt);
+    s->out_fmt_id = pixfmt_to_silo_id(s->out_fmt);
+    if (s->in_fmt == AV_PIX_FMT_P010)
+        s->in_inv_max = 1.0f / 1023.0f;
+    else if (s->in_fmt == AV_PIX_FMT_P016)
+        s->in_inv_max = 1.0f / 65535.0f;
+    else
+        s->in_inv_max = 1.0f / 255.0f;
+
+    s->in_w = inlink->w;
+    s->in_h = inlink->h;
+    ret = silo_ff_resolve_scale_dims(s->in_w, s->in_h, s->opt.out_w, s->opt.out_h, &s->out_w, &s->out_h);
+    if (ret < 0) {
+        av_log(ctx, AV_LOG_ERROR, "Invalid scale dimensions w=%d h=%d for input %dx%d\n",
+               s->opt.out_w, s->opt.out_h, s->in_w, s->in_h);
+        return ret;
+    }
+    s->is_scaled = (s->out_w != s->in_w || s->out_h != s->in_h);
+
+    outlink->w = s->out_w;
+    outlink->h = s->out_h;
+    if (s->is_scaled && inlink->sample_aspect_ratio.num) {
+        outlink->sample_aspect_ratio = av_mul_q(
+            (AVRational){ s->out_h * s->in_w, s->out_w * s->in_h },
+            inlink->sample_aspect_ratio);
+    } else {
+        outlink->sample_aspect_ratio = inlink->sample_aspect_ratio;
+    }
+
+    if (s->opt.lut_size > 0) {
+        s->lut_n = av_clip(s->opt.lut_size, 17, 65);
+    } else {
+        s->lut_n = (s->opt.quality == SILO_QUALITY_FAST) ? 49 : 65;
+    }
+    s->use_u8res = (s->opt.quality != SILO_QUALITY_ULTRA) ? 1 : 0;
+
+    av_buffer_unref(&s->frames_ctx);
+    s->frames_ctx = av_hwframe_ctx_alloc(in_frames_ctx->device_ref);
+    if (!s->frames_ctx)
+        return AVERROR(ENOMEM);
+
+    out_frames_ctx = (AVHWFramesContext *)s->frames_ctx->data;
+    out_frames_ctx->format    = AV_PIX_FMT_CUDA;
+    out_frames_ctx->sw_format = s->out_fmt;
+    out_frames_ctx->width     = FFALIGN(s->out_w, 32);
+    out_frames_ctx->height    = FFALIGN(s->out_h, 32);
+
+    ret = av_hwframe_ctx_init(s->frames_ctx);
+    if (ret < 0)
+        return ret;
+
+    av_buffer_unref(&outl->hw_frames_ctx);
+    outl->hw_frames_ctx = av_buffer_ref(s->frames_ctx);
+    if (!outl->hw_frames_ctx)
+        return AVERROR(ENOMEM);
+
+    s->hwctx = in_frames_ctx->device_ctx->hwctx;
+    cu = s->hwctx->internal->cuda_dl;
+
+    s->cuSurfObjectCreate  = (tcuSurfObjectCreate *)SILO_CUDA_SYM(cu->lib, "cuSurfObjectCreate");
+    s->cuSurfObjectDestroy = (tcuSurfObjectDestroy *)SILO_CUDA_SYM(cu->lib, "cuSurfObjectDestroy");
+    if (!s->cuSurfObjectCreate || !s->cuSurfObjectDestroy) {
+        av_log(ctx, AV_LOG_ERROR, "CUDA driver missing cuSurfObjectCreate/Destroy\n");
+        return AVERROR(ENOSYS);
+    }
+
+    ret = CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
+    if (ret < 0)
+        return ret;
+
+    if (!s->cu_module) {
+        ret = ff_cuda_load_module(ctx, s->hwctx, &s->cu_module,
+                                  ff_silo_tonemap_ptx_data, ff_silo_tonemap_ptx_len);
+        if (ret < 0)
+            goto fail_pop;
+    }
+
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_lut_u8res, s->cu_module, "silo_lut_gen_u8res"));
+    if (ret < 0) goto fail_pop;
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_lut_f16, s->cu_module, "silo_lut_gen_f16"));
+    if (ret < 0) goto fail_pop;
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_p010_u8res_bilerp, s->cu_module, "silo_tonemap_p010_nv12_4x2_u8res_bilerp"));
+    if (ret < 0) goto fail_pop;
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_p010_u8res_fast, s->cu_module, "silo_tonemap_p010_nv12_4x2_u8res_fast"));
+    if (ret < 0) goto fail_pop;
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_p010_f16_ultra, s->cu_module, "silo_tonemap_p010_nv12_4x2_f16_ultra"));
+    if (ret < 0) goto fail_pop;
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_generic_2x2, s->cu_module, "silo_tonemap_generic_2x2"));
+    if (ret < 0) goto fail_pop;
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_scale_p010, s->cu_module, "silo_tonemap_scale_p010_nv12"));
+    if (ret < 0) goto fail_pop;
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_scale_generic, s->cu_module, "silo_tonemap_scale_generic"));
+    if (ret < 0) goto fail_pop;
+
+    CHECK_CU(cu->cuCtxPopCurrent(&dummy));
+
+    av_frame_side_data_remove(&outlink->side_data, &outlink->nb_side_data,
+                              AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+    av_frame_side_data_remove(&outlink->side_data, &outlink->nb_side_data,
+                              AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+    av_frame_side_data_remove(&outlink->side_data, &outlink->nb_side_data,
+                              AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
+    av_frame_side_data_remove(&outlink->side_data, &outlink->nb_side_data,
+                              AV_FRAME_DATA_DOVI_METADATA);
+    av_frame_side_data_remove(&outlink->side_data, &outlink->nb_side_data,
+                              AV_FRAME_DATA_DOVI_RPU_BUFFER);
+
+    return 0;
+
+fail_pop:
+    CHECK_CU(cu->cuCtxPopCurrent(&dummy));
+    return ret;
+}
+
+static int acquire_lut_slot(AVFilterContext *ctx, const AVFrame *in, int *out_slot_idx)
+{
+    SiloTonemapCUDAContext *s = ctx->priv;
+    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
+
+    uint64_t props_key = ((uint64_t)(uint32_t)in->color_trc)
+                       | ((uint64_t)(uint32_t)in->color_primaries << 16)
+                       | ((uint64_t)(uint32_t)in->colorspace << 32)
+                       | ((uint64_t)(uint32_t)in->color_range << 48);
+
+    const AVFrameSideData *sds[4];
+    collect_hdr_side_data(in, &s->opt, sds);
+
+    /* Fast path 1: O(1) pinned AVBuffer pointer identity on last-used entry */
+    if (s->last_raw_idx >= 0) {
+        const SiloRawMetaEntry *e = &s->raw_cache[s->last_raw_idx];
+        if (raw_entry_ptr_matches(e, props_key, sds)) {
+            SiloLutSlot *slot = &s->lut_cache[e->slot_idx];
+            if (slot->valid && slot->hash == e->lut_hash) {
+                slot->last_used = ++s->lru_clock;
+                *out_slot_idx = e->slot_idx;
+                return 0;
+            }
+        }
+    }
+
+    /* Fast path 2: scan 32-entry pointer-pinned cache */
+    for (int i = 0; i < SILO_RAW_CACHE_SLOTS; i++) {
+        const SiloRawMetaEntry *e = &s->raw_cache[i];
+        if (raw_entry_ptr_matches(e, props_key, sds)) {
+            SiloLutSlot *slot = &s->lut_cache[e->slot_idx];
+            if (slot->valid && slot->hash == e->lut_hash) {
+                slot->last_used = ++s->lru_clock;
+                s->last_raw_idx = i;
+                *out_slot_idx = e->slot_idx;
+                return 0;
+            }
+        }
+    }
+
+    /* Fast path 3: 128-bit content hash for freshly allocated identical metadata */
+    uint64_t c_lo, c_hi;
+    compute_content_hash(props_key, sds, &c_lo, &c_hi);
+    for (int i = 0; i < SILO_RAW_CACHE_SLOTS; i++) {
+        const SiloRawMetaEntry *e = &s->raw_cache[i];
+        if (e->valid && e->content_lo == c_lo && e->content_hi == c_hi) {
+            SiloLutSlot *slot = &s->lut_cache[e->slot_idx];
+            if (slot->valid && slot->hash == e->lut_hash) {
+                slot->last_used = ++s->lru_clock;
+                s->last_raw_idx = i;
+                *out_slot_idx = e->slot_idx;
+                return 0;
+            }
+        }
+    }
+
+    /* Slow path: resolve color science and lookup / build GPU 3D LUT */
+    SiloFrameColorDesc desc;
+    SiloColorResolved resolved;
+    silo_ff_extract_frame_color_desc(in, s->in_fmt, &s->opt, &desc);
+    silo_color_resolve(&s->color_state, &desc, &resolved);
+
+    int slot_idx = -1;
+    for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++) {
+        if (s->lut_cache[i].valid && s->lut_cache[i].hash == resolved.hash) {
+            slot_idx = i;
+            break;
+        }
+    }
+
+    if (slot_idx < 0) {
+        uint64_t oldest = UINT64_MAX;
+        slot_idx = 0;
+        for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++) {
+            if (!s->lut_cache[i].valid) {
+                slot_idx = i;
+                break;
+            }
+            if (s->lut_cache[i].last_used < oldest) {
+                oldest = s->lut_cache[i].last_used;
+                slot_idx = i;
+            }
+        }
+
+        SiloLutSlot *slot = &s->lut_cache[slot_idx];
+        int ret = ensure_lut_slot_storage(ctx, slot, s->lut_n, s->use_u8res);
+        if (ret < 0)
+            return ret;
+
+        ret = CHECK_CU(cu->cuMemcpyHtoDAsync(slot->d_params, &resolved, sizeof(resolved),
+                                             s->hwctx->stream));
+        if (ret < 0)
+            return ret;
+
+        int lut_n = s->lut_n;
+        void *gen_args[] = { &slot->surf3d, &slot->d_params, &lut_n };
+        CUfunction gen_fn = s->use_u8res ? s->cu_func_lut_u8res : s->cu_func_lut_f16;
+        ret = CHECK_CU(cu->cuLaunchKernel(gen_fn,
+                                          DIV_UP(lut_n, 8), DIV_UP(lut_n, 8), DIV_UP(lut_n, 4),
+                                          8, 8, 4,
+                                          0, s->hwctx->stream, gen_args, NULL));
+        if (ret < 0)
+            return ret;
+
+        float n_scale  = (float)(lut_n - 1) / (float)lut_n;
+        float n_offset = 0.5f / (float)lut_n;
+        for (int c = 0; c < 3; c++) {
+            slot->tex_scale[c]  = s->in_inv_max * resolved.lut_scale[c] * n_scale;
+            slot->tex_offset[c] = resolved.lut_offset[c] * n_scale + n_offset;
+        }
+        slot->hash  = resolved.hash;
+        slot->valid = 1;
+    }
+
+    s->lut_cache[slot_idx].last_used = ++s->lru_clock;
+
+    int raw_idx = s->raw_cache_next;
+    s->raw_cache_next = (s->raw_cache_next + 1) % SILO_RAW_CACHE_SLOTS;
+    SiloRawMetaEntry *entry = &s->raw_cache[raw_idx];
+    clear_raw_entry(entry);
+    entry->valid      = 1;
+    entry->props_key  = props_key;
+    entry->content_lo = c_lo;
+    entry->content_hi = c_hi;
+    entry->lut_hash   = resolved.hash;
+    entry->slot_idx   = slot_idx;
+    for (int k = 0; k < 4; k++) {
+        if (sds[k] && sds[k]->buf) {
+            entry->pinned_buf[k]  = av_buffer_ref(sds[k]->buf);
+            entry->pinned_data[k] = sds[k]->data;
+            entry->pinned_size[k] = sds[k]->size;
+        }
+    }
+    s->last_raw_idx = raw_idx;
+
+    *out_slot_idx = slot_idx;
+    return 0;
+}
+
+static inline void strip_hdr_side_data_fast(AVFrame *f)
+{
+    for (int i = f->nb_side_data - 1; i >= 0; i--) {
+        enum AVFrameSideDataType t = f->side_data[i]->type;
+        if (t == AV_FRAME_DATA_MASTERING_DISPLAY_METADATA ||
+            t == AV_FRAME_DATA_CONTENT_LIGHT_LEVEL ||
+            t == AV_FRAME_DATA_DYNAMIC_HDR_PLUS ||
+            t == AV_FRAME_DATA_DOVI_METADATA ||
+            t == AV_FRAME_DATA_DOVI_RPU_BUFFER) {
+            av_buffer_unref(&f->side_data[i]->buf);
+            av_dict_free(&f->side_data[i]->metadata);
+            av_freep(&f->side_data[i]);
+            f->nb_side_data--;
+            if (i < f->nb_side_data)
+                f->side_data[i] = f->side_data[f->nb_side_data];
+        }
+    }
+}
+
+static int filter_frame(AVFilterLink *inlink, AVFrame *in)
+{
+    AVFilterContext *ctx     = inlink->dst;
+    AVFilterLink    *outlink = ctx->outputs[0];
+    SiloTonemapCUDAContext *s = ctx->priv;
+    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
+    AVFrame *out = NULL;
+    CUcontext dummy;
+    int pushed = 0;
+    int slot_idx = 0;
+    int ret;
+
+    out = av_frame_alloc();
+    if (!out) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+
+    ret = av_hwframe_get_buffer(s->frames_ctx, out, 0);
+    if (ret < 0)
+        goto fail;
+
+    ret = CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
+    if (ret < 0)
+        goto fail;
+    pushed = 1;
+
+    ret = acquire_lut_slot(ctx, in, &slot_idx);
+    if (ret < 0)
+        goto fail;
+
+    /* Strip HDR side data on `in` before copy_props to avoid needless alloc/ref/free on `out` */
+    if (in->nb_side_data > 0)
+        strip_hdr_side_data_fast(in);
+
+    ret = av_frame_copy_props(out, in);
+    if (ret < 0)
+        goto fail;
+
+    out->width  = s->out_w;
+    out->height = s->out_h;
+    if (s->is_scaled) {
+        out->sample_aspect_ratio = outlink->sample_aspect_ratio;
+        out->crop_top = out->crop_bottom = out->crop_left = out->crop_right = 0;
+    }
+    out->color_trc       = (enum AVColorTransferCharacteristic)(s->opt.transfer >= 0 ? s->opt.transfer : AVCOL_TRC_BT709);
+    out->colorspace      = (enum AVColorSpace)(s->opt.matrix >= 0 ? s->opt.matrix : AVCOL_SPC_BT709);
+    out->color_primaries = (enum AVColorPrimaries)(s->opt.primaries >= 0 ? s->opt.primaries : AVCOL_PRI_BT709);
+    out->color_range     = (enum AVColorRange)(s->opt.range >= 0 ? s->opt.range : AVCOL_RANGE_MPEG);
+
+    {
+        const SiloLutSlot *slot = &s->lut_cache[slot_idx];
+        CUdeviceptr src_y  = (CUdeviceptr)in->data[0];
+        CUdeviceptr src_u  = (CUdeviceptr)in->data[1];
+        CUdeviceptr src_v  = (CUdeviceptr)in->data[2];
+        CUdeviceptr dst_y  = (CUdeviceptr)out->data[0];
+        CUdeviceptr dst_u  = (CUdeviceptr)out->data[1];
+        CUdeviceptr dst_v  = (CUdeviceptr)out->data[2];
+        int src_y_stride   = in->linesize[0];
+        int src_u_stride   = in->linesize[1];
+        int src_v_stride   = in->linesize[2];
+        int dst_y_stride   = out->linesize[0];
+        int dst_u_stride   = out->linesize[1];
+        int dst_v_stride   = out->linesize[2];
+        CUtexObject tex3d  = slot->tex3d;
+        float sy = slot->tex_scale[0],  oy = slot->tex_offset[0];
+        float su = slot->tex_scale[1],  ou = slot->tex_offset[1];
+        float sv = slot->tex_scale[2],  ov = slot->tex_offset[2];
+        int is_u8res = slot->is_u8res;
+
+        if (!s->is_scaled && s->in_fmt == AV_PIX_FMT_P010 &&
+            s->out_fmt == AV_PIX_FMT_NV12 && !s->opt.dither) {
+            int w = s->in_w, h = s->in_h;
+            float sy16 = sy * (1.0f / 64.0f);
+            float su16 = su * (1.0f / 64.0f);
+            float sv16 = sv * (1.0f / 64.0f);
+            void *args[] = {
+                &src_y, &src_u, &dst_y, &dst_u,
+                &src_y_stride, &src_u_stride, &dst_y_stride, &dst_u_stride,
+                &w, &h, &tex3d,
+                &sy16, &oy, &su16, &ou, &sv16, &ov
+            };
+            if (is_u8res) {
+                CUfunction fn = (s->opt.quality == SILO_QUALITY_FAST)
+                              ? s->cu_func_p010_u8res_fast
+                              : s->cu_func_p010_u8res_bilerp;
+                int gx = DIV_UP(DIV_UP(w, 4), 32);
+                int gy = DIV_UP(DIV_UP(h, 2), 4);
+                ret = CHECK_CU(cu->cuLaunchKernel(fn, gx, gy, 1, 32, 4, 1,
+                                                  0, s->hwctx->stream, args, NULL));
+            } else {
+                int gx = DIV_UP(DIV_UP(w, 4), 32);
+                int gy = DIV_UP(DIV_UP(h, 2), 8);
+                ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_p010_f16_ultra, gx, gy, 1, 32, 8, 1,
+                                                  0, s->hwctx->stream, args, NULL));
+            }
+        } else if (!s->is_scaled) {
+            int w = s->in_w, h = s->in_h;
+            int in_fid = s->in_fmt_id, out_fid = s->out_fmt_id;
+            int dither = s->opt.dither;
+            void *args[] = {
+                &src_y, &src_u, &src_v, &dst_y, &dst_u, &dst_v,
+                &src_y_stride, &src_u_stride, &src_v_stride,
+                &dst_y_stride, &dst_u_stride, &dst_v_stride,
+                &w, &h, &in_fid, &out_fid, &dither, &is_u8res, &tex3d,
+                &sy, &oy, &su, &ou, &sv, &ov
+            };
+            int gx = DIV_UP(DIV_UP(w, 2), 32);
+            int gy = DIV_UP(DIV_UP(h, 2), 8);
+            ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_generic_2x2, gx, gy, 1, 32, 8, 1,
+                                              0, s->hwctx->stream, args, NULL));
+        } else if (s->in_fmt == AV_PIX_FMT_P010 && s->out_fmt == AV_PIX_FMT_NV12) {
+            int iw = s->in_w, ih = s->in_h, ow = s->out_w, oh = s->out_h;
+            int dither = s->opt.dither;
+            float sy16 = sy * (1.0f / 64.0f);
+            float su16 = su * (1.0f / 64.0f);
+            float sv16 = sv * (1.0f / 64.0f);
+            void *args[] = {
+                &src_y, &src_u, &dst_y, &dst_u,
+                &src_y_stride, &src_u_stride, &dst_y_stride, &dst_u_stride,
+                &iw, &ih, &ow, &oh, &dither, &is_u8res, &tex3d,
+                &sy16, &oy, &su16, &ou, &sv16, &ov
+            };
+            int gx = DIV_UP(DIV_UP(ow, 4), 32);
+            int gy = DIV_UP(DIV_UP(oh, 2), 8);
+            ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_scale_p010, gx, gy, 1, 32, 8, 1,
+                                              0, s->hwctx->stream, args, NULL));
+        } else {
+            int iw = s->in_w, ih = s->in_h, ow = s->out_w, oh = s->out_h;
+            int in_fid = s->in_fmt_id, out_fid = s->out_fmt_id;
+            int dither = s->opt.dither;
+            void *args[] = {
+                &src_y, &src_u, &src_v, &dst_y, &dst_u, &dst_v,
+                &src_y_stride, &src_u_stride, &src_v_stride,
+                &dst_y_stride, &dst_u_stride, &dst_v_stride,
+                &iw, &ih, &ow, &oh, &in_fid, &out_fid, &dither, &is_u8res, &tex3d,
+                &sy, &oy, &su, &ou, &sv, &ov
+            };
+            int gx = DIV_UP(DIV_UP(ow, 2), 32);
+            int gy = DIV_UP(DIV_UP(oh, 2), 8);
+            ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_scale_generic, gx, gy, 1, 32, 8, 1,
+                                              0, s->hwctx->stream, args, NULL));
+        }
+        if (ret < 0)
+            goto fail;
+    }
+
+    ret = CHECK_CU(cu->cuCtxPopCurrent(&dummy));
+    pushed = 0;
+    if (ret < 0)
+        goto fail;
+
+    av_frame_free(&in);
+    return ff_filter_frame(outlink, out);
+
+fail:
+    if (pushed)
+        CHECK_CU(cu->cuCtxPopCurrent(&dummy));
+    av_frame_free(&in);
+    av_frame_free(&out);
+    return ret;
+}
+
+static int query_formats(AVFilterContext *avctx)
+{
+    SiloTonemapCUDAContext *s = avctx->priv;
+    AVFilterFormats *formats;
+    int ret;
+    static const enum AVPixelFormat pix_fmts[] = { AV_PIX_FMT_CUDA, AV_PIX_FMT_NONE };
+
+    formats = ff_make_format_list(pix_fmts);
+    if ((ret = ff_formats_ref(formats, &avctx->inputs[0]->outcfg.formats)) < 0)
+        return ret;
+    if ((ret = ff_formats_ref(formats, &avctx->outputs[0]->incfg.formats)) < 0)
+        return ret;
+
+    if ((ret = ff_formats_ref(ff_all_color_spaces(),
+                              &avctx->inputs[0]->outcfg.color_spaces)) < 0)
+        return ret;
+    if ((ret = ff_formats_ref(ff_all_color_ranges(),
+                              &avctx->inputs[0]->outcfg.color_ranges)) < 0)
+        return ret;
+
+    formats = ff_make_formats_list_singleton(s->opt.matrix >= 0 ? s->opt.matrix : AVCOL_SPC_BT709);
+    if ((ret = ff_formats_ref(formats, &avctx->outputs[0]->incfg.color_spaces)) < 0)
+        return ret;
+
+    formats = ff_make_formats_list_singleton(s->opt.range >= 0 ? s->opt.range : AVCOL_RANGE_MPEG);
+    if ((ret = ff_formats_ref(formats, &avctx->outputs[0]->incfg.color_ranges)) < 0)
+        return ret;
+
+    return 0;
+}
+
+#define OFFSET(x) offsetof(SiloTonemapCUDAContext, x)
+static const AVOption silo_tonemap_cuda_options[] = {
+    SILO_TONEMAP_COMMON_OPTIONS(SiloTonemapCUDAContext, opt),
+    { "format", "Output pixel format (nv12, yuv420p)", OFFSET(format_str), AV_OPT_TYPE_STRING, { .str = "nv12" }, .flags = SILO_TONEMAP_OPT_FLAGS },
+    { NULL }
+};
+
+static const AVClass silo_tonemap_cuda_class = {
+    .class_name = "silo_tonemap_cuda",
+    .item_name  = av_default_item_name,
+    .option     = silo_tonemap_cuda_options,
+    .version    = LIBAVUTIL_VERSION_INT,
+};
+
+static const AVFilterPad silo_tonemap_cuda_inputs[] = {
+    {
+        .name         = "default",
+        .type         = AVMEDIA_TYPE_VIDEO,
+        .filter_frame = filter_frame,
+    },
+};
+
+static const AVFilterPad silo_tonemap_cuda_outputs[] = {
+    {
+        .name         = "default",
+        .type         = AVMEDIA_TYPE_VIDEO,
+        .config_props = config_props,
+    },
+};
+
+const FFFilter ff_vf_silo_tonemap_cuda = {
+    .p.name        = "silo_tonemap_cuda",
+    .p.description = NULL_IF_CONFIG_SMALL("Silo GPU-accelerated HDR-to-SDR tone mapping and scaling (CUDA)"),
+
+    .init          = init,
+    .uninit        = uninit,
+
+    .priv_size     = sizeof(SiloTonemapCUDAContext),
+    .p.priv_class  = &silo_tonemap_cuda_class,
+
+    FILTER_INPUTS(silo_tonemap_cuda_inputs),
+    FILTER_OUTPUTS(silo_tonemap_cuda_outputs),
+
+    FILTER_QUERY_FUNC(query_formats),
+
+    .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
+};

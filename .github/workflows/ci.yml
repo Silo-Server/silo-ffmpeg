@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  color-core-check:
+    name: Color core, ABI & overlay checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run color core + ABI unit tests
+        run: |
+          gcc -std=c99 -O3 -Wall -Wextra -Werror -c src/libavfilter/silo_color.c -o /tmp/silo_color.o
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -Isrc/libavfilter \
+            src/libavfilter/silo_color.c tests/test_silo_unit.c -lm -o /tmp/test_silo_unit
+          /tmp/test_silo_unit
+          gcc -std=c99 -O3 -Wall -Wextra -Werror src/libavfilter/silo_color.c tests/bench_silo_color.c -lm -o /tmp/bench_silo_color
+      - name: Validate shell scripts
+        run: |
+          bash -n scripts/apply-overlay.sh
+          bash -n scripts/build-linux.sh
+          bash -n scripts/build-macos.sh
+      - name: Check for private host or local path leaks
+        run: |
+          if grep -rnE '(/home/|/Users/|/Volumes/|/srv/scratch|/srv/dev-scratch|\.ts\.net|100\.[0-9]+\.[0-9]+\.[0-9]+)' src/ scripts/ docker/ tests/ README.md; then
+            echo "Found forbidden local path or private address"
+            exit 1
+          fi
+
+  build-linux-trixie:
+    name: Build & verify Linux amd64 (Debian Trixie)
+    needs: color-core-check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build release binary and run clean Trixie runtime verification
+        run: |
+          source UPSTREAM.env
+          docker buildx build \
+            --platform linux/amd64 \
+            --file docker/Dockerfile.release-trixie \
+            --build-arg TARGETARCH=amd64 \
+            --build-arg JELLYFIN_FFMPEG_TAG="${JELLYFIN_FFMPEG_TAG}" \
+            --build-arg SILO_FFMPEG_VERSION="${SILO_FFMPEG_VERSION}" \
+            --target runtime-test \
+            --load \
+            -t silo-ffmpeg-ci:trixie-runtime .

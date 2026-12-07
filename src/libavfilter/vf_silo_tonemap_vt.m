@@ -1,0 +1,963 @@
+/*
+ * Silo zero-copy VideoToolbox (IOSurface) Apple Silicon Metal 3D-LUT HDR-to-SDR
+ * tone-mapping and fused scaling filter.
+ *
+ * Copyright (c) 2026 Silo Contributors
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ */
+
+#include <float.h>
+#include <math.h>
+#include <string.h>
+
+#include "libavutil/avassert.h"
+#include "libavutil/hwcontext.h"
+#include "libavutil/hwcontext_videotoolbox.h"
+#include "libavutil/mem.h"
+#include "libavutil/objc.h"
+#include "libavutil/opt.h"
+#include "libavutil/pixdesc.h"
+#include "libavutil/rational.h"
+
+#include "avfilter.h"
+#include "filters.h"
+#include "formats.h"
+#include "metal/utils.h"
+#include "silo_color.h"
+#include "silo_ff_common.h"
+#include "video.h"
+
+#define SILO_VT_LUT_CACHE_SIZE 16
+#define SILO_VT_RING_SIZE      4
+
+typedef struct SiloVTRingSlot {
+    id<MTLCommandBuffer> cmd;
+    AVBufferRef *in_buf;
+    AVBufferRef *out_buf;
+    CVPixelBufferRef in_pb;
+    CVPixelBufferRef out_pb;
+    CVMetalTextureRef in_y;
+    CVMetalTextureRef in_uv;
+    CVMetalTextureRef out_y;
+    CVMetalTextureRef out_uv;
+} SiloVTRingSlot;
+
+extern char ff_vf_silo_tonemap_vt_metallib_data[];
+extern unsigned int ff_vf_silo_tonemap_vt_metallib_len;
+
+typedef struct SiloApplyParams {
+    float tex_scale[4];
+    float tex_offset[4];
+    uint32_t in_w;
+    uint32_t in_h;
+    uint32_t out_w;
+    uint32_t out_h;
+    float inv_in_uv_w;
+    float inv_in_uv_h;
+    float inv_in_y_w;
+    float inv_in_y_h;
+    float scale_x;
+    float scale_y;
+    float uv_off_x0;
+    float uv_off_x1;
+    float uv_off_y0;
+    float uv_off_y1;
+    float uv_scale_off_x;
+    float uv_scale_off_y;
+} SiloApplyParams;
+
+typedef struct SiloVTLutSlot {
+    int valid;
+    uint64_t desc_hash;
+    uint64_t resolved_hash;
+    uint64_t last_used;
+    SiloFrameColorDesc desc;
+    SiloColorResolved resolved;
+    id<MTLTexture> tex;
+} SiloVTLutSlot;
+
+typedef struct SiloTonemapVTContext {
+    const AVClass *class;
+
+    SiloTonemapOptions opt;
+    enum AVPixelFormat out_format;
+
+    enum AVPixelFormat in_sw_fmt;
+    enum AVPixelFormat out_sw_fmt;
+    int in_w, in_h;
+    int out_w, out_h;
+    int lut_n;
+
+    SiloColorState color_state;
+    SiloVTLutSlot lut_cache[SILO_VT_LUT_CACHE_SIZE];
+    int last_slot;
+    uint64_t use_clock;
+
+    /* Fast-path static frame cache (skips desc extraction on consecutive static frames) */
+    int last_fast_valid;
+    enum AVColorTransferCharacteristic last_trc;
+    enum AVColorPrimaries last_prim;
+    enum AVColorSpace last_spc;
+    enum AVColorRange last_rng;
+    enum AVPixelFormat last_sw_fmt;
+
+    /* Metal & CoreVideo state */
+    int metal_initialized;
+    id<MTLDevice> mtl_device;
+    id<MTLLibrary> mtl_library;
+    id<MTLCommandQueue> mtl_queue;
+    id<MTLComputePipelineState> pso_lut_gen;
+    id<MTLComputePipelineState> pso_apply_4x2;
+    id<MTLComputePipelineState> pso_apply_2x2;
+    id<MTLComputePipelineState> pso_apply_scale;
+    id<MTLBuffer> lut_params_buf;
+    CVMetalTextureCacheRef texture_cache;
+
+    /* Cached CVBuffer output color attachments (zero per-frame CoreGraphics allocs) */
+    CFDictionaryRef out_cv_attachments;
+    CFDictionaryRef rw_tex_attrs;
+
+    /* Bounded in-flight command buffer ring (overlaps CPU prep with GPU execution,
+     * paired with waitUntilScheduled so IOSurface kernel fences are registered before
+     * downstream consumers access the CVPixelBufferRef). */
+    SiloVTRingSlot ring[SILO_VT_RING_SIZE];
+    uint32_t ring_idx;
+} SiloTonemapVTContext;
+
+static uint64_t fnv1a_bytes(const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int sw_format_is_supported_in(enum AVPixelFormat fmt)
+{
+    return fmt == AV_PIX_FMT_P010 || fmt == AV_PIX_FMT_NV12;
+}
+
+static int sw_format_is_supported_out(enum AVPixelFormat fmt)
+{
+    return fmt == AV_PIX_FMT_NV12;
+}
+
+static int resolve_lut_size(const SiloTonemapOptions *opt)
+{
+    if (opt->lut_size > 0)
+        return av_clip(opt->lut_size, 17, 65);
+    switch (opt->quality) {
+    case SILO_QUALITY_FAST:  return 49;
+    case SILO_QUALITY_ULTRA: return 65;
+    case SILO_QUALITY_HIGH:
+    default:                 return 65;
+    }
+}
+
+static int build_out_cv_attachments(AVFilterContext *avctx)
+{
+    SiloTonemapVTContext *ctx = avctx->priv;
+    enum AVColorSpace spc = (ctx->opt.matrix >= 0) ? (enum AVColorSpace)ctx->opt.matrix : AVCOL_SPC_BT709;
+    enum AVColorPrimaries pri = (ctx->opt.primaries >= 0) ? (enum AVColorPrimaries)ctx->opt.primaries : AVCOL_PRI_BT709;
+    enum AVColorTransferCharacteristic trc = (ctx->opt.transfer >= 0) ? (enum AVColorTransferCharacteristic)ctx->opt.transfer : AVCOL_TRC_BT709;
+
+    CFStringRef colormatrix = av_map_videotoolbox_color_matrix_from_av(spc);
+    CFStringRef colorpri    = av_map_videotoolbox_color_primaries_from_av(pri);
+    CFStringRef colortrc    = av_map_videotoolbox_color_trc_from_av(trc);
+
+    if (!colormatrix) colormatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+    if (!colorpri)    colorpri    = kCVImageBufferColorPrimaries_ITU_R_709_2;
+    if (!colortrc)    colortrc    = kCVImageBufferTransferFunction_ITU_R_709_2;
+
+    CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
+        NULL, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!dict)
+        return AVERROR(ENOMEM);
+
+    CFDictionarySetValue(dict, kCVImageBufferYCbCrMatrixKey, colormatrix);
+    CFDictionarySetValue(dict, kCVImageBufferColorPrimariesKey, colorpri);
+    CFDictionarySetValue(dict, kCVImageBufferTransferFunctionKey, colortrc);
+
+    CGColorSpaceRef cs = CVImageBufferCreateColorSpaceFromAttachments(dict);
+    if (cs) {
+        CFDictionarySetValue(dict, kCVImageBufferCGColorSpaceKey, cs);
+        CFRelease(cs);
+    }
+
+    if (ctx->out_cv_attachments)
+        CFRelease(ctx->out_cv_attachments);
+    ctx->out_cv_attachments = dict;
+    return 0;
+}
+
+static int init_metal(AVFilterContext *avctx)
+{
+    SiloTonemapVTContext *ctx = avctx->priv;
+    NSError *ns_err = nil;
+    dispatch_data_t lib_data = nil;
+    MTLFunctionConstantValues *fconsts = nil;
+    id<MTLFunction> fn_lut = nil;
+    id<MTLFunction> fn_4x2 = nil;
+    id<MTLFunction> fn_2x2 = nil;
+    id<MTLFunction> fn_scale = nil;
+    CVReturn cv_ret;
+    bool enable_dither = ctx->opt.dither != 0;
+    int err = 0;
+
+    if (ctx->metal_initialized)
+        return 0;
+
+    av_assert0(sizeof(SiloColorResolved) == 5192);
+
+    ctx->mtl_device = MTLCreateSystemDefaultDevice();
+    if (!ctx->mtl_device) {
+        av_log(avctx, AV_LOG_ERROR, "Failed to create system default Metal device\n");
+        return AVERROR_EXTERNAL;
+    }
+
+    lib_data = dispatch_data_create(ff_vf_silo_tonemap_vt_metallib_data,
+                                    ff_vf_silo_tonemap_vt_metallib_len,
+                                    nil, nil);
+    ctx->mtl_library = [ctx->mtl_device newLibraryWithData:lib_data error:&ns_err];
+    dispatch_release(lib_data);
+    lib_data = nil;
+    if (!ctx->mtl_library || ns_err) {
+        av_log(avctx, AV_LOG_ERROR, "Failed to load silo_tonemap_vt Metal library: %s\n",
+               ns_err ? ns_err.description.UTF8String : "unknown");
+        err = AVERROR_EXTERNAL;
+        goto fail;
+    }
+
+    ctx->mtl_queue = [ctx->mtl_device newCommandQueue];
+    if (!ctx->mtl_queue) {
+        av_log(avctx, AV_LOG_ERROR, "Failed to create Metal command queue\n");
+        err = AVERROR_EXTERNAL;
+        goto fail;
+    }
+
+    cv_ret = CVMetalTextureCacheCreate(NULL, NULL, ctx->mtl_device, NULL, &ctx->texture_cache);
+    if (cv_ret != kCVReturnSuccess) {
+        av_log(avctx, AV_LOG_ERROR, "Failed to create CVMetalTextureCache: %d\n", cv_ret);
+        err = AVERROR_EXTERNAL;
+        goto fail;
+    }
+
+    /* Texture attributes requesting shader write for output planes */
+    {
+        NSUInteger usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        CFNumberRef num = CFNumberCreate(NULL, kCFNumberNSIntegerType, &usage);
+        const void *keys[1] = { kCVMetalTextureUsage };
+        const void *vals[1] = { num };
+        ctx->rw_tex_attrs = CFDictionaryCreate(NULL, keys, vals, 1,
+                                               &kCFTypeDictionaryKeyCallBacks,
+                                               &kCFTypeDictionaryValueCallBacks);
+        if (num)
+            CFRelease(num);
+    }
+
+    fn_lut = [ctx->mtl_library newFunctionWithName:@"silo_lut_gen_metal"];
+    if (!fn_lut) {
+        av_log(avctx, AV_LOG_ERROR, "Missing Metal function silo_lut_gen_metal\n");
+        err = AVERROR_EXTERNAL;
+        goto fail;
+    }
+    ctx->pso_lut_gen = [ctx->mtl_device newComputePipelineStateWithFunction:fn_lut error:&ns_err];
+    [fn_lut release];
+    fn_lut = nil;
+    if (!ctx->pso_lut_gen || ns_err) {
+        av_log(avctx, AV_LOG_ERROR, "Failed to build silo_lut_gen_metal PSO: %s\n",
+               ns_err ? ns_err.description.UTF8String : "unknown");
+        err = AVERROR_EXTERNAL;
+        goto fail;
+    }
+
+    fconsts = [MTLFunctionConstantValues new];
+    [fconsts setConstantValue:&enable_dither type:MTLDataTypeBool atIndex:0];
+
+    fn_4x2 = [ctx->mtl_library newFunctionWithName:@"silo_tonemap_apply_4x2"
+                                   constantValues:fconsts error:&ns_err];
+    if (!fn_4x2 || ns_err) {
+        av_log(avctx, AV_LOG_ERROR, "Failed to specialize silo_tonemap_apply_4x2: %s\n",
+               ns_err ? ns_err.description.UTF8String : "unknown");
+        err = AVERROR_EXTERNAL;
+        goto fail;
+    }
+    ctx->pso_apply_4x2 = [ctx->mtl_device newComputePipelineStateWithFunction:fn_4x2 error:&ns_err];
+    [fn_4x2 release];
+    fn_4x2 = nil;
+    if (!ctx->pso_apply_4x2 || ns_err) {
+        av_log(avctx, AV_LOG_ERROR, "Failed to build silo_tonemap_apply_4x2 PSO: %s\n",
+               ns_err ? ns_err.description.UTF8String : "unknown");
+        err = AVERROR_EXTERNAL;
+        goto fail;
+    }
+
+    fn_2x2 = [ctx->mtl_library newFunctionWithName:@"silo_tonemap_apply_2x2"
+                                   constantValues:fconsts error:&ns_err];
+    if (!fn_2x2 || ns_err) {
+        av_log(avctx, AV_LOG_ERROR, "Failed to specialize silo_tonemap_apply_2x2: %s\n",
+               ns_err ? ns_err.description.UTF8String : "unknown");
+        err = AVERROR_EXTERNAL;
+        goto fail;
+    }
+    ctx->pso_apply_2x2 = [ctx->mtl_device newComputePipelineStateWithFunction:fn_2x2 error:&ns_err];
+    [fn_2x2 release];
+    fn_2x2 = nil;
+    if (!ctx->pso_apply_2x2 || ns_err) {
+        av_log(avctx, AV_LOG_ERROR, "Failed to build silo_tonemap_apply_2x2 PSO: %s\n",
+               ns_err ? ns_err.description.UTF8String : "unknown");
+        err = AVERROR_EXTERNAL;
+        goto fail;
+    }
+
+    fn_scale = [ctx->mtl_library newFunctionWithName:@"silo_tonemap_apply_scale"
+                                     constantValues:fconsts error:&ns_err];
+    if (!fn_scale || ns_err) {
+        av_log(avctx, AV_LOG_ERROR, "Failed to specialize silo_tonemap_apply_scale: %s\n",
+               ns_err ? ns_err.description.UTF8String : "unknown");
+        err = AVERROR_EXTERNAL;
+        goto fail;
+    }
+    ctx->pso_apply_scale = [ctx->mtl_device newComputePipelineStateWithFunction:fn_scale error:&ns_err];
+    [fn_scale release];
+    fn_scale = nil;
+    if (!ctx->pso_apply_scale || ns_err) {
+        av_log(avctx, AV_LOG_ERROR, "Failed to build silo_tonemap_apply_scale PSO: %s\n",
+               ns_err ? ns_err.description.UTF8String : "unknown");
+        err = AVERROR_EXTERNAL;
+        goto fail;
+    }
+
+    [fconsts release];
+    fconsts = nil;
+
+    ctx->lut_params_buf = [ctx->mtl_device newBufferWithLength:sizeof(SiloColorResolved)
+                                                       options:MTLResourceStorageModeShared];
+    if (!ctx->lut_params_buf) {
+        err = AVERROR(ENOMEM);
+        goto fail;
+    }
+
+    ctx->metal_initialized = 1;
+    return 0;
+
+fail:
+    if (fn_lut)   [fn_lut release];
+    if (fn_4x2)   [fn_4x2 release];
+    if (fn_2x2)   [fn_2x2 release];
+    if (fn_scale) [fn_scale release];
+    if (fconsts)  [fconsts release];
+    return err;
+}
+
+static av_cold int silo_tonemap_vt_init(AVFilterContext *avctx)
+{
+    SiloTonemapVTContext *ctx = avctx->priv;
+    int ret = silo_ff_validate_options(avctx, &ctx->opt);
+    if (ret < 0)
+        return ret;
+    silo_color_state_init(&ctx->color_state);
+    ctx->last_slot = -1;
+    ctx->lut_n = resolve_lut_size(&ctx->opt);
+    return 0;
+}
+
+static int drain_ring_slot(AVFilterContext *avctx, SiloVTRingSlot *s)
+{
+    int ret = 0;
+    if (s->cmd) {
+        [s->cmd waitUntilCompleted];
+        if (s->cmd.status == MTLCommandBufferStatusError) {
+            av_log(avctx, AV_LOG_ERROR, "silo_tonemap_vt Metal command buffer failed: %s\n",
+                   s->cmd.error ? s->cmd.error.description.UTF8String : "unknown");
+            ret = AVERROR_EXTERNAL;
+        }
+        [s->cmd release];
+        s->cmd = nil;
+    }
+    if (s->in_y)   { CFRelease(s->in_y);   s->in_y   = NULL; }
+    if (s->in_uv)  { CFRelease(s->in_uv);  s->in_uv  = NULL; }
+    if (s->out_y)  { CFRelease(s->out_y);  s->out_y  = NULL; }
+    if (s->out_uv) { CFRelease(s->out_uv); s->out_uv = NULL; }
+    if (s->in_pb)  { CVPixelBufferRelease(s->in_pb);  s->in_pb  = NULL; }
+    if (s->out_pb) { CVPixelBufferRelease(s->out_pb); s->out_pb = NULL; }
+    av_buffer_unref(&s->in_buf);
+    av_buffer_unref(&s->out_buf);
+    return ret;
+}
+
+static int drain_all_ring_slots(AVFilterContext *avctx)
+{
+    SiloTonemapVTContext *ctx = avctx->priv;
+    int ret = 0;
+    for (int i = 0; i < SILO_VT_RING_SIZE; i++) {
+        int slot_ret = drain_ring_slot(avctx, &ctx->ring[i]);
+        if (slot_ret < 0 && ret == 0)
+            ret = slot_ret;
+    }
+    return ret;
+}
+
+static av_cold void silo_tonemap_vt_uninit(AVFilterContext *avctx)
+{
+    SiloTonemapVTContext *ctx = avctx->priv;
+
+    drain_all_ring_slots(avctx);
+
+    for (int i = 0; i < SILO_VT_LUT_CACHE_SIZE; i++) {
+        ff_objc_release(&ctx->lut_cache[i].tex);
+        ctx->lut_cache[i].valid = 0;
+    }
+
+    ff_objc_release(&ctx->lut_params_buf);
+    ff_objc_release(&ctx->pso_apply_scale);
+    ff_objc_release(&ctx->pso_apply_2x2);
+    ff_objc_release(&ctx->pso_apply_4x2);
+    ff_objc_release(&ctx->pso_lut_gen);
+    ff_objc_release(&ctx->mtl_queue);
+    ff_objc_release(&ctx->mtl_library);
+    ff_objc_release(&ctx->mtl_device);
+
+    if (ctx->texture_cache) {
+        CVMetalTextureCacheFlush(ctx->texture_cache, 0);
+        CFRelease(ctx->texture_cache);
+        ctx->texture_cache = NULL;
+    }
+    if (ctx->out_cv_attachments) {
+        CFRelease(ctx->out_cv_attachments);
+        ctx->out_cv_attachments = NULL;
+    }
+    if (ctx->rw_tex_attrs) {
+        CFRelease(ctx->rw_tex_attrs);
+        ctx->rw_tex_attrs = NULL;
+    }
+    ctx->metal_initialized = 0;
+}
+
+static int silo_tonemap_vt_query_formats(AVFilterContext *avctx)
+{
+    SiloTonemapVTContext *ctx = avctx->priv;
+    const enum AVPixelFormat pix_fmts[] = { AV_PIX_FMT_VIDEOTOOLBOX, AV_PIX_FMT_NONE };
+    AVFilterFormats *formats;
+    int ret;
+
+    formats = ff_make_format_list(pix_fmts);
+    if ((ret = ff_formats_ref(formats, &avctx->inputs[0]->outcfg.formats)) < 0)
+        return ret;
+    if ((ret = ff_formats_ref(formats, &avctx->outputs[0]->incfg.formats)) < 0)
+        return ret;
+
+    if ((ret = ff_formats_ref(ff_all_color_spaces(),
+                              &avctx->inputs[0]->outcfg.color_spaces)) < 0)
+        return ret;
+    if ((ret = ff_formats_ref(ff_all_color_ranges(),
+                              &avctx->inputs[0]->outcfg.color_ranges)) < 0)
+        return ret;
+
+    int out_spc = (ctx->opt.matrix >= 0) ? ctx->opt.matrix : AVCOL_SPC_BT709;
+    int out_rng = (ctx->opt.range  >= 0) ? ctx->opt.range  : AVCOL_RANGE_MPEG;
+
+    if ((ret = ff_formats_ref(ff_make_formats_list_singleton(out_spc),
+                              &avctx->outputs[0]->incfg.color_spaces)) < 0)
+        return ret;
+    if ((ret = ff_formats_ref(ff_make_formats_list_singleton(out_rng),
+                              &avctx->outputs[0]->incfg.color_ranges)) < 0)
+        return ret;
+
+    return 0;
+}
+
+static int silo_tonemap_vt_config_output(AVFilterLink *outlink)
+{
+    FilterLink *outl = ff_filter_link(outlink);
+    AVFilterContext *avctx = outlink->src;
+    AVFilterLink *inlink = avctx->inputs[0];
+    FilterLink *inl = ff_filter_link(inlink);
+    SiloTonemapVTContext *ctx = avctx->priv;
+    AVHWFramesContext *in_frames_ctx, *out_frames_ctx;
+    enum AVPixelFormat out_sw;
+    int ret;
+
+    if (!inl->hw_frames_ctx) {
+        av_log(avctx, AV_LOG_ERROR, "Input frame link lacks a VideoToolbox hw_frames_ctx\n");
+        return AVERROR(EINVAL);
+    }
+
+    in_frames_ctx = (AVHWFramesContext *)inl->hw_frames_ctx->data;
+    if (!sw_format_is_supported_in(in_frames_ctx->sw_format)) {
+        av_log(avctx, AV_LOG_ERROR, "Unsupported input sw_format: %s (expected p010le or nv12)\n",
+               av_get_pix_fmt_name(in_frames_ctx->sw_format));
+        return AVERROR(ENOSYS);
+    }
+
+    out_sw = (ctx->out_format == AV_PIX_FMT_NONE) ? AV_PIX_FMT_NV12 : ctx->out_format;
+    if (!sw_format_is_supported_out(out_sw)) {
+        av_log(avctx, AV_LOG_ERROR, "Unsupported output sw_format: %s (expected nv12)\n",
+               av_get_pix_fmt_name(out_sw));
+        return AVERROR(ENOSYS);
+    }
+
+    ctx->in_sw_fmt  = in_frames_ctx->sw_format;
+    ctx->out_sw_fmt = out_sw;
+    ctx->in_w       = inlink->w;
+    ctx->in_h       = inlink->h;
+    ctx->lut_n      = resolve_lut_size(&ctx->opt);
+
+    ret = silo_ff_resolve_scale_dims(inlink->w, inlink->h,
+                                     ctx->opt.out_w, ctx->opt.out_h,
+                                     &ctx->out_w, &ctx->out_h);
+    if (ret < 0) {
+        av_log(avctx, AV_LOG_ERROR, "Invalid scale dimensions w=%d h=%d for input %dx%d\n",
+               ctx->opt.out_w, ctx->opt.out_h, inlink->w, inlink->h);
+        return ret;
+    }
+
+    outlink->w = ctx->out_w;
+    outlink->h = ctx->out_h;
+
+    if (inlink->sample_aspect_ratio.num > 0 && inlink->sample_aspect_ratio.den > 0) {
+        if (ctx->out_w != ctx->in_w || ctx->out_h != ctx->in_h) {
+            av_reduce(&outlink->sample_aspect_ratio.num,
+                      &outlink->sample_aspect_ratio.den,
+                      (int64_t)inlink->sample_aspect_ratio.num * ctx->in_w * ctx->out_h,
+                      (int64_t)inlink->sample_aspect_ratio.den * ctx->out_w * ctx->in_h,
+                      INT_MAX);
+        } else {
+            outlink->sample_aspect_ratio = inlink->sample_aspect_ratio;
+        }
+    }
+
+    av_buffer_unref(&outl->hw_frames_ctx);
+    outl->hw_frames_ctx = av_hwframe_ctx_alloc(in_frames_ctx->device_ref);
+    if (!outl->hw_frames_ctx)
+        return AVERROR(ENOMEM);
+
+    out_frames_ctx            = (AVHWFramesContext *)outl->hw_frames_ctx->data;
+    out_frames_ctx->format    = AV_PIX_FMT_VIDEOTOOLBOX;
+    out_frames_ctx->sw_format = out_sw;
+    out_frames_ctx->width     = ctx->out_w;
+    out_frames_ctx->height    = ctx->out_h;
+
+    ((AVVTFramesContext *)out_frames_ctx->hwctx)->color_range =
+        (ctx->opt.range >= 0) ? (enum AVColorRange)ctx->opt.range : AVCOL_RANGE_MPEG;
+
+    ret = ff_filter_init_hw_frames(avctx, outlink, 1);
+    if (ret < 0)
+        return ret;
+
+    ret = av_hwframe_ctx_init(outl->hw_frames_ctx);
+    if (ret < 0) {
+        av_log(avctx, AV_LOG_ERROR, "Failed to init VideoToolbox output frames context: %s\n",
+               av_err2str(ret));
+        return ret;
+    }
+
+    av_frame_side_data_remove(&outlink->side_data, &outlink->nb_side_data,
+                              AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+    av_frame_side_data_remove(&outlink->side_data, &outlink->nb_side_data,
+                              AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+    av_frame_side_data_remove(&outlink->side_data, &outlink->nb_side_data,
+                              AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
+    av_frame_side_data_remove(&outlink->side_data, &outlink->nb_side_data,
+                              AV_FRAME_DATA_DOVI_METADATA);
+    av_frame_side_data_remove(&outlink->side_data, &outlink->nb_side_data,
+                              AV_FRAME_DATA_DOVI_RPU_BUFFER);
+
+    ret = build_out_cv_attachments(avctx);
+    if (ret < 0)
+        return ret;
+
+    ret = init_metal(avctx);
+    if (ret < 0)
+        return ret;
+
+    return 0;
+}
+
+static SiloVTLutSlot *acquire_lut_slot(SiloTonemapVTContext *ctx,
+                                       const AVFrame *in,
+                                       enum AVPixelFormat in_sw_fmt,
+                                       int *need_gpu_gen)
+{
+    *need_gpu_gen = 0;
+
+    /* Ultra-fast path: consecutive frame with no side data and identical color tags */
+    if (ctx->last_fast_valid && ctx->last_slot >= 0 && in->nb_side_data == 0 &&
+        in->color_trc       == ctx->last_trc &&
+        in->color_primaries == ctx->last_prim &&
+        in->colorspace      == ctx->last_spc &&
+        in->color_range     == ctx->last_rng &&
+        in_sw_fmt           == ctx->last_sw_fmt) {
+        SiloVTLutSlot *slot = &ctx->lut_cache[ctx->last_slot];
+        slot->last_used = ++ctx->use_clock;
+        return slot;
+    }
+
+    SiloFrameColorDesc desc;
+    silo_ff_extract_frame_color_desc(in, in_sw_fmt, &ctx->opt, &desc);
+
+    /* Fast path: identical to previous frame's descriptor */
+    if (ctx->last_slot >= 0) {
+        SiloVTLutSlot *slot = &ctx->lut_cache[ctx->last_slot];
+        if (slot->valid && memcmp(&desc, &slot->desc, sizeof(desc)) == 0) {
+            slot->last_used = ++ctx->use_clock;
+            if (in->nb_side_data == 0) {
+                ctx->last_fast_valid = 1;
+                ctx->last_trc    = in->color_trc;
+                ctx->last_prim   = in->color_primaries;
+                ctx->last_spc    = in->colorspace;
+                ctx->last_rng    = in->color_range;
+                ctx->last_sw_fmt = in_sw_fmt;
+            }
+            return slot;
+        }
+    }
+
+    uint64_t dhash = fnv1a_bytes(&desc, sizeof(desc));
+
+    /* Check 16-slot cache by exact descriptor match (skips silo_color_resolve!) */
+    for (int i = 0; i < SILO_VT_LUT_CACHE_SIZE; i++) {
+        SiloVTLutSlot *slot = &ctx->lut_cache[i];
+        if (slot->valid && slot->desc_hash == dhash &&
+            memcmp(&desc, &slot->desc, sizeof(desc)) == 0) {
+            slot->last_used = ++ctx->use_clock;
+            ctx->last_slot = i;
+            ctx->last_fast_valid = 0;
+            return slot;
+        }
+    }
+
+    /* Resolve full color parameters */
+    SiloColorResolved resolved;
+    silo_color_resolve(&ctx->color_state, &desc, &resolved);
+
+    /* Check 16-slot cache by resolved hash (catches equivalent metadata) */
+    for (int i = 0; i < SILO_VT_LUT_CACHE_SIZE; i++) {
+        SiloVTLutSlot *slot = &ctx->lut_cache[i];
+        if (slot->valid && slot->resolved_hash == resolved.hash) {
+            slot->desc_hash = dhash;
+            slot->desc      = desc;
+            slot->last_used = ++ctx->use_clock;
+            ctx->last_slot = i;
+            ctx->last_fast_valid = 0;
+            return slot;
+        }
+    }
+
+    /* Cache miss: choose empty or LRU slot */
+    int victim = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < SILO_VT_LUT_CACHE_SIZE; i++) {
+        if (!ctx->lut_cache[i].valid) {
+            victim = i;
+            break;
+        }
+        if (ctx->lut_cache[i].last_used < oldest) {
+            oldest = ctx->lut_cache[i].last_used;
+            victim = i;
+        }
+    }
+
+    SiloVTLutSlot *slot = &ctx->lut_cache[victim];
+    if (!slot->tex) {
+        MTLTextureDescriptor *td = [[MTLTextureDescriptor alloc] init];
+        if (!td)
+            return NULL;
+        td.textureType = MTLTextureType3D;
+        td.pixelFormat = MTLPixelFormatRGB10A2Unorm;
+        td.width       = (NSUInteger)ctx->lut_n;
+        td.height      = (NSUInteger)ctx->lut_n;
+        td.depth       = (NSUInteger)ctx->lut_n;
+        td.storageMode = MTLStorageModePrivate;
+        td.usage       = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        slot->tex = [ctx->mtl_device newTextureWithDescriptor:td];
+        [td release];
+        if (!slot->tex)
+            return NULL;
+    }
+
+    slot->valid         = 1;
+    slot->desc_hash     = dhash;
+    slot->resolved_hash = resolved.hash;
+    slot->desc          = desc;
+    slot->resolved      = resolved;
+    slot->last_used     = ++ctx->use_clock;
+
+    ctx->last_slot = victim;
+    ctx->last_fast_valid = (in->nb_side_data == 0);
+    if (ctx->last_fast_valid) {
+        ctx->last_trc    = in->color_trc;
+        ctx->last_prim   = in->color_primaries;
+        ctx->last_spc    = in->colorspace;
+        ctx->last_rng    = in->color_range;
+        ctx->last_sw_fmt = in_sw_fmt;
+    }
+
+    *need_gpu_gen = 1;
+    return slot;
+}
+
+static CVMetalTextureRef wrap_pixbuf_plane(AVFilterContext *avctx,
+                                           CVMetalTextureCacheRef cache,
+                                           CVPixelBufferRef pixbuf,
+                                           int plane,
+                                           MTLPixelFormat fmt,
+                                           CFDictionaryRef attrs)
+{
+    CVMetalTextureRef tex = NULL;
+    size_t w = CVPixelBufferGetWidthOfPlane(pixbuf, plane);
+    size_t h = CVPixelBufferGetHeightOfPlane(pixbuf, plane);
+    CVReturn ret = CVMetalTextureCacheCreateTextureFromImage(
+        NULL, cache, pixbuf, attrs, fmt, w, h, plane, &tex);
+    if (ret != kCVReturnSuccess) {
+        av_log(avctx, AV_LOG_ERROR, "CVMetalTextureCacheCreateTextureFromImage failed (plane %d): %d\n",
+               plane, ret);
+        return NULL;
+    }
+    return tex;
+}
+
+static int silo_tonemap_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
+{
+    AVFilterContext *avctx = inlink->dst;
+    AVFilterLink *outlink = avctx->outputs[0];
+    SiloTonemapVTContext *ctx = avctx->priv;
+    AVFrame *output = NULL;
+    CVMetalTextureRef in_y_cv = NULL, in_uv_cv = NULL;
+    CVMetalTextureRef out_y_cv = NULL, out_uv_cv = NULL;
+    int err = 0;
+
+    if (!input->hw_frames_ctx || !input->data[3]) {
+        av_frame_free(&input);
+        return AVERROR(EINVAL);
+    }
+
+    output = ff_get_video_buffer(outlink, outlink->w, outlink->h);
+    if (!output) {
+        av_frame_free(&input);
+        return AVERROR(ENOMEM);
+    }
+
+    err = av_frame_copy_props(output, input);
+    if (err < 0)
+        goto fail;
+
+    silo_ff_update_output_frame_props(output, &ctx->opt);
+    if (ctx->out_w != ctx->in_w || ctx->out_h != ctx->in_h) {
+        output->sample_aspect_ratio = outlink->sample_aspect_ratio;
+        output->crop_top = output->crop_bottom = output->crop_left = output->crop_right = 0;
+    }
+
+    {
+        AVHWFramesContext *in_fc = (AVHWFramesContext *)input->hw_frames_ctx->data;
+        enum AVPixelFormat in_sw = in_fc ? in_fc->sw_format : ctx->in_sw_fmt;
+        int need_lut_gen = 0;
+        SiloVTLutSlot *slot = acquire_lut_slot(ctx, input, in_sw, &need_lut_gen);
+        if (!slot) {
+            err = AVERROR(ENOMEM);
+            goto fail;
+        }
+
+        CVPixelBufferRef in_pb  = (CVPixelBufferRef)input->data[3];
+        CVPixelBufferRef out_pb = (CVPixelBufferRef)output->data[3];
+
+        MTLPixelFormat in_y_fmt  = (in_sw == AV_PIX_FMT_P010) ? MTLPixelFormatR16Unorm  : MTLPixelFormatR8Unorm;
+        MTLPixelFormat in_uv_fmt = (in_sw == AV_PIX_FMT_P010) ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
+
+        in_y_cv   = wrap_pixbuf_plane(avctx, ctx->texture_cache, in_pb,  0, in_y_fmt,  NULL);
+        in_uv_cv  = wrap_pixbuf_plane(avctx, ctx->texture_cache, in_pb,  1, in_uv_fmt, NULL);
+        out_y_cv  = wrap_pixbuf_plane(avctx, ctx->texture_cache, out_pb, 0, MTLPixelFormatR8Unorm,  ctx->rw_tex_attrs);
+        out_uv_cv = wrap_pixbuf_plane(avctx, ctx->texture_cache, out_pb, 1, MTLPixelFormatRG8Unorm, ctx->rw_tex_attrs);
+
+        if (!in_y_cv || !in_uv_cv || !out_y_cv || !out_uv_cv) {
+            err = AVERROR_EXTERNAL;
+            goto fail;
+        }
+
+        id<MTLTexture> in_y_tex   = CVMetalTextureGetTexture(in_y_cv);
+        id<MTLTexture> in_uv_tex  = CVMetalTextureGetTexture(in_uv_cv);
+        id<MTLTexture> out_y_tex  = CVMetalTextureGetTexture(out_y_cv);
+        id<MTLTexture> out_uv_tex = CVMetalTextureGetTexture(out_uv_cv);
+
+        /* Prepare fused LUT coordinate scale/offset (folds P010 65535/65472 normalization!) */
+        SiloApplyParams p;
+        const float bit_scale = (in_sw == AV_PIX_FMT_P010) ? (65535.0f / 65472.0f) : 1.0f;
+        const float shrink = (float)(ctx->lut_n - 1) / (float)ctx->lut_n;
+        const float half_t = 0.5f / (float)ctx->lut_n;
+        for (int c = 0; c < 3; c++) {
+            p.tex_scale[c]  = bit_scale * slot->resolved.lut_scale[c] * shrink;
+            p.tex_offset[c] = slot->resolved.lut_offset[c] * shrink + half_t;
+        }
+        p.tex_scale[3]  = 0.0f;
+        p.tex_offset[3] = 0.0f;
+
+        uint32_t iw = (uint32_t)in_y_tex.width;
+        uint32_t ih = (uint32_t)in_y_tex.height;
+        uint32_t ow = (uint32_t)out_y_tex.width;
+        uint32_t oh = (uint32_t)out_y_tex.height;
+        p.in_w        = iw;
+        p.in_h        = ih;
+        p.out_w       = ow;
+        p.out_h       = oh;
+        p.inv_in_uv_w = 1.0f / (float)in_uv_tex.width;
+        p.inv_in_uv_h = 1.0f / (float)in_uv_tex.height;
+        p.inv_in_y_w  = 1.0f / (float)iw;
+        p.inv_in_y_h  = 1.0f / (float)ih;
+        p.scale_x     = (float)iw / (float)ow;
+        p.scale_y     = (float)ih / (float)oh;
+
+        switch (input->chroma_location) {
+        case AVCHROMA_LOC_TOPLEFT:
+            p.uv_off_x0 = 0.5f; p.uv_off_x1 = 1.0f;
+            p.uv_off_y0 = 0.5f; p.uv_off_y1 = 1.0f;
+            p.uv_scale_off_x = 0.25f; p.uv_scale_off_y = 0.25f;
+            break;
+        case AVCHROMA_LOC_CENTER:
+            p.uv_off_x0 = 0.25f; p.uv_off_x1 = 0.75f;
+            p.uv_off_y0 = 0.25f; p.uv_off_y1 = 0.75f;
+            p.uv_scale_off_x = 0.0f; p.uv_scale_off_y = 0.0f;
+            break;
+        case AVCHROMA_LOC_LEFT:
+        default:
+            p.uv_off_x0 = 0.5f;  p.uv_off_x1 = 1.0f;
+            p.uv_off_y0 = 0.25f; p.uv_off_y1 = 0.75f;
+            p.uv_scale_off_x = 0.25f; p.uv_scale_off_y = 0.0f;
+            break;
+        }
+
+        @autoreleasepool {
+            id<MTLCommandBuffer> cmd = [ctx->mtl_queue commandBufferWithUnretainedReferences];
+            if (!cmd) {
+                err = AVERROR_EXTERNAL;
+                goto fail;
+            }
+
+            if (need_lut_gen) {
+                err = drain_all_ring_slots(avctx);
+                if (err < 0)
+                    goto fail;
+                memcpy(ctx->lut_params_buf.contents, &slot->resolved, sizeof(SiloColorResolved));
+                uint32_t lut_n = (uint32_t)ctx->lut_n;
+                id<MTLComputeCommandEncoder> lenc = [cmd computeCommandEncoder];
+                [lenc setComputePipelineState:ctx->pso_lut_gen];
+                [lenc setBuffer:ctx->lut_params_buf offset:0 atIndex:0];
+                [lenc setBytes:&lut_n length:sizeof(lut_n) atIndex:1];
+                [lenc setTexture:slot->tex atIndex:0];
+                MTLSize lgrid = MTLSizeMake(lut_n, lut_n, lut_n);
+                MTLSize ltg   = MTLSizeMake(8, 8, 4);
+                [lenc dispatchThreads:lgrid threadsPerThreadgroup:ltg];
+                [lenc endEncoding];
+            }
+
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            [enc setTexture:in_y_tex   atIndex:0];
+            [enc setTexture:in_uv_tex  atIndex:1];
+            [enc setTexture:slot->tex  atIndex:2];
+            [enc setTexture:out_y_tex  atIndex:3];
+            [enc setTexture:out_uv_tex atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:0];
+
+            MTLSize tg = MTLSizeMake(16, 8, 1);
+            if (iw == ow && ih == oh) {
+                if (input->chroma_location == AVCHROMA_LOC_CENTER) {
+                    NSUInteger gw = ow >> 1;
+                    NSUInteger gh = oh >> 1;
+                    [enc setComputePipelineState:ctx->pso_apply_2x2];
+                    [enc dispatchThreads:MTLSizeMake(gw, gh, 1) threadsPerThreadgroup:tg];
+                } else {
+                    NSUInteger gw = (ow + 3u) >> 2;
+                    NSUInteger gh = oh >> 1;
+                    [enc setComputePipelineState:ctx->pso_apply_4x2];
+                    [enc dispatchThreads:MTLSizeMake(gw, gh, 1) threadsPerThreadgroup:tg];
+                }
+            } else {
+                NSUInteger gw = ow >> 1;
+                NSUInteger gh = oh >> 1;
+                [enc setComputePipelineState:ctx->pso_apply_scale];
+                [enc dispatchThreads:MTLSizeMake(gw, gh, 1) threadsPerThreadgroup:tg];
+            }
+
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilScheduled];
+
+            /* Track in-flight GPU work and keep input/output IOSurfaces alive until completion */
+            SiloVTRingSlot *rs = &ctx->ring[ctx->ring_idx++ & (SILO_VT_RING_SIZE - 1)];
+            err = drain_ring_slot(avctx, rs);
+            rs->cmd    = [cmd retain];
+            rs->in_y   = in_y_cv;   in_y_cv   = NULL;
+            rs->in_uv  = in_uv_cv;  in_uv_cv  = NULL;
+            rs->out_y  = out_y_cv;  out_y_cv  = NULL;
+            rs->out_uv = out_uv_cv; out_uv_cv = NULL;
+            if (input->buf[0])
+                rs->in_buf = av_buffer_ref(input->buf[0]);
+            else
+                rs->in_pb = CVPixelBufferRetain(in_pb);
+            if (output->buf[0])
+                rs->out_buf = av_buffer_ref(output->buf[0]);
+            else
+                rs->out_pb = CVPixelBufferRetain(out_pb);
+            if (err < 0)
+                goto fail;
+        }
+
+        if (ctx->out_cv_attachments) {
+            CVBufferSetAttachments(out_pb, ctx->out_cv_attachments,
+                                   kCVAttachmentMode_ShouldPropagate);
+        }
+    }
+
+    av_frame_free(&input);
+
+    return ff_filter_frame(outlink, output);
+
+fail:
+    if (in_y_cv)   CFRelease(in_y_cv);
+    if (in_uv_cv)  CFRelease(in_uv_cv);
+    if (out_y_cv)  CFRelease(out_y_cv);
+    if (out_uv_cv) CFRelease(out_uv_cv);
+    av_frame_free(&input);
+    av_frame_free(&output);
+    return err;
+}
+
+static const AVOption silo_tonemap_vt_options[] = {
+    SILO_TONEMAP_COMMON_OPTIONS(SiloTonemapVTContext, opt),
+    { "format", "Output pixel format (nv12)", offsetof(SiloTonemapVTContext, out_format), AV_OPT_TYPE_PIXEL_FMT, { .i64 = AV_PIX_FMT_NV12 }, AV_PIX_FMT_NONE, INT_MAX, SILO_TONEMAP_OPT_FLAGS },
+    { NULL }
+};
+
+AVFILTER_DEFINE_CLASS(silo_tonemap_vt);
+
+static const AVFilterPad silo_tonemap_vt_inputs[] = {
+    {
+        .name         = "default",
+        .type         = AVMEDIA_TYPE_VIDEO,
+        .filter_frame = silo_tonemap_vt_filter_frame,
+    },
+};
+
+static const AVFilterPad silo_tonemap_vt_outputs[] = {
+    {
+        .name         = "default",
+        .type         = AVMEDIA_TYPE_VIDEO,
+        .config_props = silo_tonemap_vt_config_output,
+    },
+};
+
+const FFFilter ff_vf_silo_tonemap_vt = {
+    .p.name         = "silo_tonemap_vt",
+    .p.description  = NULL_IF_CONFIG_SMALL("Silo zero-copy Metal 3D-LUT HDR-to-SDR tone mapping and fused scaling for VideoToolbox."),
+    .priv_size      = sizeof(SiloTonemapVTContext),
+    .p.priv_class   = &silo_tonemap_vt_class,
+    .init           = silo_tonemap_vt_init,
+    .uninit         = silo_tonemap_vt_uninit,
+    FILTER_INPUTS(silo_tonemap_vt_inputs),
+    FILTER_OUTPUTS(silo_tonemap_vt_outputs),
+    FILTER_QUERY_FUNC(silo_tonemap_vt_query_formats),
+    .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
+    .p.flags        = AVFILTER_FLAG_HWDEVICE,
+};

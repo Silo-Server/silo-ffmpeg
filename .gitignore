@@ -1,0 +1,13 @@
+build/
+dist/
+out/
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.ptx
+*.metallib
+*.tar.gz
+*.sha256
+.DS_Store
