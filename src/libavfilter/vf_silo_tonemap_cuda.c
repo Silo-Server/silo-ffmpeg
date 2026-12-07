@@ -80,6 +80,10 @@ typedef struct SiloLutSlot {
     uint64_t last_used;
     int lut_n;
     int is_u8res;
+    int has_3d_lut;
+    int is_dovi_ipt;
+    int need_gamut_lut;
+    uint64_t gamut_hash;
     CUarray array3d;
     CUtexObject tex3d;
     CUsurfObject surf3d;
@@ -118,10 +122,13 @@ typedef struct SiloTonemapCUDAContext {
     int in_w, in_h;
     int out_w, out_h;
     int is_scaled;
+    int use_mitchell_scaled;
+    int need_3d_lut;
     int lut_n;
     int use_u8res;
 
     CUmodule cu_module;
+    CUfunction cu_func_gamut_lut_gen;
     CUfunction cu_func_lut_u8res;
     CUfunction cu_func_lut_f16;
     CUfunction cu_func_p010_u8res_bilerp;
@@ -130,6 +137,28 @@ typedef struct SiloTonemapCUDAContext {
     CUfunction cu_func_generic_2x2;
     CUfunction cu_func_scale_p010;
     CUfunction cu_func_scale_generic;
+    CUfunction cu_func_mitchell_h_y;
+    CUfunction cu_func_mitchell_h_uv;
+    CUfunction cu_func_mitchell_v_tonemap_444;
+    CUfunction cu_func_chroma_h_mitchell_420;
+    CUfunction cu_func_chroma_v_mitchell_420;
+    CUfunction cu_func_dovi_linearize_4k;
+    CUfunction cu_func_mitchell_h_rgb;
+    CUfunction cu_func_mitchell_v_tonemap_rgb;
+
+    CUdeviceptr d_horiz_y;
+    CUdeviceptr d_horiz_uv;
+    CUdeviceptr d_tm_uv;
+    CUdeviceptr d_dovi_rgb;
+    CUdeviceptr d_dovi_hrgb;
+    size_t dovi_in_plane_bytes;
+    size_t dovi_h_plane_bytes;
+
+    CUarray gamut_array;
+    CUsurfObject gamut_surf;
+    CUtexObject gamut_tex;
+    uint64_t gamut_hash;
+    int gamut_valid;
 
     tcuSurfObjectCreate  *cuSurfObjectCreate;
     tcuSurfObjectDestroy *cuSurfObjectDestroy;
@@ -259,6 +288,228 @@ static void clear_raw_entry(SiloRawMetaEntry *e)
     e->valid = 0;
 }
 
+static void free_scale_buffers(AVFilterContext *ctx)
+{
+    SiloTonemapCUDAContext *s = ctx->priv;
+    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
+
+    if (s->d_horiz_y) {
+        CHECK_CU(cu->cuMemFree(s->d_horiz_y));
+        s->d_horiz_y = 0;
+    }
+    if (s->d_horiz_uv) {
+        CHECK_CU(cu->cuMemFree(s->d_horiz_uv));
+        s->d_horiz_uv = 0;
+    }
+    if (s->d_tm_uv) {
+        CHECK_CU(cu->cuMemFree(s->d_tm_uv));
+        s->d_tm_uv = 0;
+    }
+    if (s->d_dovi_rgb) {
+        CHECK_CU(cu->cuMemFree(s->d_dovi_rgb));
+        s->d_dovi_rgb = 0;
+    }
+    if (s->d_dovi_hrgb) {
+        CHECK_CU(cu->cuMemFree(s->d_dovi_hrgb));
+        s->d_dovi_hrgb = 0;
+    }
+    s->dovi_in_plane_bytes = 0;
+    s->dovi_h_plane_bytes  = 0;
+}
+
+static int alloc_scale_buffers(AVFilterContext *ctx)
+{
+    SiloTonemapCUDAContext *s = ctx->priv;
+    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
+    int in_ch  = (s->in_h + 1) >> 1;
+    int out_cw = (s->out_w + 1) >> 1;
+    size_t hy_bytes  = (size_t)s->out_w * (size_t)s->in_h * sizeof(float);
+    size_t huv_elems = FFMAX((size_t)s->out_w * (size_t)in_ch,
+                             (size_t)out_cw * (size_t)s->out_h);
+    size_t huv_bytes = huv_elems * 2 * sizeof(float);
+    size_t tm_bytes  = (size_t)s->out_w * (size_t)s->out_h * 2 * sizeof(float);
+    int ret;
+
+    free_scale_buffers(ctx);
+
+    ret = CHECK_CU(cu->cuMemAlloc(&s->d_horiz_y, hy_bytes));
+    if (ret < 0)
+        goto fail;
+    ret = CHECK_CU(cu->cuMemAlloc(&s->d_horiz_uv, huv_bytes));
+    if (ret < 0)
+        goto fail;
+    ret = CHECK_CU(cu->cuMemAlloc(&s->d_tm_uv, tm_bytes));
+    if (ret < 0)
+        goto fail;
+    return 0;
+
+fail:
+    free_scale_buffers(ctx);
+    return ret;
+}
+
+static int ensure_dovi_scale_buffers(AVFilterContext *ctx)
+{
+    SiloTonemapCUDAContext *s = ctx->priv;
+    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
+    int ret;
+
+    if (s->d_dovi_rgb && s->d_dovi_hrgb)
+        return 0;
+
+    size_t in_plane_floats = FFALIGN((size_t)s->in_w * (size_t)s->in_h, 64);
+    size_t h_plane_floats  = FFALIGN((size_t)s->out_w * (size_t)s->in_h, 64);
+    size_t in_plane_bytes  = in_plane_floats * sizeof(float);
+    size_t h_plane_bytes   = h_plane_floats * sizeof(float);
+
+    ret = CHECK_CU(cu->cuMemAlloc(&s->d_dovi_rgb, in_plane_bytes * 3));
+    if (ret < 0)
+        return ret;
+    ret = CHECK_CU(cu->cuMemAlloc(&s->d_dovi_hrgb, h_plane_bytes * 3));
+    if (ret < 0) {
+        CHECK_CU(cu->cuMemFree(s->d_dovi_rgb));
+        s->d_dovi_rgb = 0;
+        return ret;
+    }
+
+    s->dovi_in_plane_bytes = in_plane_bytes;
+    s->dovi_h_plane_bytes  = h_plane_bytes;
+    return 0;
+}
+
+static inline void extract_chroma_shifts(enum AVChromaLocation loc,
+                                         float *shift_x, float *shift_y)
+{
+    switch (loc) {
+    case AVCHROMA_LOC_TOPLEFT:
+        *shift_x = 0.25f;
+        *shift_y = 0.25f;
+        break;
+    case AVCHROMA_LOC_CENTER:
+        *shift_x = 0.0f;
+        *shift_y = 0.0f;
+        break;
+    case AVCHROMA_LOC_TOP:
+        *shift_x = 0.0f;
+        *shift_y = 0.25f;
+        break;
+    case AVCHROMA_LOC_BOTTOMLEFT:
+        *shift_x = 0.25f;
+        *shift_y = -0.25f;
+        break;
+    case AVCHROMA_LOC_BOTTOM:
+        *shift_x = 0.0f;
+        *shift_y = -0.25f;
+        break;
+    case AVCHROMA_LOC_LEFT:
+    default:
+        *shift_x = 0.25f;
+        *shift_y = 0.0f;
+        break;
+    }
+}
+
+static uint64_t compute_gamut_lut_hash(const SiloColorResolved *r)
+{
+    uint64_t h0 = 0x243F6A8885A308D3ULL;
+    uint64_t h1 = 0x13198A2E03707344ULL;
+    hash_bytes_128(&h0, &h1, (const uint8_t *)r->src_lms_to_rgb, sizeof(r->src_lms_to_rgb));
+    hash_bytes_128(&h0, &h1, (const uint8_t *)r->dst_rgb_to_lms, sizeof(r->dst_rgb_to_lms));
+    hash_bytes_128(&h0, &h1, (const uint8_t *)r->dst_lms_to_rgb, sizeof(r->dst_lms_to_rgb));
+    float fvals[7] = {
+        r->gamut_min_pq, r->gamut_max_pq,
+        r->gamut_min_rgb, r->gamut_max_rgb,
+        r->perceptual_deadzone, r->perceptual_strength, r->softclip_knee
+    };
+    hash_bytes_128(&h0, &h1, (const uint8_t *)fvals, sizeof(fvals));
+    return h0 ^ (h1 * 0x9E3779B97F4A7C15ULL);
+}
+
+static void destroy_gamut_lut(AVFilterContext *ctx)
+{
+    SiloTonemapCUDAContext *s = ctx->priv;
+    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
+
+    if (s->gamut_tex) {
+        CHECK_CU(cu->cuTexObjectDestroy(s->gamut_tex));
+        s->gamut_tex = 0;
+    }
+    if (s->gamut_surf && s->cuSurfObjectDestroy) {
+        CHECK_CU(s->cuSurfObjectDestroy(s->gamut_surf));
+        s->gamut_surf = 0;
+    }
+    if (s->gamut_array) {
+        CHECK_CU(cu->cuArrayDestroy(s->gamut_array));
+        s->gamut_array = 0;
+    }
+    s->gamut_valid = 0;
+    s->gamut_hash  = 0;
+}
+
+static int ensure_gamut_lut(AVFilterContext *ctx, CUdeviceptr d_params, uint64_t ghash)
+{
+    SiloTonemapCUDAContext *s = ctx->priv;
+    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
+    int ret;
+
+    if (s->gamut_valid && s->gamut_tex && s->gamut_hash == ghash)
+        return 0;
+
+    if (!s->gamut_array) {
+        CUDA_ARRAY3D_DESCRIPTOR adesc;
+        memset(&adesc, 0, sizeof(adesc));
+        adesc.Width       = 48;
+        adesc.Height      = 32;
+        adesc.Depth       = 256;
+        adesc.Format      = CU_AD_FORMAT_UNSIGNED_INT16;
+        adesc.NumChannels = 4;
+        adesc.Flags       = CUDA_ARRAY3D_SURFACE_LDST;
+
+        ret = CHECK_CU(cu->cuArray3DCreate(&s->gamut_array, &adesc));
+        if (ret < 0)
+            goto fail;
+
+        CUDA_RESOURCE_DESC rdesc;
+        memset(&rdesc, 0, sizeof(rdesc));
+        rdesc.resType = CU_RESOURCE_TYPE_ARRAY;
+        rdesc.res.array.hArray = s->gamut_array;
+
+        ret = CHECK_CU(s->cuSurfObjectCreate(&s->gamut_surf, &rdesc));
+        if (ret < 0)
+            goto fail;
+
+        CUDA_TEXTURE_DESC tdesc;
+        memset(&tdesc, 0, sizeof(tdesc));
+        tdesc.addressMode[0] = CU_TR_ADDRESS_MODE_CLAMP;
+        tdesc.addressMode[1] = CU_TR_ADDRESS_MODE_CLAMP;
+        tdesc.addressMode[2] = CU_TR_ADDRESS_MODE_CLAMP;
+        tdesc.filterMode     = CU_TR_FILTER_MODE_LINEAR;
+        tdesc.flags          = 2; /* CU_TRSF_NORMALIZED_COORDINATES */
+
+        ret = CHECK_CU(cu->cuTexObjectCreate(&s->gamut_tex, &rdesc, &tdesc, NULL));
+        if (ret < 0)
+            goto fail;
+    }
+
+    {
+        void *args[] = { &s->gamut_surf, &d_params };
+        ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_gamut_lut_gen,
+                                          DIV_UP(48, 8), DIV_UP(32, 8), DIV_UP(256, 4),
+                                          8, 8, 4,
+                                          0, s->hwctx->stream, args, NULL));
+        if (ret < 0)
+            return ret;
+    }
+
+    s->gamut_hash  = ghash;
+    s->gamut_valid = 1;
+    return 0;
+
+fail:
+    destroy_gamut_lut(ctx);
+    return ret;
+}
+
 static void destroy_lut_slot(AVFilterContext *ctx, SiloLutSlot *slot)
 {
     SiloTonemapCUDAContext *s = ctx->priv;
@@ -283,16 +534,32 @@ static void destroy_lut_slot(AVFilterContext *ctx, SiloLutSlot *slot)
     slot->valid = 0;
     slot->hash = 0;
     slot->lut_n = 0;
+    slot->has_3d_lut = 0;
+    slot->is_dovi_ipt = 0;
+    slot->need_gamut_lut = 0;
+    slot->gamut_hash = 0;
 }
 
-static int ensure_lut_slot_storage(AVFilterContext *ctx, SiloLutSlot *slot, int lut_n, int is_u8res)
+static int ensure_lut_slot_storage(AVFilterContext *ctx, SiloLutSlot *slot,
+                                   int lut_n, int is_u8res, int need_3d_lut)
 {
     SiloTonemapCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
     int ret;
 
-    if (slot->array3d && slot->lut_n == lut_n && slot->is_u8res == is_u8res &&
-        slot->tex3d && slot->surf3d && slot->d_params)
+    if (!need_3d_lut) {
+        if (slot->d_params && !slot->has_3d_lut)
+            return 0;
+        destroy_lut_slot(ctx, slot);
+        ret = CHECK_CU(cu->cuMemAlloc(&slot->d_params, sizeof(SiloColorResolved)));
+        if (ret < 0)
+            goto fail;
+        slot->has_3d_lut = 0;
+        return 0;
+    }
+
+    if (slot->has_3d_lut && slot->array3d && slot->lut_n == lut_n &&
+        slot->is_u8res == is_u8res && slot->tex3d && slot->surf3d && slot->d_params)
         return 0;
 
     destroy_lut_slot(ctx, slot);
@@ -337,6 +604,7 @@ static int ensure_lut_slot_storage(AVFilterContext *ctx, SiloLutSlot *slot, int 
 
     slot->lut_n = lut_n;
     slot->is_u8res = is_u8res;
+    slot->has_3d_lut = 1;
     return 0;
 
 fail:
@@ -380,6 +648,8 @@ static av_cold void uninit(AVFilterContext *ctx)
         CudaFunctions *cu = s->hwctx->internal->cuda_dl;
         CUcontext dummy;
         if (CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx)) >= 0) {
+            free_scale_buffers(ctx);
+            destroy_gamut_lut(ctx);
             for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++)
                 destroy_lut_slot(ctx, &s->lut_cache[i]);
             if (s->cu_module) {
@@ -440,6 +710,8 @@ static av_cold int config_props(AVFilterLink *outlink)
         return ret;
     }
     s->is_scaled = (s->out_w != s->in_w || s->out_h != s->in_h);
+    s->use_mitchell_scaled = (s->is_scaled && s->opt.quality != SILO_QUALITY_FAST);
+    s->need_3d_lut = !s->use_mitchell_scaled;
 
     outlink->w = s->out_w;
     outlink->h = s->out_h;
@@ -499,6 +771,8 @@ static av_cold int config_props(AVFilterLink *outlink)
             goto fail_pop;
     }
 
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_gamut_lut_gen, s->cu_module, "silo_gamut_lut_gen_u16"));
+    if (ret < 0) goto fail_pop;
     ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_lut_u8res, s->cu_module, "silo_lut_gen_u8res"));
     if (ret < 0) goto fail_pop;
     ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_lut_f16, s->cu_module, "silo_lut_gen_f16"));
@@ -515,6 +789,36 @@ static av_cold int config_props(AVFilterLink *outlink)
     if (ret < 0) goto fail_pop;
     ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_scale_generic, s->cu_module, "silo_tonemap_scale_generic"));
     if (ret < 0) goto fail_pop;
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_mitchell_h_y, s->cu_module, "silo_mitchell_h_y"));
+    if (ret < 0) goto fail_pop;
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_mitchell_h_uv, s->cu_module, "silo_mitchell_h_uv"));
+    if (ret < 0) goto fail_pop;
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_mitchell_v_tonemap_444, s->cu_module, "silo_mitchell_v_tonemap_444"));
+    if (ret < 0) goto fail_pop;
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_chroma_h_mitchell_420, s->cu_module, "silo_chroma_h_mitchell_420"));
+    if (ret < 0) goto fail_pop;
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_chroma_v_mitchell_420, s->cu_module, "silo_chroma_v_mitchell_420"));
+    if (ret < 0) goto fail_pop;
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_dovi_linearize_4k, s->cu_module, "silo_dovi_linearize_4k"));
+    if (ret < 0) goto fail_pop;
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_mitchell_h_rgb, s->cu_module, "silo_mitchell_h_rgb"));
+    if (ret < 0) goto fail_pop;
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_mitchell_v_tonemap_rgb, s->cu_module, "silo_mitchell_v_tonemap_rgb"));
+    if (ret < 0) goto fail_pop;
+
+    for (int i = 0; i < SILO_RAW_CACHE_SLOTS; i++)
+        clear_raw_entry(&s->raw_cache[i]);
+    s->last_raw_idx = -1;
+    for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++)
+        destroy_lut_slot(ctx, &s->lut_cache[i]);
+
+    if (s->use_mitchell_scaled) {
+        ret = alloc_scale_buffers(ctx);
+        if (ret < 0)
+            goto fail_pop;
+    } else {
+        free_scale_buffers(ctx);
+    }
 
     CHECK_CU(cu->cuCtxPopCurrent(&dummy));
 
@@ -621,7 +925,7 @@ static int acquire_lut_slot(AVFilterContext *ctx, const AVFrame *in, int *out_sl
         }
 
         SiloLutSlot *slot = &s->lut_cache[slot_idx];
-        int ret = ensure_lut_slot_storage(ctx, slot, s->lut_n, s->use_u8res);
+        int ret = ensure_lut_slot_storage(ctx, slot, s->lut_n, s->use_u8res, s->need_3d_lut);
         if (ret < 0)
             return ret;
 
@@ -630,22 +934,36 @@ static int acquire_lut_slot(AVFilterContext *ctx, const AVFrame *in, int *out_sl
         if (ret < 0)
             return ret;
 
-        int lut_n = s->lut_n;
-        void *gen_args[] = { &slot->surf3d, &slot->d_params, &lut_n };
-        CUfunction gen_fn = s->use_u8res ? s->cu_func_lut_u8res : s->cu_func_lut_f16;
-        ret = CHECK_CU(cu->cuLaunchKernel(gen_fn,
-                                          DIV_UP(lut_n, 8), DIV_UP(lut_n, 8), DIV_UP(lut_n, 4),
-                                          8, 8, 4,
-                                          0, s->hwctx->stream, gen_args, NULL));
-        if (ret < 0)
-            return ret;
-
-        float n_scale  = (float)(lut_n - 1) / (float)lut_n;
-        float n_offset = 0.5f / (float)lut_n;
-        for (int c = 0; c < 3; c++) {
-            slot->tex_scale[c]  = s->in_inv_max * resolved.lut_scale[c] * n_scale;
-            slot->tex_offset[c] = resolved.lut_offset[c] * n_scale + n_offset;
+        int need_gamut = (resolved.need_gamut_map && resolved.gamut_mode == SILO_GAMUT_PERCEPTUAL);
+        uint64_t ghash = need_gamut ? compute_gamut_lut_hash(&resolved) : 0;
+        if (need_gamut) {
+            ret = ensure_gamut_lut(ctx, slot->d_params, ghash);
+            if (ret < 0)
+                return ret;
         }
+        CUtexObject gtex = need_gamut ? s->gamut_tex : 0;
+
+        if (s->need_3d_lut) {
+            int lut_n = s->lut_n;
+            void *gen_args[] = { &slot->surf3d, &slot->d_params, &gtex, &lut_n };
+            CUfunction gen_fn = s->use_u8res ? s->cu_func_lut_u8res : s->cu_func_lut_f16;
+            ret = CHECK_CU(cu->cuLaunchKernel(gen_fn,
+                                              DIV_UP(lut_n, 8), DIV_UP(lut_n, 8), DIV_UP(lut_n, 4),
+                                              8, 8, 4,
+                                              0, s->hwctx->stream, gen_args, NULL));
+            if (ret < 0)
+                return ret;
+
+            float n_scale  = (float)(lut_n - 1) / (float)lut_n;
+            float n_offset = 0.5f / (float)lut_n;
+            for (int c = 0; c < 3; c++) {
+                slot->tex_scale[c]  = s->in_inv_max * resolved.lut_scale[c] * n_scale;
+                slot->tex_offset[c] = resolved.lut_offset[c] * n_scale + n_offset;
+            }
+        }
+        slot->is_dovi_ipt = resolved.src_is_dovi_ipt;
+        slot->need_gamut_lut = need_gamut;
+        slot->gamut_hash = ghash;
         slot->hash  = resolved.hash;
         slot->valid = 1;
     }
@@ -739,6 +1057,8 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
         out->sample_aspect_ratio = outlink->sample_aspect_ratio;
         out->crop_top = out->crop_bottom = out->crop_left = out->crop_right = 0;
     }
+    if (s->use_mitchell_scaled)
+        out->chroma_location = AVCHROMA_LOC_LEFT;
     out->color_trc       = (enum AVColorTransferCharacteristic)(s->opt.transfer >= 0 ? s->opt.transfer : AVCOL_TRC_BT709);
     out->colorspace      = (enum AVColorSpace)(s->opt.matrix >= 0 ? s->opt.matrix : AVCOL_SPC_BT709);
     out->color_primaries = (enum AVColorPrimaries)(s->opt.primaries >= 0 ? s->opt.primaries : AVCOL_PRI_BT709);
@@ -764,7 +1084,124 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
         float sv = slot->tex_scale[2],  ov = slot->tex_offset[2];
         int is_u8res = slot->is_u8res;
 
-        if (!s->is_scaled && s->in_fmt == AV_PIX_FMT_P010 &&
+        if (s->use_mitchell_scaled) {
+            int iw = s->in_w, ih = s->in_h, ow = s->out_w, oh = s->out_h;
+            int in_cw = (iw + 1) >> 1, in_ch = (ih + 1) >> 1;
+            int out_cw = (ow + 1) >> 1, out_ch = (oh + 1) >> 1;
+            int in_fid = s->in_fmt_id, out_fid = s->out_fmt_id;
+            int dither = s->opt.dither;
+            float inv_max = s->in_inv_max;
+            float chroma_shift_x, chroma_shift_y;
+            CUdeviceptr d_params = slot->d_params;
+            if (slot->need_gamut_lut) {
+                ret = ensure_gamut_lut(ctx, d_params, slot->gamut_hash);
+                if (ret < 0)
+                    goto fail;
+            }
+            CUtexObject gamut_tex = slot->need_gamut_lut ? s->gamut_tex : 0;
+
+            extract_chroma_shifts(in->chroma_location, &chroma_shift_x, &chroma_shift_y);
+
+            if (slot->is_dovi_ipt) {
+                ret = ensure_dovi_scale_buffers(ctx);
+                if (ret < 0)
+                    goto fail;
+
+                CUdeviceptr d_r  = s->d_dovi_rgb;
+                CUdeviceptr d_g  = s->d_dovi_rgb + s->dovi_in_plane_bytes;
+                CUdeviceptr d_b  = s->d_dovi_rgb + s->dovi_in_plane_bytes * 2;
+                CUdeviceptr d_hr = s->d_dovi_hrgb;
+                CUdeviceptr d_hg = s->d_dovi_hrgb + s->dovi_h_plane_bytes;
+                CUdeviceptr d_hb = s->d_dovi_hrgb + s->dovi_h_plane_bytes * 2;
+
+                void *lin_args[] = {
+                    &src_y, &src_u, &src_v,
+                    &src_y_stride, &src_u_stride, &src_v_stride,
+                    &d_r, &d_g, &d_b,
+                    &iw, &ih, &in_fid, &inv_max,
+                    &chroma_shift_x, &chroma_shift_y, &d_params, &gamut_tex
+                };
+                ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_dovi_linearize_4k,
+                                                  DIV_UP(iw, 32), DIV_UP(ih, 8), 1,
+                                                  32, 8, 1,
+                                                  0, s->hwctx->stream, lin_args, NULL));
+                if (ret < 0) goto fail;
+
+                void *hrgb_args[] = {
+                    &d_r, &d_g, &d_b,
+                    &d_hr, &d_hg, &d_hb,
+                    &iw, &ih, &ow
+                };
+                ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_h_rgb,
+                                                  DIV_UP(ow, 32), DIV_UP(ih, 8), 1,
+                                                  32, 8, 1,
+                                                  0, s->hwctx->stream, hrgb_args, NULL));
+                if (ret < 0) goto fail;
+
+                void *vrgb_args[] = {
+                    &d_hr, &d_hg, &d_hb,
+                    &dst_y, &dst_y_stride, &s->d_tm_uv,
+                    &ih, &ow, &oh, &dither, &d_params, &gamut_tex
+                };
+                ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_v_tonemap_rgb,
+                                                  DIV_UP(ow, 32), DIV_UP(oh, 8), 1,
+                                                  32, 8, 1,
+                                                  0, s->hwctx->stream, vrgb_args, NULL));
+                if (ret < 0) goto fail;
+            } else {
+                void *hy_args[] = {
+                    &src_y, &src_y_stride, &s->d_horiz_y,
+                    &iw, &ih, &ow, &in_fid, &inv_max
+                };
+                ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_h_y,
+                                                  DIV_UP(ow, 32), DIV_UP(ih, 8), 1,
+                                                  32, 8, 1,
+                                                  0, s->hwctx->stream, hy_args, NULL));
+                if (ret < 0) goto fail;
+
+                void *huv_args[] = {
+                    &src_u, &src_v, &src_u_stride, &src_v_stride, &s->d_horiz_uv,
+                    &in_cw, &in_ch, &ow, &in_fid, &inv_max, &chroma_shift_x
+                };
+                ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_h_uv,
+                                                  DIV_UP(ow, 32), DIV_UP(in_ch, 8), 1,
+                                                  32, 8, 1,
+                                                  0, s->hwctx->stream, huv_args, NULL));
+                if (ret < 0) goto fail;
+
+                void *vtm_args[] = {
+                    &s->d_horiz_y, &s->d_horiz_uv,
+                    &dst_y, &dst_y_stride, &s->d_tm_uv,
+                    &ih, &in_ch, &ow, &oh, &dither, &chroma_shift_y, &d_params, &gamut_tex
+                };
+                ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_v_tonemap_444,
+                                                  DIV_UP(ow, 32), DIV_UP(oh, 8), 1,
+                                                  32, 8, 1,
+                                                  0, s->hwctx->stream, vtm_args, NULL));
+                if (ret < 0) goto fail;
+            }
+
+            /* Separable 4:4:4 -> 4:2:0 Mitchell chroma downsampling (reuses d_horiz_uv) */
+            void *ch_args[] = {
+                &s->d_tm_uv, &s->d_horiz_uv,
+                &ow, &oh, &out_cw
+            };
+            ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_chroma_h_mitchell_420,
+                                              DIV_UP(out_cw, 32), DIV_UP(oh, 8), 1,
+                                              32, 8, 1,
+                                              0, s->hwctx->stream, ch_args, NULL));
+            if (ret < 0) goto fail;
+
+            void *cv_args[] = {
+                &s->d_horiz_uv, &dst_u, &dst_v,
+                &dst_u_stride, &dst_v_stride,
+                &out_cw, &oh, &out_ch, &out_fid, &dither
+            };
+            ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_chroma_v_mitchell_420,
+                                              DIV_UP(out_cw, 32), DIV_UP(out_ch, 8), 1,
+                                              32, 8, 1,
+                                              0, s->hwctx->stream, cv_args, NULL));
+        } else if (!s->is_scaled && s->in_fmt == AV_PIX_FMT_P010 &&
             s->out_fmt == AV_PIX_FMT_NV12 && !s->opt.dither) {
             int w = s->in_w, h = s->in_h;
             float sy16 = sy * (1.0f / 64.0f);

@@ -88,6 +88,13 @@ typedef enum SiloOutputTransfer {
     SILO_OUT_TRC_GAMMA22
 } SiloOutputTransfer;
 
+typedef struct SiloPrimariesXY {
+    float rx, ry;
+    float gx, gy;
+    float bx, by;
+    float wx, wy;
+} SiloPrimariesXY;
+
 typedef struct SiloDoviComp {
     int num_pivots;
     float pivots[SILO_DOVI_MAX_PIVOTS];
@@ -147,6 +154,8 @@ typedef struct SiloFrameColorDesc {
     float mdcv_max_nits;
     float max_cll_nits;
     float max_fall_nits;
+    int has_mdcv_primaries;
+    SiloPrimariesXY mdcv_prim;
 
     int apply_dovi;
     int apply_hdr10p;
@@ -246,7 +255,7 @@ _Static_assert(offsetof(SiloColorResolved, hue_max_c) == 4164, "SiloColorResolve
 /* Static cache for expensive one-time gamut hue tables */
 typedef struct SiloColorState {
     int initialized;
-    SiloPrimaries cached_src_prim;
+    SiloPrimariesXY cached_src_prim_xy;
     SiloPrimaries cached_dst_prim;
     float cached_dst_min_pq;
     float cached_dst_max_pq;

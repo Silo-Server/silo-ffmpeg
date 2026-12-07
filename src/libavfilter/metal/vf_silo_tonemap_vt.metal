@@ -50,6 +50,10 @@ using namespace metal;
 
 #define SILO_PI 3.14159265358979323846f
 
+#define SILO_GAMUT_LUT_I 48
+#define SILO_GAMUT_LUT_C 32
+#define SILO_GAMUT_LUT_H 256
+
 /* Exact binary match to SiloDoviComp / SiloDoviParams / SiloColorResolved in silo_color.h */
 struct SiloDoviComp {
     int     num_pivots;
@@ -163,6 +167,27 @@ struct SiloApplyParams {
     float uv_scale_off_x;
     float uv_scale_off_y;
 };
+
+struct SiloMitchellParams {
+    uint     in_w;
+    uint     in_h;
+    uint     in_cw;
+    uint     in_ch;
+    uint     out_w;
+    uint     out_h;
+    uint     out_cw;
+    uint     out_ch;
+    float    bit_scale;
+    float    chroma_shift_x;
+    float    chroma_shift_y;
+    float    dv_chroma_dx;
+    float    dv_chroma_dy;
+    uint     _pad;
+    uint64_t dovi_in_plane_stride;
+    uint64_t dovi_h_plane_stride;
+};
+
+static_assert(sizeof(SiloMitchellParams) == 72, "SiloMitchellParams ABI mismatch");
 
 constant bool k_enable_dither [[function_constant(0)]];
 
@@ -332,23 +357,101 @@ static inline float3 eval_dovi_reshape(constant SiloDoviParams &dv, float3 sig_i
     return float3(out_v[0], out_v[1], out_v[2]);
 }
 
-/*
- * Kernel 1: On-GPU 3D YCbCr LUT generator (N x N x N -> RGBA16Float 3D texture)
- * Axis mapping: gid.x = Y, gid.y = Cb, gid.z = Cr.
- */
-kernel void silo_lut_gen_metal(constant SiloColorResolved &r [[buffer(0)]],
-                               constant uint &lut_n [[buffer(1)]],
-                               texture3d<half, access::write> lut_out [[texture(0)]],
-                               uint3 gid [[thread_position_in_grid]])
+/* ---- Hardware samplers ---- */
+constexpr sampler s3d_lut(coord::normalized, address::clamp_to_edge, filter::linear);
+constexpr sampler s2d_lin(coord::normalized, address::clamp_to_edge, filter::linear);
+
+static inline float3 eval_from_lms10k_metal(constant SiloColorResolved &r,
+                                            float3 lms10k,
+                                            texture3d<float, access::sample> gamut_lut)
 {
-    if (gid.x >= lut_n || gid.y >= lut_n || gid.z >= lut_n)
-        return;
+    /* LMS (10k-normalized) -> IPT */
+    float3 lmspq = float3(
+        pq_oetf_10k(lms10k.x),
+        pq_oetf_10k(lms10k.y),
+        pq_oetf_10k(lms10k.z)
+    );
+    float3 ipt = mat3_apply_c(k_lms2ipt, lmspq);
 
-    float inv_n = 1.0f / float(lut_n - 1);
-    float y_in  = r.lut_min[0] + (float(gid.x) * inv_n) * (r.lut_max[0] - r.lut_min[0]);
-    float cb_in = r.lut_min[1] + (float(gid.y) * inv_n) * (r.lut_max[1] - r.lut_min[1]);
-    float cr_in = r.lut_min[2] + (float(gid.z) * inv_n) * (r.lut_max[2] - r.lut_min[2]);
+    /* Tone mapping in IPT intensity + exact libplacebo gamut-volume desaturation */
+    if (r.need_tone_map != 0) {
+        float i_orig = ipt.x;
+        float i_new = eval_eetf_lut(r, i_orig);
+        ipt.x = i_new;
 
+        float h_orig = ((i_orig - 6.0f) * i_orig + 9.0f) * i_orig;
+        float h_new  = ((i_new  - 6.0f) * i_new  + 9.0f) * i_new;
+        float sat = 1.0f;
+        if (i_new > 1e-6f && h_orig > 1e-6f)
+            sat = min(i_orig / i_new, h_new / h_orig);
+        else if (i_new <= 1e-6f)
+            sat = 0.0f;
+        ipt.y *= sat;
+        ipt.z *= sat;
+    }
+
+    /* Perceptual gamut mapping via precomputed 48x32x256 ICh 3D LUT (matches libplacebo) */
+    float3 dst_rgb10k;
+    if (r.need_gamut_map != 0 && r.gamut_mode == SILO_GAMUT_PERCEPTUAL) {
+        float rng = max(r.gamut_max_pq - r.gamut_min_pq, 1e-6f);
+        float C = sqrt(ipt.y * ipt.y + ipt.z * ipt.z);
+        float h = (C > 1e-7f) ? atan2(ipt.z, ipt.y) : 0.0f;
+        float uI = saturate((ipt.x - r.gamut_min_pq) / rng);
+        float uC = saturate(2.0f * C);
+        float uH = saturate(h * (0.5f / SILO_PI) + 0.5f);
+
+        float3 tc = float3(
+            fma(uI, float(SILO_GAMUT_LUT_I - 1) / float(SILO_GAMUT_LUT_I), 0.5f / float(SILO_GAMUT_LUT_I)),
+            fma(uC, float(SILO_GAMUT_LUT_C - 1) / float(SILO_GAMUT_LUT_C), 0.5f / float(SILO_GAMUT_LUT_C)),
+            fma(uH, float(SILO_GAMUT_LUT_H - 1) / float(SILO_GAMUT_LUT_H), 0.5f / float(SILO_GAMUT_LUT_H))
+        );
+        float4 g = gamut_lut.sample(s3d_lut, tc);
+        ipt = float3(g.x, g.y - (32768.0f / 65535.0f), g.z - (32768.0f / 65535.0f));
+        dst_rgb10k = ipt_to_rgb10k(r.dst_lms_to_rgb, ipt);
+    } else {
+        dst_rgb10k = ipt_to_rgb10k(r.dst_lms_to_rgb, ipt);
+    }
+
+    /* 10k-normalized -> SDR-white-normalized [0..1] + output EOTF^-1 */
+    const float k10k_to_sdr = 10000.0f / SILO_SDR_WHITE_NITS;
+    float3 lin = dst_rgb10k * k10k_to_sdr;
+    float3 rgb_out;
+
+    if (r.dst_trc == SILO_OUT_TRC_BT1886) {
+        float3 v = clamp(lin, 0.0f, 1.0f);
+        rgb_out.x = clamp(silo_pow(v.x * r.bt1886_inv_a, 1.0f / 2.4f) - r.bt1886_b, 0.0f, 1.0f);
+        rgb_out.y = clamp(silo_pow(v.y * r.bt1886_inv_a, 1.0f / 2.4f) - r.bt1886_b, 0.0f, 1.0f);
+        rgb_out.z = clamp(silo_pow(v.z * r.bt1886_inv_a, 1.0f / 2.4f) - r.bt1886_b, 0.0f, 1.0f);
+    } else if (r.dst_trc == SILO_OUT_TRC_BT709) {
+        float inv_span = 1.0f / (r.dst_max_norm - r.dst_min_norm);
+        float3 v = clamp((lin - r.dst_min_norm) * inv_span, 0.0f, 1.0f);
+        rgb_out.x = (v.x < 0.018f) ? (4.5f * v.x) : (1.099f * silo_pow(v.x, 0.45f) - 0.099f);
+        rgb_out.y = (v.y < 0.018f) ? (4.5f * v.y) : (1.099f * silo_pow(v.y, 0.45f) - 0.099f);
+        rgb_out.z = (v.z < 0.018f) ? (4.5f * v.z) : (1.099f * silo_pow(v.z, 0.45f) - 0.099f);
+    } else if (r.dst_trc == SILO_OUT_TRC_SRGB) {
+        float inv_span = 1.0f / (r.dst_max_norm - r.dst_min_norm);
+        float3 v = clamp((lin - r.dst_min_norm) * inv_span, 0.0f, 1.0f);
+        rgb_out.x = (v.x < 0.0031308f) ? (12.92f * v.x) : (1.055f * silo_pow(v.x, 1.0f / 2.4f) - 0.055f);
+        rgb_out.y = (v.y < 0.0031308f) ? (12.92f * v.y) : (1.055f * silo_pow(v.y, 1.0f / 2.4f) - 0.055f);
+        rgb_out.z = (v.z < 0.0031308f) ? (12.92f * v.z) : (1.055f * silo_pow(v.z, 1.0f / 2.4f) - 0.055f);
+    } else {
+        float inv_span = 1.0f / (r.dst_max_norm - r.dst_min_norm);
+        float3 v = clamp((lin - r.dst_min_norm) * inv_span, 0.0f, 1.0f);
+        rgb_out.x = silo_pow(v.x, 1.0f / 2.2f);
+        rgb_out.y = silo_pow(v.y, 1.0f / 2.2f);
+        rgb_out.z = silo_pow(v.z, 1.0f / 2.2f);
+    }
+
+    /* Output RGB -> output YCbCr [0..1] */
+    float3 yuv = mat3_apply_c(r.rgb_to_yuv, rgb_out) +
+                 float3(r.rgb_to_yuv_offset[0], r.rgb_to_yuv_offset[1], r.rgb_to_yuv_offset[2]);
+    return clamp(yuv, 0.0f, 1.0f);
+}
+
+static inline float3 eval_ycbcr_metal(constant SiloColorResolved &r,
+                                      texture3d<float, access::sample> gamut_lut,
+                                      float y_in, float cb_in, float cr_in)
+{
     float3 sig = float3(y_in, cb_in, cr_in);
     float3 lms10k;
 
@@ -400,94 +503,67 @@ kernel void silo_lut_gen_metal(constant SiloColorResolved &r [[buffer(0)]],
         lms10k = mat3_apply_c(r.src_rgb_to_lms, rgb10k);
     }
 
-    /* LMS (10k-normalized) -> IPT */
-    float3 lmspq = float3(
-        pq_oetf_10k(lms10k.x),
-        pq_oetf_10k(lms10k.y),
-        pq_oetf_10k(lms10k.z)
-    );
-    float3 ipt = mat3_apply_c(k_lms2ipt, lmspq);
-
-    /* Tone mapping in IPT intensity + exact libplacebo gamut-volume desaturation */
-    if (r.need_tone_map != 0) {
-        float i_orig = ipt.x;
-        float i_new = eval_eetf_lut(r, i_orig);
-        ipt.x = i_new;
-
-        float h_orig = ((i_orig - 6.0f) * i_orig + 9.0f) * i_orig;
-        float h_new  = ((i_new  - 6.0f) * i_new  + 9.0f) * i_new;
-        float sat = 1.0f;
-        if (i_new > 1e-6f && h_orig > 1e-6f)
-            sat = min(i_orig / i_new, h_new / h_orig);
-        else if (i_new <= 1e-6f)
-            sat = 0.0f;
-        ipt.y *= sat;
-        ipt.z *= sat;
-    }
-
-    /* Perceptual gamut mapping (matches libplacebo pl_gamut_map_perceptual) */
-    float3 dst_rgb10k;
-    if (r.need_gamut_map != 0 && r.gamut_mode == SILO_GAMUT_PERCEPTUAL) {
-        float C = sqrt(ipt.y * ipt.y + ipt.z * ipt.z);
-        float h = (C > 1e-7f) ? atan2(ipt.z, ipt.y) : 0.0f;
-        float maxC = eval_hue_max_c(r, h);
-
-        float3 src_rgb = ipt_to_rgb10k(r.src_lms_to_rgb, ipt);
-        float3 mapped  = rgb10k_to_ipt(r.dst_rgb_to_lms, src_rgb);
-
-        float k = smoothstep(r.perceptual_deadzone, 1.0f, C / maxC) * r.perceptual_strength;
-        ipt = mix(ipt, mapped, k);
-
-        dst_rgb10k = ipt_to_rgb10k(r.dst_lms_to_rgb, ipt);
-        float maxRGB = max(dst_rgb10k.x, max(dst_rgb10k.y, dst_rgb10k.z));
-        dst_rgb10k.x = max(softclip_val(dst_rgb10k.x, maxRGB, r.gamut_max_rgb, r.softclip_knee), r.gamut_min_rgb);
-        dst_rgb10k.y = max(softclip_val(dst_rgb10k.y, maxRGB, r.gamut_max_rgb, r.softclip_knee), r.gamut_min_rgb);
-        dst_rgb10k.z = max(softclip_val(dst_rgb10k.z, maxRGB, r.gamut_max_rgb, r.softclip_knee), r.gamut_min_rgb);
-    } else {
-        dst_rgb10k = ipt_to_rgb10k(r.dst_lms_to_rgb, ipt);
-    }
-
-    /* 10k-normalized -> SDR-white-normalized [0..1] + output EOTF^-1 */
-    const float k10k_to_sdr = 10000.0f / SILO_SDR_WHITE_NITS;
-    float3 lin = dst_rgb10k * k10k_to_sdr;
-    float3 rgb_out;
-
-    if (r.dst_trc == SILO_OUT_TRC_BT1886) {
-        float3 v = clamp(lin, 0.0f, 1.0f);
-        rgb_out.x = clamp(silo_pow(v.x * r.bt1886_inv_a, 1.0f / 2.4f) - r.bt1886_b, 0.0f, 1.0f);
-        rgb_out.y = clamp(silo_pow(v.y * r.bt1886_inv_a, 1.0f / 2.4f) - r.bt1886_b, 0.0f, 1.0f);
-        rgb_out.z = clamp(silo_pow(v.z * r.bt1886_inv_a, 1.0f / 2.4f) - r.bt1886_b, 0.0f, 1.0f);
-    } else if (r.dst_trc == SILO_OUT_TRC_BT709) {
-        float inv_span = 1.0f / (r.dst_max_norm - r.dst_min_norm);
-        float3 v = clamp((lin - r.dst_min_norm) * inv_span, 0.0f, 1.0f);
-        rgb_out.x = (v.x < 0.018f) ? (4.5f * v.x) : (1.099f * silo_pow(v.x, 0.45f) - 0.099f);
-        rgb_out.y = (v.y < 0.018f) ? (4.5f * v.y) : (1.099f * silo_pow(v.y, 0.45f) - 0.099f);
-        rgb_out.z = (v.z < 0.018f) ? (4.5f * v.z) : (1.099f * silo_pow(v.z, 0.45f) - 0.099f);
-    } else if (r.dst_trc == SILO_OUT_TRC_SRGB) {
-        float inv_span = 1.0f / (r.dst_max_norm - r.dst_min_norm);
-        float3 v = clamp((lin - r.dst_min_norm) * inv_span, 0.0f, 1.0f);
-        rgb_out.x = (v.x < 0.0031308f) ? (12.92f * v.x) : (1.055f * silo_pow(v.x, 1.0f / 2.4f) - 0.055f);
-        rgb_out.y = (v.y < 0.0031308f) ? (12.92f * v.y) : (1.055f * silo_pow(v.y, 1.0f / 2.4f) - 0.055f);
-        rgb_out.z = (v.z < 0.0031308f) ? (12.92f * v.z) : (1.055f * silo_pow(v.z, 1.0f / 2.4f) - 0.055f);
-    } else {
-        float inv_span = 1.0f / (r.dst_max_norm - r.dst_min_norm);
-        float3 v = clamp((lin - r.dst_min_norm) * inv_span, 0.0f, 1.0f);
-        rgb_out.x = silo_pow(v.x, 1.0f / 2.2f);
-        rgb_out.y = silo_pow(v.y, 1.0f / 2.2f);
-        rgb_out.z = silo_pow(v.z, 1.0f / 2.2f);
-    }
-
-    /* Output RGB -> output YCbCr [0..1] */
-    float3 yuv = mat3_apply_c(r.rgb_to_yuv, rgb_out) +
-                 float3(r.rgb_to_yuv_offset[0], r.rgb_to_yuv_offset[1], r.rgb_to_yuv_offset[2]);
-    yuv = clamp(yuv, 0.0f, 1.0f);
-
-    lut_out.write(half4(half(yuv.x), half(yuv.y), half(yuv.z), half(0.0h)), gid);
+    return eval_from_lms10k_metal(r, lms10k, gamut_lut);
 }
 
-/* ---- Hardware samplers ---- */
-constexpr sampler s3d_lut(coord::normalized, address::clamp_to_edge, filter::linear);
-constexpr sampler s2d_lin(coord::normalized, address::clamp_to_edge, filter::linear);
+/*
+ * Kernel 0: On-GPU 48x32x256 ICh perceptual gamut 3D LUT (RGBA16Unorm)
+ */
+kernel void silo_gamut_lut_gen_metal(constant SiloColorResolved &r [[buffer(0)]],
+                                     texture3d<float, access::write> gamut_out [[texture(0)]],
+                                     uint3 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= SILO_GAMUT_LUT_I || gid.y >= SILO_GAMUT_LUT_C || gid.z >= SILO_GAMUT_LUT_H)
+        return;
+
+    float I = mix(r.gamut_min_pq, r.gamut_max_pq, float(gid.x) / float(SILO_GAMUT_LUT_I - 1));
+    float C = 0.5f * (float(gid.y) / float(SILO_GAMUT_LUT_C - 1));
+    float h = -SILO_PI + 2.0f * SILO_PI * (float(gid.z) / float(SILO_GAMUT_LUT_H - 1));
+
+    float3 ipt = float3(I, C * cos(h), C * sin(h));
+    float maxC = eval_hue_max_c(r, h);
+
+    float3 src_rgb = ipt_to_rgb10k(r.src_lms_to_rgb, ipt);
+    float3 mapped  = rgb10k_to_ipt(r.dst_rgb_to_lms, src_rgb);
+
+    float k = smoothstep(r.perceptual_deadzone, 1.0f, C / maxC) * r.perceptual_strength;
+    ipt = mix(ipt, mapped, k);
+
+    float3 dst_rgb = ipt_to_rgb10k(r.dst_lms_to_rgb, ipt);
+    float maxRGB = max(dst_rgb.x, max(dst_rgb.y, dst_rgb.z));
+    dst_rgb.x = max(softclip_val(dst_rgb.x, maxRGB, r.gamut_max_rgb, r.softclip_knee), r.gamut_min_rgb);
+    dst_rgb.y = max(softclip_val(dst_rgb.y, maxRGB, r.gamut_max_rgb, r.softclip_knee), r.gamut_min_rgb);
+    dst_rgb.z = max(softclip_val(dst_rgb.z, maxRGB, r.gamut_max_rgb, r.softclip_knee), r.gamut_min_rgb);
+
+    float3 out_ipt = rgb10k_to_ipt(r.dst_rgb_to_lms, dst_rgb);
+    gamut_out.write(float4(
+        saturate(out_ipt.x),
+        saturate(out_ipt.y + (32768.0f / 65535.0f)),
+        saturate(out_ipt.z + (32768.0f / 65535.0f)),
+        1.0f), gid);
+}
+
+/*
+ * Kernel 1: On-GPU 3D YCbCr LUT generator (N x N x N -> RGB10A2Unorm 3D texture)
+ * Axis mapping: gid.x = Y, gid.y = Cb, gid.z = Cr.
+ */
+kernel void silo_lut_gen_metal(constant SiloColorResolved &r [[buffer(0)]],
+                               constant uint &lut_n [[buffer(1)]],
+                               texture3d<half, access::write> lut_out [[texture(0)]],
+                               texture3d<float, access::sample> gamut_lut [[texture(1)]],
+                               uint3 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= lut_n || gid.y >= lut_n || gid.z >= lut_n)
+        return;
+
+    float inv_n = 1.0f / float(lut_n - 1);
+    float y_in  = r.lut_min[0] + (float(gid.x) * inv_n) * (r.lut_max[0] - r.lut_min[0]);
+    float cb_in = r.lut_min[1] + (float(gid.y) * inv_n) * (r.lut_max[1] - r.lut_min[1]);
+    float cr_in = r.lut_min[2] + (float(gid.z) * inv_n) * (r.lut_max[2] - r.lut_min[2]);
+
+    float3 yuv = eval_ycbcr_metal(r, gamut_lut, y_in, cb_in, cr_in);
+    lut_out.write(half4(half(yuv.x), half(yuv.y), half(yuv.z), half(0.0h)), gid);
+}
 
 static inline half bayer_offset(uint x, uint y)
 {
@@ -782,4 +858,328 @@ kernel void silo_tonemap_apply_scale(texture2d<float, access::sample> in_y   [[t
     out_y.write(half4(o01.x, 0.0h, 0.0h, 1.0h), uint2(x,     y + 1));
     out_y.write(half4(o11.x, 0.0h, 0.0h, 1.0h), uint2(x + 1, y + 1));
     out_uv.write(half4(ouv.x, ouv.y, 0.0h, 1.0h), gid);
+}
+
+/* ============================================================================
+ * Reference-grade Separable Mitchell-Netravali 4:4:4 + Exact Analytical
+ * Tone/Gamut Mapping + Mitchell 4:2:0 (plus DV P5 linear-light scaling)
+ * ============================================================================ */
+
+static inline float mitchell_w_metal(float x)
+{
+    x = fabs(x);
+    if (x < 1.0f)
+        return ((21.0f * x - 36.0f) * x * x + 16.0f) * (1.0f / 18.0f);
+    if (x < 2.0f)
+        return (((-7.0f * x + 36.0f) * x - 60.0f) * x + 32.0f) * (1.0f / 18.0f);
+    return 0.0f;
+}
+
+kernel void silo_mitchell_h_y_metal(
+    texture2d<float, access::read> in_y [[texture(0)]],
+    device float *dst_hy [[buffer(0)]],
+    constant SiloMitchellParams &p [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.out_w || gid.y >= p.in_h)
+        return;
+
+    float scale_x = float(p.in_w) / float(p.out_w);
+    float fs_x    = max(scale_x, 1.0f);
+    float inv_fs  = 1.0f / fs_x;
+    float rad     = 2.0f * fs_x;
+    float cx      = (float(gid.x) + 0.5f) * scale_x - 0.5f;
+    int x0        = int(ceil(cx - rad));
+    int x1        = int(floor(cx + rad));
+    int max_x     = int(p.in_w) - 1;
+
+    float sum = 0.0f, wsum = 0.0f;
+    for (int ix = x0; ix <= x1; ix++) {
+        float w = mitchell_w_metal((cx - float(ix)) * inv_fs);
+        uint sx = uint(clamp(ix, 0, max_x));
+        float v = in_y.read(uint2(sx, gid.y)).x;
+        sum = fma(w, v, sum);
+        wsum += w;
+    }
+
+    dst_hy[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] =
+        (wsum > 1e-6f) ? ((sum / wsum) * p.bit_scale) : 0.0f;
+}
+
+kernel void silo_mitchell_h_uv_metal(
+    texture2d<float, access::read> in_uv [[texture(0)]],
+    device float2 *dst_huv [[buffer(0)]],
+    constant SiloMitchellParams &p [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.out_w || gid.y >= p.in_ch)
+        return;
+
+    float scale_x = float(p.in_cw) / float(p.out_w);
+    float fs_x    = max(scale_x, 1.0f);
+    float inv_fs  = 1.0f / fs_x;
+    float rad     = 2.0f * fs_x;
+    float ccx     = (float(gid.x) + 0.5f) * scale_x - 0.5f + p.chroma_shift_x;
+    int x0        = int(ceil(ccx - rad));
+    int x1        = int(floor(ccx + rad));
+    int max_x     = int(p.in_cw) - 1;
+
+    float2 sum = float2(0.0f, 0.0f);
+    float wsum = 0.0f;
+    for (int ix = x0; ix <= x1; ix++) {
+        float w = mitchell_w_metal((ccx - float(ix)) * inv_fs);
+        uint sx = uint(clamp(ix, 0, max_x));
+        float2 c = in_uv.read(uint2(sx, gid.y)).xy;
+        sum = fma(float2(w, w), c, sum);
+        wsum += w;
+    }
+
+    float inv = (wsum > 1e-6f) ? (p.bit_scale / wsum) : 0.0f;
+    dst_huv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = sum * inv;
+}
+
+kernel void silo_mitchell_v_tonemap_444_metal(
+    device const float *src_hy [[buffer(0)]],
+    device const float2 *src_huv [[buffer(1)]],
+    device float2 *dst_tm_uv [[buffer(2)]],
+    constant SiloColorResolved &r [[buffer(3)]],
+    constant SiloMitchellParams &p [[buffer(4)]],
+    texture2d<float, access::write> out_y [[texture(0)]],
+    texture3d<float, access::sample> gamut_lut [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.out_w || gid.y >= p.out_h)
+        return;
+
+    float scale_y = float(p.in_h) / float(p.out_h);
+    float fs_y    = max(scale_y, 1.0f);
+    float inv_fsy = 1.0f / fs_y;
+    float rad_y   = 2.0f * fs_y;
+    float cy      = (float(gid.y) + 0.5f) * scale_y - 0.5f;
+    int y0        = int(ceil(cy - rad_y));
+    int y1        = int(floor(cy + rad_y));
+    int max_y     = int(p.in_h) - 1;
+
+    float sum_y = 0.0f, wsum_y = 0.0f;
+    for (int iy = y0; iy <= y1; iy++) {
+        float w = mitchell_w_metal((cy - float(iy)) * inv_fsy);
+        int sy = clamp(iy, 0, max_y);
+        sum_y = fma(w, src_hy[size_t(sy) * size_t(p.out_w) + size_t(gid.x)], sum_y);
+        wsum_y += w;
+    }
+    float y_val = (wsum_y > 1e-6f) ? (sum_y / wsum_y) : 0.0f;
+
+    float scale_cy = float(p.in_ch) / float(p.out_h);
+    float fs_cy    = max(scale_cy, 1.0f);
+    float inv_fscy = 1.0f / fs_cy;
+    float rad_cy   = 2.0f * fs_cy;
+    float ccy      = (float(gid.y) + 0.5f) * scale_cy - 0.5f + p.chroma_shift_y;
+    int cy0        = int(ceil(ccy - rad_cy));
+    int cy1        = int(floor(ccy + rad_cy));
+    int max_cy     = int(p.in_ch) - 1;
+
+    float2 sum_c = float2(0.0f, 0.0f);
+    float wsum_c = 0.0f;
+    for (int iy = cy0; iy <= cy1; iy++) {
+        float w = mitchell_w_metal((ccy - float(iy)) * inv_fscy);
+        int sy = clamp(iy, 0, max_cy);
+        sum_c = fma(float2(w, w), src_huv[size_t(sy) * size_t(p.out_w) + size_t(gid.x)], sum_c);
+        wsum_c += w;
+    }
+    float2 uv_val = (wsum_c > 1e-6f) ? (sum_c / wsum_c) : float2(0.5f, 0.5f);
+
+    float3 out_yuv = eval_ycbcr_metal(r, gamut_lut, y_val, uv_val.x, uv_val.y);
+    float y_out = out_yuv.x;
+    if (k_enable_dither)
+        y_out = saturate(y_out + float(bayer_offset(gid.x, gid.y)));
+
+    out_y.write(float4(y_out, 0.0f, 0.0f, 1.0f), gid);
+    dst_tm_uv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = out_yuv.yz;
+}
+
+kernel void silo_chroma_h_mitchell_420_metal(
+    device const float2 *src_uv [[buffer(0)]],
+    device float2 *dst_uv_h [[buffer(1)]],
+    constant SiloMitchellParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.out_cw || gid.y >= p.out_h)
+        return;
+
+    const float w0 = 128.0f / 288.0f;
+    const float w1 =  77.0f / 288.0f;
+    const float w2 =   8.0f / 288.0f;
+    const float w3 =  -5.0f / 288.0f;
+
+    device const float2 *row = src_uv + size_t(gid.y) * size_t(p.out_w);
+    int x = int(gid.x) * 2;
+    int max_x = int(p.out_w) - 1;
+    float2 xm3 = row[clamp(x - 3, 0, max_x)];
+    float2 xm2 = row[clamp(x - 2, 0, max_x)];
+    float2 xm1 = row[clamp(x - 1, 0, max_x)];
+    float2 x0  = row[clamp(x,     0, max_x)];
+    float2 xp1 = row[clamp(x + 1, 0, max_x)];
+    float2 xp2 = row[clamp(x + 2, 0, max_x)];
+    float2 xp3 = row[clamp(x + 3, 0, max_x)];
+
+    dst_uv_h[size_t(gid.y) * size_t(p.out_cw) + size_t(gid.x)] =
+        w0 * x0 + w1 * (xm1 + xp1) + w2 * (xm2 + xp2) + w3 * (xm3 + xp3);
+}
+
+kernel void silo_chroma_v_mitchell_420_metal(
+    device const float2 *src_uv_h [[buffer(0)]],
+    constant SiloMitchellParams &p [[buffer(1)]],
+    texture2d<float, access::write> out_uv [[texture(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.out_cw || gid.y >= p.out_ch)
+        return;
+
+    const float w0 = 901.0f / 2304.0f;
+    const float w1 = 295.0f / 2304.0f;
+    const float w2 = -27.0f / 2304.0f;
+    const float w3 = -17.0f / 2304.0f;
+
+    int y = int(gid.y) * 2;
+    int max_y = int(p.out_h) - 1;
+    size_t cw = size_t(p.out_cw);
+    size_t cx = size_t(gid.x);
+    float2 ym3 = src_uv_h[size_t(clamp(y - 3, 0, max_y)) * cw + cx];
+    float2 ym2 = src_uv_h[size_t(clamp(y - 2, 0, max_y)) * cw + cx];
+    float2 ym1 = src_uv_h[size_t(clamp(y - 1, 0, max_y)) * cw + cx];
+    float2 y0  = src_uv_h[size_t(clamp(y,     0, max_y)) * cw + cx];
+    float2 yp1 = src_uv_h[size_t(clamp(y + 1, 0, max_y)) * cw + cx];
+    float2 yp2 = src_uv_h[size_t(clamp(y + 2, 0, max_y)) * cw + cx];
+    float2 yp3 = src_uv_h[size_t(clamp(y + 3, 0, max_y)) * cw + cx];
+    float2 yp4 = src_uv_h[size_t(clamp(y + 4, 0, max_y)) * cw + cx];
+
+    float2 uv = w0 * (y0 + yp1) + w1 * (ym1 + yp2) + w2 * (ym2 + yp3) + w3 * (ym3 + yp4);
+    if (k_enable_dither) {
+        float dc = float(bayer_offset(gid.x, gid.y));
+        uv += float2(dc, dc);
+    }
+    uv = clamp(uv, 0.0f, 1.0f);
+    out_uv.write(float4(uv.x, uv.y, 0.0f, 1.0f), gid);
+}
+
+/* ---- Dolby Vision P5 RPU-first linear-light Mitchell scaling kernels ---- */
+
+kernel void silo_dovi_linearize_metal(
+    texture2d<float, access::read>   in_y [[texture(0)]],
+    texture2d<float, access::sample> in_uv [[texture(1)]],
+    device float *dst_rgb [[buffer(0)]],
+    constant SiloColorResolved &r [[buffer(1)]],
+    constant SiloMitchellParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.in_w || gid.y >= p.in_h)
+        return;
+
+    float y_val = in_y.read(gid).x * p.bit_scale;
+    float u = (float(gid.x) + 0.5f) / float(p.in_w) + p.dv_chroma_dx;
+    float v = (float(gid.y) + 0.5f) / float(p.in_h) + p.dv_chroma_dy;
+    float2 uv_val = in_uv.sample(s2d_lin, float2(u, v)).xy * p.bit_scale;
+
+    float3 sig = eval_dovi_reshape(r.dovi, float3(y_val, uv_val.x, uv_val.y));
+    float3 lmspq_dv = mat3_apply_c(r.yuv_to_rgb, sig) +
+                      float3(r.yuv_to_rgb_offset[0], r.yuv_to_rgb_offset[1], r.yuv_to_rgb_offset[2]);
+    float3 lms_dv = float3(
+        pq_eotf_10k(lmspq_dv.x),
+        pq_eotf_10k(lmspq_dv.y),
+        pq_eotf_10k(lmspq_dv.z)
+    );
+    float3 rgb_lin = mat3_apply_c(r.dovi_lms_to_bt2020, lms_dv);
+    /* Store PQ-encoded BT.2020 R'G'B' [0..1] (exact match to libplacebo pl_shader_decode_color) */
+    size_t idx = size_t(gid.y) * size_t(p.in_w) + size_t(gid.x);
+    size_t ps  = size_t(p.dovi_in_plane_stride);
+    dst_rgb[idx]          = pq_oetf_10k(rgb_lin.x);
+    dst_rgb[ps + idx]     = pq_oetf_10k(rgb_lin.y);
+    dst_rgb[2 * ps + idx] = pq_oetf_10k(rgb_lin.z);
+}
+
+kernel void silo_mitchell_h_rgb_metal(
+    device const float *src_rgb [[buffer(0)]],
+    device float *dst_hrgb [[buffer(1)]],
+    constant SiloMitchellParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.out_w || gid.y >= p.in_h)
+        return;
+
+    float scale_x = float(p.in_w) / float(p.out_w);
+    float fs_x    = max(scale_x, 1.0f);
+    float inv_fs  = 1.0f / fs_x;
+    float rad     = 2.0f * fs_x;
+    float cx      = (float(gid.x) + 0.5f) * scale_x - 0.5f;
+    int x0        = int(ceil(cx - rad));
+    int x1        = int(floor(cx + rad));
+    int max_x     = int(p.in_w) - 1;
+
+    size_t ips = size_t(p.dovi_in_plane_stride);
+    size_t row = size_t(gid.y) * size_t(p.in_w);
+    float sr = 0.0f, sg = 0.0f, sb = 0.0f, wsum = 0.0f;
+    for (int ix = x0; ix <= x1; ix++) {
+        float w = mitchell_w_metal((cx - float(ix)) * inv_fs);
+        size_t sidx = row + size_t(clamp(ix, 0, max_x));
+        sr = fma(w, src_rgb[sidx],           sr);
+        sg = fma(w, src_rgb[ips + sidx],     sg);
+        sb = fma(w, src_rgb[2 * ips + sidx], sb);
+        wsum += w;
+    }
+
+    float inv = (wsum > 1e-6f) ? (1.0f / wsum) : 0.0f;
+    size_t hps = size_t(p.dovi_h_plane_stride);
+    size_t dst_idx = size_t(gid.y) * size_t(p.out_w) + size_t(gid.x);
+    dst_hrgb[dst_idx]           = sr * inv;
+    dst_hrgb[hps + dst_idx]     = sg * inv;
+    dst_hrgb[2 * hps + dst_idx] = sb * inv;
+}
+
+kernel void silo_mitchell_v_tonemap_rgb_metal(
+    device const float *src_hrgb [[buffer(0)]],
+    device float2 *dst_tm_uv [[buffer(1)]],
+    constant SiloColorResolved &r [[buffer(2)]],
+    constant SiloMitchellParams &p [[buffer(3)]],
+    texture2d<float, access::write> out_y [[texture(0)]],
+    texture3d<float, access::sample> gamut_lut [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.out_w || gid.y >= p.out_h)
+        return;
+
+    float scale_y = float(p.in_h) / float(p.out_h);
+    float fs_y    = max(scale_y, 1.0f);
+    float inv_fsy = 1.0f / fs_y;
+    float rad_y   = 2.0f * fs_y;
+    float cy      = (float(gid.y) + 0.5f) * scale_y - 0.5f;
+    int y0        = int(ceil(cy - rad_y));
+    int y1        = int(floor(cy + rad_y));
+    int max_y     = int(p.in_h) - 1;
+
+    size_t hps = size_t(p.dovi_h_plane_stride);
+    float sr = 0.0f, sg = 0.0f, sb = 0.0f, wsum = 0.0f;
+    for (int iy = y0; iy <= y1; iy++) {
+        float w = mitchell_w_metal((cy - float(iy)) * inv_fsy);
+        size_t sidx = size_t(clamp(iy, 0, max_y)) * size_t(p.out_w) + size_t(gid.x);
+        sr = fma(w, src_hrgb[sidx],           sr);
+        sg = fma(w, src_hrgb[hps + sidx],     sg);
+        sb = fma(w, src_hrgb[2 * hps + sidx], sb);
+        wsum += w;
+    }
+
+    float inv = (wsum > 1e-6f) ? (1.0f / wsum) : 0.0f;
+    float3 rgb10k = float3(
+        pq_eotf_10k(sr * inv),
+        pq_eotf_10k(sg * inv),
+        pq_eotf_10k(sb * inv)
+    );
+    float3 lms10k = mat3_apply_c(r.src_rgb_to_lms, rgb10k);
+    float3 out_yuv = eval_from_lms10k_metal(r, lms10k, gamut_lut);
+
+    float y_out = out_yuv.x;
+    if (k_enable_dither)
+        y_out = saturate(y_out + float(bayer_offset(gid.x, gid.y)));
+
+    out_y.write(float4(y_out, 0.0f, 0.0f, 1.0f), gid);
+    dst_tm_uv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = out_yuv.yz;
 }

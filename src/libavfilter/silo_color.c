@@ -117,29 +117,52 @@ static inline void mat3_apply(const float m[3][3], const float in[3], float out[
     out[2] = z;
 }
 
-typedef struct PrimariesXY {
-    double rx, ry, gx, gy, bx, by, wx, wy;
-} PrimariesXY;
-
-static PrimariesXY get_primaries_xy(SiloPrimaries p)
+static SiloPrimariesXY get_primaries_xy(SiloPrimaries p)
 {
     switch (p) {
     case SILO_PRIM_BT2020:
-        return (PrimariesXY){0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290};
+        return (SiloPrimariesXY){0.708f, 0.292f, 0.170f, 0.797f, 0.131f, 0.046f, 0.3127f, 0.3290f};
     case SILO_PRIM_P3D65:
-        return (PrimariesXY){0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.3127, 0.3290};
+        return (SiloPrimariesXY){0.680f, 0.320f, 0.265f, 0.690f, 0.150f, 0.060f, 0.3127f, 0.3290f};
     case SILO_PRIM_BT709:
     default:
-        return (PrimariesXY){0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.3127, 0.3290};
+        return (SiloPrimariesXY){0.640f, 0.330f, 0.300f, 0.600f, 0.150f, 0.060f, 0.3127f, 0.3290f};
     }
 }
 
-static void compute_rgb2xyz(SiloPrimaries prim, float out[3][3])
+static inline float xy_edge_sign(float px, float py, float ax, float ay, float bx, float by)
 {
-    PrimariesXY p = get_primaries_xy(prim);
-    double Xr = p.rx / p.ry, Yr = 1.0, Zr = (1.0 - p.rx - p.ry) / p.ry;
-    double Xg = p.gx / p.gy, Yg = 1.0, Zg = (1.0 - p.gx - p.gy) / p.gy;
-    double Xb = p.bx / p.by, Yb = 1.0, Zb = (1.0 - p.bx - p.by) / p.by;
+    return (px - bx) * (ay - by) - (ax - bx) * (py - by);
+}
+
+static bool primaries_xy_valid(SiloPrimariesXY p)
+{
+    if (p.ry <= 1e-4f || p.gy <= 1e-4f || p.by <= 1e-4f || p.wy <= 1e-4f)
+        return false;
+    float area = (p.bx - p.gx) * (p.ry - p.gy) - (p.rx - p.gx) * (p.by - p.gy);
+    if (fabsf(area) <= 1e-6f)
+        return false;
+    float d1 = xy_edge_sign(p.wx, p.wy, p.rx, p.ry, p.gx, p.gy);
+    float d2 = xy_edge_sign(p.wx, p.wy, p.gx, p.gy, p.bx, p.by);
+    float d3 = xy_edge_sign(p.wx, p.wy, p.bx, p.by, p.rx, p.ry);
+    bool has_neg = d1 < -1e-6f || d2 < -1e-6f || d3 < -1e-6f;
+    bool has_pos = d1 >  1e-6f || d2 >  1e-6f || d3 >  1e-6f;
+    return !(has_neg && has_pos);
+}
+
+static bool primaries_xy_equal(SiloPrimariesXY a, SiloPrimariesXY b)
+{
+    return fabsf(a.rx - b.rx) < 1e-6f && fabsf(a.ry - b.ry) < 1e-6f &&
+           fabsf(a.gx - b.gx) < 1e-6f && fabsf(a.gy - b.gy) < 1e-6f &&
+           fabsf(a.bx - b.bx) < 1e-6f && fabsf(a.by - b.by) < 1e-6f &&
+           fabsf(a.wx - b.wx) < 1e-6f && fabsf(a.wy - b.wy) < 1e-6f;
+}
+
+static void compute_rgb2xyz_xy(SiloPrimariesXY p, float out[3][3])
+{
+    double Xr = (double)p.rx / (double)p.ry, Yr = 1.0, Zr = (1.0 - (double)p.rx - (double)p.ry) / (double)p.ry;
+    double Xg = (double)p.gx / (double)p.gy, Yg = 1.0, Zg = (1.0 - (double)p.gx - (double)p.gy) / (double)p.gy;
+    double Xb = (double)p.bx / (double)p.by, Yb = 1.0, Zb = (1.0 - (double)p.bx - (double)p.by) / (double)p.by;
 
     float M[3][3] = {
         {(float)Xr, (float)Xg, (float)Xb},
@@ -149,7 +172,7 @@ static void compute_rgb2xyz(SiloPrimaries prim, float out[3][3])
     float Minv[3][3];
     mat3_invert(Minv, M);
 
-    float W[3] = {(float)(p.wx / p.wy), 1.0f, (float)((1.0 - p.wx - p.wy) / p.wy)};
+    float W[3] = {(float)((double)p.wx / (double)p.wy), 1.0f, (float)((1.0 - (double)p.wx - (double)p.wy) / (double)p.wy)};
     float S[3];
     mat3_apply(Minv, W, S);
 
@@ -160,8 +183,41 @@ static void compute_rgb2xyz(SiloPrimaries prim, float out[3][3])
     }
 }
 
-/* Matches libplacebo pl_ipt_rgb2lms (HPE D65 + 4% crosstalk) */
-static void compute_ipt_rgb2lms(SiloPrimaries prim, float out[3][3])
+/* CAT16 chromatic adaptation from (swx, swy) to D65, matching libplacebo colorspace.c */
+static void apply_cat16_to_d65(float swx, float swy, float m[3][3])
+{
+    const float dwx = 0.3127f, dwy = 0.3290f;
+    if (fabsf(swx - dwx) < 1e-6f && fabsf(swy - dwy) < 1e-6f)
+        return;
+
+    static const float cat16[3][3] = {
+        { 0.401288f,  0.650173f, -0.051461f},
+        {-0.250268f,  1.204414f,  0.045854f},
+        {-0.002079f,  0.048952f,  0.953127f},
+    };
+    float cat16_inv[3][3];
+    mat3_invert(cat16_inv, cat16);
+
+    float sw[3] = {swx / swy, 1.0f, (1.0f - swx - swy) / swy};
+    float dw[3] = {dwx / dwy, 1.0f, (1.0f - dwx - dwy) / dwy};
+    float sc[3], dc[3];
+    mat3_apply(cat16, sw, sc);
+    mat3_apply(cat16, dw, dc);
+
+    float diag[3][3] = {
+        {fabsf(sc[0]) > 1e-12f ? dc[0] / sc[0] : 1.0f, 0.0f, 0.0f},
+        {0.0f, fabsf(sc[1]) > 1e-12f ? dc[1] / sc[1] : 1.0f, 0.0f},
+        {0.0f, 0.0f, fabsf(sc[2]) > 1e-12f ? dc[2] / sc[2] : 1.0f},
+    };
+    float t0[3][3], adapt[3][3], out[3][3];
+    mat3_mul(t0, cat16_inv, diag);
+    mat3_mul(adapt, t0, cat16);
+    mat3_mul(out, m, adapt);
+    memcpy(m, out, sizeof(out));
+}
+
+/* Matches libplacebo pl_ipt_rgb2lms (HPE D65 + 4% crosstalk + CAT16 to D65) */
+static void compute_ipt_rgb2lms_xy(SiloPrimariesXY p, float out[3][3])
 {
     static const float hpe[3][3] = {
         { 0.40024f, 0.70760f, -0.08081f},
@@ -175,10 +231,16 @@ static void compute_ipt_rgb2lms(SiloPrimaries prim, float out[3][3])
         {c, c, 1.0f - 2.0f * c},
     };
     float rgb2xyz[3][3];
-    compute_rgb2xyz(prim, rgb2xyz);
+    compute_rgb2xyz_xy(p, rgb2xyz);
     float tmp[3][3];
     mat3_mul(tmp, crosstalk, hpe);
+    apply_cat16_to_d65(p.wx, p.wy, tmp);
     mat3_mul(out, tmp, rgb2xyz);
+}
+
+static void compute_ipt_rgb2lms(SiloPrimaries prim, float out[3][3])
+{
+    compute_ipt_rgb2lms_xy(get_primaries_xy(prim), out);
 }
 
 static const float k_lms2ipt[3][3] = {
@@ -300,13 +362,13 @@ static float compute_hue_peak_c(float hue, const float lms2rgb[3][3],
 }
 
 static void build_perceptual_hue_table(SiloColorState *st,
-                                       SiloPrimaries src_prim,
+                                       SiloPrimariesXY src_prim_xy,
                                        SiloPrimaries dst_prim,
                                        float dst_min_pq,
                                        float dst_max_pq)
 {
     if (st->initialized &&
-        st->cached_src_prim == src_prim &&
+        primaries_xy_equal(st->cached_src_prim_xy, src_prim_xy) &&
         st->cached_dst_prim == dst_prim &&
         fabsf(st->cached_dst_min_pq - dst_min_pq) < 1e-6f &&
         fabsf(st->cached_dst_max_pq - dst_max_pq) < 1e-6f)
@@ -314,7 +376,7 @@ static void build_perceptual_hue_table(SiloColorState *st,
 
     float src_r2l[3][3], src_l2r[3][3];
     float dst_r2l[3][3], dst_l2r[3][3];
-    compute_ipt_rgb2lms(src_prim, src_r2l);
+    compute_ipt_rgb2lms_xy(src_prim_xy, src_r2l);
     mat3_invert(src_l2r, src_r2l);
     compute_ipt_rgb2lms(dst_prim, dst_r2l);
     mat3_invert(dst_l2r, dst_r2l);
@@ -331,7 +393,7 @@ static void build_perceptual_hue_table(SiloColorState *st,
     }
 
     st->initialized = 1;
-    st->cached_src_prim = src_prim;
+    st->cached_src_prim_xy = src_prim_xy;
     st->cached_dst_prim = dst_prim;
     st->cached_dst_min_pq = dst_min_pq;
     st->cached_dst_max_pq = dst_max_pq;
@@ -819,21 +881,33 @@ void silo_color_resolve(SiloColorState *st,
     r->gamut_mode = desc->gamut_mode;
     r->dst_trc = desc->dst_trc;
 
-    /* Source primaries: Dolby Vision always decodes to BT.2020 */
+    /* Source container primaries (Dolby Vision always decodes to BT.2020) */
     SiloPrimaries src_prim = dovi_ipt ? SILO_PRIM_BT2020 : desc->src_prim;
     SiloPrimaries dst_prim = desc->dst_prim;
+    SiloPrimariesXY src_prim_xy = get_primaries_xy(src_prim);
+    SiloPrimariesXY dst_prim_xy = get_primaries_xy(dst_prim);
+    /* Mastering display primaries (e.g. P3-D65 inside BT.2020) drive perceptual gamut
+     * mapping and HDR10+ maxRGB luminance estimation, matching libplacebo src.hdr.prim. */
+    SiloPrimariesXY gamut_src_xy = (!dovi_ipt && desc->has_mdcv_primaries && primaries_xy_valid(desc->mdcv_prim))
+                                 ? desc->mdcv_prim : src_prim_xy;
 
-    /* LMS / IPT matrices */
-    compute_ipt_rgb2lms(src_prim, r->src_rgb_to_lms);
-    mat3_invert(r->src_lms_to_rgb, r->src_rgb_to_lms);
-    compute_ipt_rgb2lms(dst_prim, r->dst_rgb_to_lms);
+    /* LMS / IPT matrices: src_rgb_to_lms uses container primaries; src_lms_to_rgb uses gamut_src_xy */
+    compute_ipt_rgb2lms_xy(src_prim_xy, r->src_rgb_to_lms);
+    float gamut_src_r2l[3][3];
+    compute_ipt_rgb2lms_xy(gamut_src_xy, gamut_src_r2l);
+    mat3_invert(r->src_lms_to_rgb, gamut_src_r2l);
+    compute_ipt_rgb2lms_xy(dst_prim_xy, r->dst_rgb_to_lms);
     mat3_invert(r->dst_lms_to_rgb, r->dst_rgb_to_lms);
 
     float src_rgb2xyz[3][3];
-    compute_rgb2xyz(src_prim, src_rgb2xyz);
+    compute_rgb2xyz_xy(src_prim_xy, src_rgb2xyz);
     r->src_luma_coeffs[0] = src_rgb2xyz[1][0];
     r->src_luma_coeffs[1] = src_rgb2xyz[1][1];
     r->src_luma_coeffs[2] = src_rgb2xyz[1][2];
+
+    float gamut_rgb2xyz[3][3];
+    compute_rgb2xyz_xy(gamut_src_xy, gamut_rgb2xyz);
+    float gamut_luma_coeffs[3] = {gamut_rgb2xyz[1][0], gamut_rgb2xyz[1][1], gamut_rgb2xyz[1][2]};
 
     /* Input decode matrix */
     if (dovi_ipt) {
@@ -912,8 +986,8 @@ void silo_color_resolve(SiloColorState *st,
     if (desc->peak_override_nits > 0.0f) {
         src_max_pq = nits_to_pq(desc->peak_override_nits);
     } else {
-        /* 1. Static HDR10 metadata */
-        float static_max_nits = desc->max_cll_nits > 0.0f ? desc->max_cll_nits : desc->mdcv_max_nits;
+        /* 1. Static HDR10 metadata (prefer MDCV max_luminance, fallback to MaxCLL, matching libplacebo) */
+        float static_max_nits = desc->mdcv_max_nits > 0.0f ? desc->mdcv_max_nits : desc->max_cll_nits;
         if (static_max_nits > 0.0f)
             src_max_pq = nits_to_pq(static_max_nits);
         if (desc->mdcv_min_nits > 0.0f && r->src_trc != SILO_TRC_PQ && !dovi_ipt)
@@ -924,9 +998,9 @@ void silo_color_resolve(SiloColorState *st,
             float maxscl = fmaxf(desc->hdr10p.scene_max[0],
                                  fmaxf(desc->hdr10p.scene_max[1], desc->hdr10p.scene_max[2]));
             if (maxscl > 0.0f) {
-                float max_luma = r->src_luma_coeffs[0] * desc->hdr10p.scene_max[0] +
-                                 r->src_luma_coeffs[1] * desc->hdr10p.scene_max[1] +
-                                 r->src_luma_coeffs[2] * desc->hdr10p.scene_max[2];
+                float max_luma = gamut_luma_coeffs[0] * desc->hdr10p.scene_max[0] +
+                                 gamut_luma_coeffs[1] * desc->hdr10p.scene_max[1] +
+                                 gamut_luma_coeffs[2] * desc->hdr10p.scene_max[2];
                 float coef = max_luma / maxscl;
                 src_max_pq = nits_to_pq(max_luma);
                 if (desc->hdr10p.scene_avg > 0.0f)
@@ -983,7 +1057,7 @@ void silo_color_resolve(SiloColorState *st,
     r->tm_lut_offset = -src_min_pq / lut_range;
 
     r->need_tone_map = (desc->curve != SILO_TM_NONE) && (src_max_pq > dst_max_pq + 1e-4f || fabsf(src_min_pq - dst_min_pq) > 1e-4f);
-    r->need_gamut_map = (desc->gamut_mode != SILO_GAMUT_CLIP) && (src_prim != dst_prim);
+    r->need_gamut_map = (desc->gamut_mode != SILO_GAMUT_CLIP) && !primaries_xy_equal(gamut_src_xy, dst_prim_xy);
 
     if (r->need_tone_map) {
         generate_eetf_lut(r->eetf_lut, desc->curve, desc->curve_param,
@@ -1006,7 +1080,7 @@ void silo_color_resolve(SiloColorState *st,
     r->softclip_knee = 0.70f;
 
     if (r->need_gamut_map) {
-        build_perceptual_hue_table(st, src_prim, dst_prim, dst_min_pq, dst_max_pq);
+        build_perceptual_hue_table(st, gamut_src_xy, dst_prim, dst_min_pq, dst_max_pq);
         memcpy(r->hue_max_c, st->hue_max_c, sizeof(r->hue_max_c));
     }
 

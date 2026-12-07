@@ -258,6 +258,17 @@ static inline void silo_ff_extract_frame_color_desc(const AVFrame *in,
                 desc->mdcv_min_nits = (float)min_l;
             }
         }
+        if (mdm->has_primaries) {
+            desc->has_mdcv_primaries = 1;
+            desc->mdcv_prim.rx = (float)silo_q2d_safe(mdm->display_primaries[0][0]);
+            desc->mdcv_prim.ry = (float)silo_q2d_safe(mdm->display_primaries[0][1]);
+            desc->mdcv_prim.gx = (float)silo_q2d_safe(mdm->display_primaries[1][0]);
+            desc->mdcv_prim.gy = (float)silo_q2d_safe(mdm->display_primaries[1][1]);
+            desc->mdcv_prim.bx = (float)silo_q2d_safe(mdm->display_primaries[2][0]);
+            desc->mdcv_prim.by = (float)silo_q2d_safe(mdm->display_primaries[2][1]);
+            desc->mdcv_prim.wx = (float)silo_q2d_safe(mdm->white_point[0]);
+            desc->mdcv_prim.wy = (float)silo_q2d_safe(mdm->white_point[1]);
+        }
     }
 
     /* Static HDR10 content light level */
@@ -373,6 +384,16 @@ static inline void silo_ff_extract_frame_color_desc(const AVFrame *in,
             }
         }
     }
+}
+
+static inline float silo_mitchell_weight(float x)
+{
+    x = fabsf(x);
+    if (x < 1.0f)
+        return ((21.0f * x - 36.0f) * x * x + 16.0f) * (1.0f / 18.0f);
+    if (x < 2.0f)
+        return (((-7.0f * x + 36.0f) * x - 60.0f) * x + 32.0f) * (1.0f / 18.0f);
+    return 0.0f;
 }
 
 static inline void silo_ff_update_output_frame_props(AVFrame *out,

@@ -117,6 +117,32 @@ static __inline__ __device__ float silo_atan2f(float y, float x)
     }
 }
 
+#define SILO_GAMUT_LUT_I 48
+#define SILO_GAMUT_LUT_C 32
+#define SILO_GAMUT_LUT_H 256
+
+static __inline__ __device__ float silo_sinf(float x)
+{
+    float r;
+    asm("sin.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+static __inline__ __device__ float silo_cosf(float x)
+{
+    float r;
+    asm("cos.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+static __inline__ __device__ unsigned short silo_f2u16(float v)
+{
+    float c = __saturatef(v) * 65535.0f;
+    unsigned int r;
+    asm("cvt.rni.u32.f32 %0, %1;" : "=r"(r) : "f"(c));
+    return (unsigned short)r;
+}
+
 static __inline__ __device__ unsigned short silo_float_to_half_rn(float f)
 {
     unsigned short h;
@@ -395,8 +421,128 @@ static __inline__ __device__ void dev_eval_dovi_reshape(const SiloDoviParams *dv
     }
 }
 
+static __inline__ __device__ void dev_eval_lms10k_to_sdr_lin(
+    const SiloColorResolved * __restrict__ r,
+    const float lms10k[3],
+    cudaTextureObject_t gamut_tex,
+    float sdr_lin[3])
+{
+    float lmspq[3] = {
+        dev_pq_oetf_10k(lms10k[0]),
+        dev_pq_oetf_10k(lms10k[1]),
+        dev_pq_oetf_10k(lms10k[2]),
+    };
+    float ipt[3];
+    dev_lms2ipt(lmspq, ipt);
+
+    if (r->need_tone_map) {
+        float i_orig = ipt[0];
+        float i_new = dev_eval_eetf_lut(r, i_orig);
+        ipt[0] = i_new;
+
+        float h_orig = ((i_orig - 6.0f) * i_orig + 9.0f) * i_orig;
+        float h_new  = ((i_new  - 6.0f) * i_new  + 9.0f) * i_new;
+        float sat = 1.0f;
+        if (i_new > 1e-6f && h_orig > 1e-6f)
+            sat = silo_fminf(i_orig / i_new, h_new / h_orig);
+        else if (i_new <= 1e-6f)
+            sat = 0.0f;
+        ipt[1] *= sat;
+        ipt[2] *= sat;
+    }
+
+    float dst_rgb10k[3];
+    if (r->need_gamut_map && r->gamut_mode == SILO_GAMUT_PERCEPTUAL) {
+        if (gamut_tex != 0) {
+            float rng = silo_fmaxf(r->gamut_max_pq - r->gamut_min_pq, 1e-6f);
+            float uI = __saturatef((ipt[0] - r->gamut_min_pq) / rng);
+            float uC = __saturatef(2.0f * sqrtf(ipt[1] * ipt[1] + ipt[2] * ipt[2]));
+            float uH = __saturatef(silo_atan2f(ipt[2], ipt[1]) * (0.5f / SILO_PI) + 0.5f);
+
+            float tx = uI * ((float)(SILO_GAMUT_LUT_I - 1) / (float)SILO_GAMUT_LUT_I) + (0.5f / (float)SILO_GAMUT_LUT_I);
+            float ty = uC * ((float)(SILO_GAMUT_LUT_C - 1) / (float)SILO_GAMUT_LUT_C) + (0.5f / (float)SILO_GAMUT_LUT_C);
+            float tz = uH * ((float)(SILO_GAMUT_LUT_H - 1) / (float)SILO_GAMUT_LUT_H) + (0.5f / (float)SILO_GAMUT_LUT_H);
+            float4 g = silo_tex3d_f4(gamut_tex, tx, ty, tz);
+            ipt[0] = g.x;
+            ipt[1] = g.y - (32768.0f / 65535.0f);
+            ipt[2] = g.z - (32768.0f / 65535.0f);
+            dev_ipt_to_rgb10k(r->dst_lms_to_rgb, ipt, dst_rgb10k);
+        } else {
+            float C = sqrtf(ipt[1] * ipt[1] + ipt[2] * ipt[2]);
+            float h = silo_atan2f(ipt[2], ipt[1]);
+            float maxC = dev_eval_hue_max_c(r, h);
+
+            float src_rgb[3], mapped[3];
+            dev_ipt_to_rgb10k(r->src_lms_to_rgb, ipt, src_rgb);
+            dev_rgb10k_to_ipt(r->dst_rgb_to_lms, src_rgb, mapped);
+
+            float k = dev_smoothstepf(r->perceptual_deadzone, 1.0f, C / maxC) * r->perceptual_strength;
+            ipt[0] = silo_mixf(ipt[0], mapped[0], k);
+            ipt[1] = silo_mixf(ipt[1], mapped[1], k);
+            ipt[2] = silo_mixf(ipt[2], mapped[2], k);
+
+            dev_ipt_to_rgb10k(r->dst_lms_to_rgb, ipt, dst_rgb10k);
+            float maxRGB = silo_fmaxf(dst_rgb10k[0], silo_fmaxf(dst_rgb10k[1], dst_rgb10k[2]));
+            for (int c = 0; c < 3; c++) {
+                dst_rgb10k[c] = silo_fmaxf(
+                    dev_softclip_val(dst_rgb10k[c], maxRGB, r->gamut_max_rgb, r->softclip_knee),
+                    r->gamut_min_rgb);
+            }
+        }
+    } else {
+        dev_ipt_to_rgb10k(r->dst_lms_to_rgb, ipt, dst_rgb10k);
+    }
+
+    const float k10k_to_sdr = 10000.0f / SILO_SDR_WHITE_NITS;
+    sdr_lin[0] = dst_rgb10k[0] * k10k_to_sdr;
+    sdr_lin[1] = dst_rgb10k[1] * k10k_to_sdr;
+    sdr_lin[2] = dst_rgb10k[2] * k10k_to_sdr;
+}
+
+static __inline__ __device__ void dev_encode_sdr_lin_to_ycbcr(
+    const SiloColorResolved * __restrict__ r,
+    const float sdr_lin[3],
+    float *y_out, float *cb_out, float *cr_out)
+{
+    float rgb_out[3];
+    for (int c = 0; c < 3; c++) {
+        float lin = sdr_lin[c];
+        if (r->dst_trc == SILO_OUT_TRC_BT1886) {
+            float v = __saturatef(lin);
+            rgb_out[c] = __saturatef(silo_powf(v * r->bt1886_inv_a, 1.0f / 2.4f) - r->bt1886_b);
+        } else if (r->dst_trc == SILO_OUT_TRC_BT709) {
+            float v = __saturatef((lin - r->dst_min_norm) / (r->dst_max_norm - r->dst_min_norm));
+            rgb_out[c] = (v < 0.018f) ? (4.5f * v) : (1.099f * silo_powf(v, 0.45f) - 0.099f);
+        } else if (r->dst_trc == SILO_OUT_TRC_SRGB) {
+            float v = __saturatef((lin - r->dst_min_norm) / (r->dst_max_norm - r->dst_min_norm));
+            rgb_out[c] = (v < 0.0031308f) ? (12.92f * v) : (1.055f * silo_powf(v, 1.0f / 2.4f) - 0.055f);
+        } else {
+            float v = __saturatef((lin - r->dst_min_norm) / (r->dst_max_norm - r->dst_min_norm));
+            rgb_out[c] = silo_powf(v, 1.0f / 2.2f);
+        }
+    }
+
+    float yuv[3];
+    dev_mat3_apply(r->rgb_to_yuv, rgb_out, yuv);
+    *y_out  = __saturatef(yuv[0] + r->rgb_to_yuv_offset[0]);
+    *cb_out = __saturatef(yuv[1] + r->rgb_to_yuv_offset[1]);
+    *cr_out = __saturatef(yuv[2] + r->rgb_to_yuv_offset[2]);
+}
+
+static __inline__ __device__ void dev_eval_from_lms10k(
+    const SiloColorResolved * __restrict__ r,
+    const float lms10k[3],
+    cudaTextureObject_t gamut_tex,
+    float *y_out, float *cb_out, float *cr_out)
+{
+    float sdr_lin[3];
+    dev_eval_lms10k_to_sdr_lin(r, lms10k, gamut_tex, sdr_lin);
+    dev_encode_sdr_lin_to_ycbcr(r, sdr_lin, y_out, cb_out, cr_out);
+}
+
 static __inline__ __device__ void dev_eval_ycbcr(
     const SiloColorResolved * __restrict__ r,
+    cudaTextureObject_t gamut_tex,
     float y_in, float cb_in, float cr_in,
     float *y_out, float *cb_out, float *cr_out)
 {
@@ -464,80 +610,56 @@ static __inline__ __device__ void dev_eval_ycbcr(
         dev_mat3_apply(r->src_rgb_to_lms, rgb10k, lms10k);
     }
 
-    float lmspq[3] = {
-        dev_pq_oetf_10k(lms10k[0]),
-        dev_pq_oetf_10k(lms10k[1]),
-        dev_pq_oetf_10k(lms10k[2]),
-    };
-    float ipt[3];
-    dev_lms2ipt(lmspq, ipt);
+    dev_eval_from_lms10k(r, lms10k, gamut_tex, y_out, cb_out, cr_out);
+}
 
-    if (r->need_tone_map) {
-        float i_orig = ipt[0];
-        float i_new = dev_eval_eetf_lut(r, i_orig);
-        ipt[0] = i_new;
+/* ============================================================================
+ * KERNEL 0: On-GPU 48x32x256 ICh Perceptual Gamut 3D LUT (RGBA16_UNORM)
+ * Built once per stream (primaries/target change); replaces 18 powf()/px with 1 tex3D!
+ * ============================================================================ */
 
-        float h_orig = ((i_orig - 6.0f) * i_orig + 9.0f) * i_orig;
-        float h_new  = ((i_new  - 6.0f) * i_new  + 9.0f) * i_new;
-        float sat = 1.0f;
-        if (i_new > 1e-6f && h_orig > 1e-6f)
-            sat = silo_fminf(i_orig / i_new, h_new / h_orig);
-        else if (i_new <= 1e-6f)
-            sat = 0.0f;
-        ipt[1] *= sat;
-        ipt[2] *= sat;
-    }
+extern "C" __global__ void silo_gamut_lut_gen_u16(
+    cudaSurfaceObject_t surf3d,
+    const SiloColorResolved * __restrict__ r)
+{
+    int ii = blockIdx.x * blockDim.x + threadIdx.x;
+    int ic = blockIdx.y * blockDim.y + threadIdx.y;
+    int ih = blockIdx.z * blockDim.z + threadIdx.z;
+    if (ii >= SILO_GAMUT_LUT_I || ic >= SILO_GAMUT_LUT_C || ih >= SILO_GAMUT_LUT_H)
+        return;
 
-    float dst_rgb10k[3];
-    if (r->need_gamut_map && r->gamut_mode == SILO_GAMUT_PERCEPTUAL) {
-        float C = sqrtf(ipt[1] * ipt[1] + ipt[2] * ipt[2]);
-        float h = silo_atan2f(ipt[2], ipt[1]);
-        float maxC = dev_eval_hue_max_c(r, h);
+    float I = silo_mixf(r->gamut_min_pq, r->gamut_max_pq, (float)ii / (float)(SILO_GAMUT_LUT_I - 1));
+    float C = 0.5f * ((float)ic / (float)(SILO_GAMUT_LUT_C - 1));
+    float h = -SILO_PI + 2.0f * SILO_PI * ((float)ih / (float)(SILO_GAMUT_LUT_H - 1));
 
-        float src_rgb[3], mapped[3];
-        dev_ipt_to_rgb10k(r->src_lms_to_rgb, ipt, src_rgb);
-        dev_rgb10k_to_ipt(r->dst_rgb_to_lms, src_rgb, mapped);
+    float ipt[3] = { I, C * silo_cosf(h), C * silo_sinf(h) };
+    float maxC = dev_eval_hue_max_c(r, h);
 
-        float k = dev_smoothstepf(r->perceptual_deadzone, 1.0f, C / maxC) * r->perceptual_strength;
-        ipt[0] = silo_mixf(ipt[0], mapped[0], k);
-        ipt[1] = silo_mixf(ipt[1], mapped[1], k);
-        ipt[2] = silo_mixf(ipt[2], mapped[2], k);
+    float src_rgb[3], mapped[3];
+    dev_ipt_to_rgb10k(r->src_lms_to_rgb, ipt, src_rgb);
+    dev_rgb10k_to_ipt(r->dst_rgb_to_lms, src_rgb, mapped);
 
-        dev_ipt_to_rgb10k(r->dst_lms_to_rgb, ipt, dst_rgb10k);
-        float maxRGB = silo_fmaxf(dst_rgb10k[0], silo_fmaxf(dst_rgb10k[1], dst_rgb10k[2]));
-        for (int c = 0; c < 3; c++) {
-            dst_rgb10k[c] = silo_fmaxf(
-                dev_softclip_val(dst_rgb10k[c], maxRGB, r->gamut_max_rgb, r->softclip_knee),
-                r->gamut_min_rgb);
-        }
-    } else {
-        dev_ipt_to_rgb10k(r->dst_lms_to_rgb, ipt, dst_rgb10k);
-    }
+    float k = dev_smoothstepf(r->perceptual_deadzone, 1.0f, C / maxC) * r->perceptual_strength;
+    ipt[0] = silo_mixf(ipt[0], mapped[0], k);
+    ipt[1] = silo_mixf(ipt[1], mapped[1], k);
+    ipt[2] = silo_mixf(ipt[2], mapped[2], k);
 
-    const float k10k_to_sdr = 10000.0f / SILO_SDR_WHITE_NITS;
-    float rgb_out[3];
+    float dst_rgb[3];
+    dev_ipt_to_rgb10k(r->dst_lms_to_rgb, ipt, dst_rgb);
+    float maxRGB = silo_fmaxf(dst_rgb[0], silo_fmaxf(dst_rgb[1], dst_rgb[2]));
     for (int c = 0; c < 3; c++) {
-        float lin = dst_rgb10k[c] * k10k_to_sdr;
-        if (r->dst_trc == SILO_OUT_TRC_BT1886) {
-            float v = __saturatef(lin);
-            rgb_out[c] = __saturatef(silo_powf(v * r->bt1886_inv_a, 1.0f / 2.4f) - r->bt1886_b);
-        } else if (r->dst_trc == SILO_OUT_TRC_BT709) {
-            float v = __saturatef((lin - r->dst_min_norm) / (r->dst_max_norm - r->dst_min_norm));
-            rgb_out[c] = (v < 0.018f) ? (4.5f * v) : (1.099f * silo_powf(v, 0.45f) - 0.099f);
-        } else if (r->dst_trc == SILO_OUT_TRC_SRGB) {
-            float v = __saturatef((lin - r->dst_min_norm) / (r->dst_max_norm - r->dst_min_norm));
-            rgb_out[c] = (v < 0.0031308f) ? (12.92f * v) : (1.055f * silo_powf(v, 1.0f / 2.4f) - 0.055f);
-        } else {
-            float v = __saturatef((lin - r->dst_min_norm) / (r->dst_max_norm - r->dst_min_norm));
-            rgb_out[c] = silo_powf(v, 1.0f / 2.2f);
-        }
+        dst_rgb[c] = silo_fmaxf(
+            dev_softclip_val(dst_rgb[c], maxRGB, r->gamut_max_rgb, r->softclip_knee),
+            r->gamut_min_rgb);
     }
 
-    float yuv[3];
-    dev_mat3_apply(r->rgb_to_yuv, rgb_out, yuv);
-    *y_out  = __saturatef(yuv[0] + r->rgb_to_yuv_offset[0]);
-    *cb_out = __saturatef(yuv[1] + r->rgb_to_yuv_offset[1]);
-    *cr_out = __saturatef(yuv[2] + r->rgb_to_yuv_offset[2]);
+    float out_ipt[3];
+    dev_rgb10k_to_ipt(r->dst_rgb_to_lms, dst_rgb, out_ipt);
+
+    unsigned short uI = silo_f2u16(out_ipt[0]);
+    unsigned short uP = silo_f2u16(out_ipt[1] + (32768.0f / 65535.0f));
+    unsigned short uT = silo_f2u16(out_ipt[2] + (32768.0f / 65535.0f));
+    silo_surf3d_write_half4(surf3d, ii, ic, ih, uI, uP, uT, 65535);
 }
 
 /* ============================================================================
@@ -547,6 +669,7 @@ static __inline__ __device__ void dev_eval_ycbcr(
 extern "C" __global__ void silo_lut_gen_u8res(
     cudaSurfaceObject_t surf3d,
     const SiloColorResolved * __restrict__ params,
+    cudaTextureObject_t gamut_tex,
     int lut_n)
 {
     int icb = blockIdx.x * blockDim.x + threadIdx.x;
@@ -561,7 +684,7 @@ extern "C" __global__ void silo_lut_gen_u8res(
     float cr = params->lut_min[2] + ((float)icr * inv_n1) * (params->lut_max[2] - params->lut_min[2]);
 
     float oy, ocb, ocr;
-    dev_eval_ycbcr(params, y, cb, cr, &oy, &ocb, &ocr);
+    dev_eval_ycbcr(params, gamut_tex, y, cb, cr, &oy, &ocb, &ocr);
 
     /* Exact linear-residual Y split: R in [0..255], A in [0..254] (center 127 = 0.0) */
     float y255 = __saturatef(oy) * 255.0f;
@@ -585,6 +708,7 @@ extern "C" __global__ void silo_lut_gen_u8res(
 extern "C" __global__ void silo_lut_gen_f16(
     cudaSurfaceObject_t surf3d,
     const SiloColorResolved * __restrict__ params,
+    cudaTextureObject_t gamut_tex,
     int lut_n)
 {
     int icb = blockIdx.x * blockDim.x + threadIdx.x;
@@ -599,7 +723,7 @@ extern "C" __global__ void silo_lut_gen_f16(
     float cr = params->lut_min[2] + ((float)icr * inv_n1) * (params->lut_max[2] - params->lut_min[2]);
 
     float oy, ocb, ocr;
-    dev_eval_ycbcr(params, y, cb, cr, &oy, &ocb, &ocr);
+    dev_eval_ycbcr(params, gamut_tex, y, cb, cr, &oy, &ocb, &ocr);
 
     unsigned short h0 = silo_float_to_half_rn(oy  * 255.0f);
     unsigned short h1 = silo_float_to_half_rn(ocb * 255.0f);
@@ -1388,4 +1512,439 @@ extern "C" __global__ void silo_tonemap_scale_generic(
         dst_u[cy * dst_u_stride + cx] = out_cb;
         dst_v[cy * dst_v_stride + cx] = out_cr;
     }
+}
+
+/* ============================================================================
+ * KERNELS 5 & 6: Reference-Grade Separable Mitchell-Netravali 4:4:4 +
+ *                Exact Analytical Tone/Gamut Mapping + Mitchell 4:2:0
+ *                (plus linear-light RPU-first scaling for Dolby Vision P5)
+ * ============================================================================ */
+
+static __inline__ __device__ float silo_ceilf(float x)
+{
+    return -floorf(-x);
+}
+
+static __inline__ __device__ float dev_mitchell_w(float x)
+{
+    x = fabsf(x);
+    if (x < 1.0f)
+        return ((21.0f * x - 36.0f) * x * x + 16.0f) * (1.0f / 18.0f);
+    if (x < 2.0f)
+        return (((-7.0f * x + 36.0f) * x - 60.0f) * x + 32.0f) * (1.0f / 18.0f);
+    return 0.0f;
+}
+
+static __inline__ __device__ int silo_clamp_i(int v, int lo, int hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+extern "C" __global__ void silo_mitchell_h_y(
+    const unsigned char * __restrict__ src_y,
+    int src_y_stride,
+    float * __restrict__ dst_hy,
+    int in_w, int in_h, int out_w,
+    int in_fmt, float in_inv_max)
+{
+    int ox = blockIdx.x * blockDim.x + threadIdx.x;
+    int y  = blockIdx.y * blockDim.y + threadIdx.y;
+    if (ox >= out_w || y >= in_h)
+        return;
+
+    float scale_x = (float)in_w / (float)out_w;
+    float fs_x    = silo_fmaxf(scale_x, 1.0f);
+    float inv_fs  = 1.0f / fs_x;
+    float rad     = 2.0f * fs_x;
+    float cx      = ((float)ox + 0.5f) * scale_x - 0.5f;
+    int x0        = (int)silo_ceilf(cx - rad);
+    int x1        = (int)floorf(cx + rad);
+
+    float sum = 0.0f;
+    float wsum = 0.0f;
+
+    if (in_fmt == SILO_FMT_P010) {
+        const unsigned short *row = (const unsigned short *)(src_y + (size_t)y * src_y_stride);
+        for (int ix = x0; ix <= x1; ix++) {
+            float w = dev_mitchell_w((cx - (float)ix) * inv_fs);
+            int sx = silo_clamp_i(ix, 0, in_w - 1);
+            sum = silo_fmaf(w, (float)(row[sx] >> 6), sum);
+            wsum += w;
+        }
+    } else if (in_fmt == SILO_FMT_P016) {
+        const unsigned short *row = (const unsigned short *)(src_y + (size_t)y * src_y_stride);
+        for (int ix = x0; ix <= x1; ix++) {
+            float w = dev_mitchell_w((cx - (float)ix) * inv_fs);
+            int sx = silo_clamp_i(ix, 0, in_w - 1);
+            sum = silo_fmaf(w, (float)row[sx], sum);
+            wsum += w;
+        }
+    } else {
+        const unsigned char *row = src_y + (size_t)y * src_y_stride;
+        for (int ix = x0; ix <= x1; ix++) {
+            float w = dev_mitchell_w((cx - (float)ix) * inv_fs);
+            int sx = silo_clamp_i(ix, 0, in_w - 1);
+            sum = silo_fmaf(w, (float)row[sx], sum);
+            wsum += w;
+        }
+    }
+
+    dst_hy[(size_t)y * out_w + ox] = (wsum > 1e-6f) ? ((sum / wsum) * in_inv_max) : 0.0f;
+}
+
+extern "C" __global__ void silo_mitchell_h_uv(
+    const unsigned char * __restrict__ src_u,
+    const unsigned char * __restrict__ src_v,
+    int src_u_stride, int src_v_stride,
+    float2 * __restrict__ dst_huv,
+    int in_cw, int in_ch, int out_w,
+    int in_fmt, float in_inv_max,
+    float chroma_shift_x)
+{
+    int ox = blockIdx.x * blockDim.x + threadIdx.x;
+    int cy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (ox >= out_w || cy >= in_ch)
+        return;
+
+    float scale_x = (float)in_cw / (float)out_w;
+    float fs_x    = silo_fmaxf(scale_x, 1.0f);
+    float inv_fs  = 1.0f / fs_x;
+    float rad     = 2.0f * fs_x;
+    float ccx     = ((float)ox + 0.5f) * scale_x - 0.5f + chroma_shift_x;
+    int x0        = (int)silo_ceilf(ccx - rad);
+    int x1        = (int)floorf(ccx + rad);
+
+    float sum_u = 0.0f, sum_v = 0.0f, wsum = 0.0f;
+
+    if (in_fmt == SILO_FMT_P010) {
+        const ushort2 *row = (const ushort2 *)(src_u + (size_t)cy * src_u_stride);
+        for (int ix = x0; ix <= x1; ix++) {
+            float w = dev_mitchell_w((ccx - (float)ix) * inv_fs);
+            int sx = silo_clamp_i(ix, 0, in_cw - 1);
+            ushort2 c = row[sx];
+            sum_u = silo_fmaf(w, (float)(c.x >> 6), sum_u);
+            sum_v = silo_fmaf(w, (float)(c.y >> 6), sum_v);
+            wsum += w;
+        }
+    } else if (in_fmt == SILO_FMT_P016) {
+        const ushort2 *row = (const ushort2 *)(src_u + (size_t)cy * src_u_stride);
+        for (int ix = x0; ix <= x1; ix++) {
+            float w = dev_mitchell_w((ccx - (float)ix) * inv_fs);
+            int sx = silo_clamp_i(ix, 0, in_cw - 1);
+            ushort2 c = row[sx];
+            sum_u = silo_fmaf(w, (float)c.x, sum_u);
+            sum_v = silo_fmaf(w, (float)c.y, sum_v);
+            wsum += w;
+        }
+    } else if (in_fmt == SILO_FMT_NV12) {
+        const unsigned char *row = src_u + (size_t)cy * src_u_stride;
+        for (int ix = x0; ix <= x1; ix++) {
+            float w = dev_mitchell_w((ccx - (float)ix) * inv_fs);
+            int sx = silo_clamp_i(ix, 0, in_cw - 1);
+            sum_u = silo_fmaf(w, (float)row[sx << 1], sum_u);
+            sum_v = silo_fmaf(w, (float)row[(sx << 1) + 1], sum_v);
+            wsum += w;
+        }
+    } else {
+        const unsigned char *ru = src_u + (size_t)cy * src_u_stride;
+        const unsigned char *rv = src_v + (size_t)cy * src_v_stride;
+        for (int ix = x0; ix <= x1; ix++) {
+            float w = dev_mitchell_w((ccx - (float)ix) * inv_fs);
+            int sx = silo_clamp_i(ix, 0, in_cw - 1);
+            sum_u = silo_fmaf(w, (float)ru[sx], sum_u);
+            sum_v = silo_fmaf(w, (float)rv[sx], sum_v);
+            wsum += w;
+        }
+    }
+
+    float inv = (wsum > 1e-6f) ? (in_inv_max / wsum) : 0.0f;
+    dst_huv[(size_t)cy * out_w + ox] = make_float2(sum_u * inv, sum_v * inv);
+}
+
+extern "C" __global__ void silo_mitchell_v_tonemap_444(
+    const float * __restrict__ src_hy,
+    const float2 * __restrict__ src_huv,
+    unsigned char * __restrict__ dst_y,
+    int dst_y_stride,
+    float2 * __restrict__ dst_tm_uv,
+    int in_h, int in_ch,
+    int out_w, int out_h,
+    int enable_dither,
+    float chroma_shift_y,
+    const SiloColorResolved * __restrict__ params,
+    cudaTextureObject_t gamut_tex)
+{
+    int ox = blockIdx.x * blockDim.x + threadIdx.x;
+    int oy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (ox >= out_w || oy >= out_h)
+        return;
+
+    /* Vertical Mitchell on luma */
+    float scale_y = (float)in_h / (float)out_h;
+    float fs_y    = silo_fmaxf(scale_y, 1.0f);
+    float inv_fsy = 1.0f / fs_y;
+    float rad_y   = 2.0f * fs_y;
+    float cy      = ((float)oy + 0.5f) * scale_y - 0.5f;
+    int y0        = (int)silo_ceilf(cy - rad_y);
+    int y1        = (int)floorf(cy + rad_y);
+
+    float sum_y = 0.0f, wsum_y = 0.0f;
+    for (int iy = y0; iy <= y1; iy++) {
+        float w = dev_mitchell_w((cy - (float)iy) * inv_fsy);
+        int sy = silo_clamp_i(iy, 0, in_h - 1);
+        sum_y = silo_fmaf(w, src_hy[(size_t)sy * out_w + ox], sum_y);
+        wsum_y += w;
+    }
+    float y_val = (wsum_y > 1e-6f) ? (sum_y / wsum_y) : 0.0f;
+
+    /* Vertical Mitchell on chroma */
+    float scale_cy = (float)in_ch / (float)out_h;
+    float fs_cy    = silo_fmaxf(scale_cy, 1.0f);
+    float inv_fscy = 1.0f / fs_cy;
+    float rad_cy   = 2.0f * fs_cy;
+    float ccy      = ((float)oy + 0.5f) * scale_cy - 0.5f + chroma_shift_y;
+    int cy0        = (int)silo_ceilf(ccy - rad_cy);
+    int cy1        = (int)floorf(ccy + rad_cy);
+
+    float sum_u = 0.0f, sum_v = 0.0f, wsum_c = 0.0f;
+    for (int iy = cy0; iy <= cy1; iy++) {
+        float w = dev_mitchell_w((ccy - (float)iy) * inv_fscy);
+        int sy = silo_clamp_i(iy, 0, in_ch - 1);
+        float2 c = src_huv[(size_t)sy * out_w + ox];
+        sum_u = silo_fmaf(w, c.x, sum_u);
+        sum_v = silo_fmaf(w, c.y, sum_v);
+        wsum_c += w;
+    }
+    float inv_wc = (wsum_c > 1e-6f) ? (1.0f / wsum_c) : 0.0f;
+    float cb_val = sum_u * inv_wc;
+    float cr_val = sum_v * inv_wc;
+
+    float out_y, out_cb, out_cr;
+    dev_eval_ycbcr(params, gamut_tex, y_val, cb_val, cr_val, &out_y, &out_cb, &out_cr);
+
+    float dy = enable_dither ? silo_bayer8x8(ox, oy) : 0.0f;
+    dst_y[(size_t)oy * dst_y_stride + ox] = (unsigned char)silo_f2u8_255(out_y * 255.0f + dy);
+    dst_tm_uv[(size_t)oy * out_w + ox]    = make_float2(out_cb * 255.0f, out_cr * 255.0f);
+}
+
+extern "C" __global__ void silo_chroma_h_mitchell_420(
+    const float2 * __restrict__ src_uv,
+    float2 * __restrict__ dst_uv_h,
+    int out_w, int out_h, int out_cw)
+{
+    int cx = blockIdx.x * blockDim.x + threadIdx.x;
+    int y  = blockIdx.y * blockDim.y + threadIdx.y;
+    if (cx >= out_cw || y >= out_h)
+        return;
+
+    const float w0 = 128.0f / 288.0f;
+    const float w1 =  77.0f / 288.0f;
+    const float w2 =   8.0f / 288.0f;
+    const float w3 =  -5.0f / 288.0f;
+
+    const float2 *row = src_uv + (size_t)y * out_w;
+    int x = cx << 1;
+    float2 xm3 = row[silo_clamp_i(x - 3, 0, out_w - 1)];
+    float2 xm2 = row[silo_clamp_i(x - 2, 0, out_w - 1)];
+    float2 xm1 = row[silo_clamp_i(x - 1, 0, out_w - 1)];
+    float2 x0  = row[silo_clamp_i(x,     0, out_w - 1)];
+    float2 xp1 = row[silo_clamp_i(x + 1, 0, out_w - 1)];
+    float2 xp2 = row[silo_clamp_i(x + 2, 0, out_w - 1)];
+    float2 xp3 = row[silo_clamp_i(x + 3, 0, out_w - 1)];
+
+    float u = w0 * x0.x + w1 * (xm1.x + xp1.x) + w2 * (xm2.x + xp2.x) + w3 * (xm3.x + xp3.x);
+    float v = w0 * x0.y + w1 * (xm1.y + xp1.y) + w2 * (xm2.y + xp2.y) + w3 * (xm3.y + xp3.y);
+    dst_uv_h[(size_t)y * out_cw + cx] = make_float2(u, v);
+}
+
+extern "C" __global__ void silo_chroma_v_mitchell_420(
+    const float2 * __restrict__ src_uv_h,
+    unsigned char * __restrict__ dst_u,
+    unsigned char * __restrict__ dst_v,
+    int dst_u_stride, int dst_v_stride,
+    int out_cw, int out_h, int out_ch,
+    int out_fmt, int enable_dither)
+{
+    int cx = blockIdx.x * blockDim.x + threadIdx.x;
+    int cy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (cx >= out_cw || cy >= out_ch)
+        return;
+
+    const float w0 = 901.0f / 2304.0f;
+    const float w1 = 295.0f / 2304.0f;
+    const float w2 = -27.0f / 2304.0f;
+    const float w3 = -17.0f / 2304.0f;
+
+    int y = cy << 1;
+    float2 ym3 = src_uv_h[(size_t)silo_clamp_i(y - 3, 0, out_h - 1) * out_cw + cx];
+    float2 ym2 = src_uv_h[(size_t)silo_clamp_i(y - 2, 0, out_h - 1) * out_cw + cx];
+    float2 ym1 = src_uv_h[(size_t)silo_clamp_i(y - 1, 0, out_h - 1) * out_cw + cx];
+    float2 y0  = src_uv_h[(size_t)silo_clamp_i(y,     0, out_h - 1) * out_cw + cx];
+    float2 yp1 = src_uv_h[(size_t)silo_clamp_i(y + 1, 0, out_h - 1) * out_cw + cx];
+    float2 yp2 = src_uv_h[(size_t)silo_clamp_i(y + 2, 0, out_h - 1) * out_cw + cx];
+    float2 yp3 = src_uv_h[(size_t)silo_clamp_i(y + 3, 0, out_h - 1) * out_cw + cx];
+    float2 yp4 = src_uv_h[(size_t)silo_clamp_i(y + 4, 0, out_h - 1) * out_cw + cx];
+
+    float u = w0 * (y0.x + yp1.x) + w1 * (ym1.x + yp2.x) + w2 * (ym2.x + yp3.x) + w3 * (ym3.x + yp4.x);
+    float v = w0 * (y0.y + yp1.y) + w1 * (ym1.y + yp2.y) + w2 * (ym2.y + yp3.y) + w3 * (ym3.y + yp4.y);
+
+    float dc = enable_dither ? silo_bayer8x8(cx, cy) : 0.0f;
+    unsigned char out_cb = (unsigned char)silo_f2u8_255(u + dc);
+    unsigned char out_cr = (unsigned char)silo_f2u8_255(v + dc);
+
+    if (out_fmt == SILO_FMT_NV12) {
+        dst_u[(size_t)cy * dst_u_stride + (cx << 1)]     = out_cb;
+        dst_u[(size_t)cy * dst_u_stride + (cx << 1) + 1] = out_cr;
+    } else {
+        dst_u[(size_t)cy * dst_u_stride + cx] = out_cb;
+        dst_v[(size_t)cy * dst_v_stride + cx] = out_cr;
+    }
+}
+
+/* ---- Dolby Vision P5 4K-reshape -> PQ-BT.2020 Mitchell scaling kernels ---- */
+
+extern "C" __global__ void silo_dovi_linearize_4k(
+    const unsigned char * __restrict__ src_y,
+    const unsigned char * __restrict__ src_u,
+    const unsigned char * __restrict__ src_v,
+    int src_y_stride, int src_u_stride, int src_v_stride,
+    float * __restrict__ dst_r,
+    float * __restrict__ dst_g,
+    float * __restrict__ dst_b,
+    int in_w, int in_h,
+    int in_fmt, float in_inv_max,
+    float chroma_shift_x, float chroma_shift_y,
+    const SiloColorResolved * __restrict__ params,
+    cudaTextureObject_t gamut_tex)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= in_w || y >= in_h)
+        return;
+
+    int in_cw = (in_w + 1) >> 1;
+    int in_ch = (in_h + 1) >> 1;
+
+    float y_val = read_luma_fmt(src_y, src_y_stride, x, y, in_fmt) * in_inv_max;
+
+    float csx = ((float)x + 0.5f) * 0.5f - 0.5f + chroma_shift_x;
+    float csy = ((float)y + 0.5f) * 0.5f - 0.5f + chroma_shift_y;
+    float2 uv = sample_uv_bilerp_fmt(src_u, src_v, src_u_stride, src_v_stride,
+                                     in_cw, in_ch, csx, csy, in_fmt);
+
+    float sig[3] = { y_val, uv.x * in_inv_max, uv.y * in_inv_max };
+    dev_eval_dovi_reshape(&params->dovi, sig);
+
+    float lmspq_dv[3];
+    dev_mat3_apply(params->yuv_to_rgb, sig, lmspq_dv);
+    lmspq_dv[0] += params->yuv_to_rgb_offset[0];
+    lmspq_dv[1] += params->yuv_to_rgb_offset[1];
+    lmspq_dv[2] += params->yuv_to_rgb_offset[2];
+
+    float lms_dv[3] = {
+        dev_pq_eotf_10k(lmspq_dv[0]),
+        dev_pq_eotf_10k(lmspq_dv[1]),
+        dev_pq_eotf_10k(lmspq_dv[2]),
+    };
+
+    float rgb_bt2020[3];
+    dev_mat3_apply(params->dovi_lms_to_bt2020, lms_dv, rgb_bt2020);
+    /* Store PQ-encoded BT.2020 R'G'B' [0..1] (exact match to libplacebo pl_shader_decode_color!) */
+    size_t idx = (size_t)y * in_w + x;
+    dst_r[idx] = dev_pq_oetf_10k(rgb_bt2020[0]);
+    dst_g[idx] = dev_pq_oetf_10k(rgb_bt2020[1]);
+    dst_b[idx] = dev_pq_oetf_10k(rgb_bt2020[2]);
+}
+
+extern "C" __global__ void silo_mitchell_h_rgb(
+    const float * __restrict__ src_r,
+    const float * __restrict__ src_g,
+    const float * __restrict__ src_b,
+    float * __restrict__ dst_hr,
+    float * __restrict__ dst_hg,
+    float * __restrict__ dst_hb,
+    int in_w, int in_h, int out_w)
+{
+    int ox = blockIdx.x * blockDim.x + threadIdx.x;
+    int y  = blockIdx.y * blockDim.y + threadIdx.y;
+    if (ox >= out_w || y >= in_h)
+        return;
+
+    float scale_x = (float)in_w / (float)out_w;
+    float fs_x    = silo_fmaxf(scale_x, 1.0f);
+    float inv_fs  = 1.0f / fs_x;
+    float rad     = 2.0f * fs_x;
+    float cx      = ((float)ox + 0.5f) * scale_x - 0.5f;
+    int x0        = (int)silo_ceilf(cx - rad);
+    int x1        = (int)floorf(cx + rad);
+
+    size_t row_off = (size_t)y * in_w;
+    float sr = 0.0f, sg = 0.0f, sb = 0.0f, wsum = 0.0f;
+    for (int ix = x0; ix <= x1; ix++) {
+        float w = dev_mitchell_w((cx - (float)ix) * inv_fs);
+        int sx = silo_clamp_i(ix, 0, in_w - 1);
+        sr = silo_fmaf(w, src_r[row_off + sx], sr);
+        sg = silo_fmaf(w, src_g[row_off + sx], sg);
+        sb = silo_fmaf(w, src_b[row_off + sx], sb);
+        wsum += w;
+    }
+
+    float inv = (wsum > 1e-6f) ? (1.0f / wsum) : 0.0f;
+    size_t dst_idx = (size_t)y * out_w + ox;
+    dst_hr[dst_idx] = sr * inv;
+    dst_hg[dst_idx] = sg * inv;
+    dst_hb[dst_idx] = sb * inv;
+}
+
+extern "C" __global__ void silo_mitchell_v_tonemap_rgb(
+    const float * __restrict__ src_hr,
+    const float * __restrict__ src_hg,
+    const float * __restrict__ src_hb,
+    unsigned char * __restrict__ dst_y,
+    int dst_y_stride,
+    float2 * __restrict__ dst_tm_uv,
+    int in_h, int out_w, int out_h,
+    int enable_dither,
+    const SiloColorResolved * __restrict__ params,
+    cudaTextureObject_t gamut_tex)
+{
+    int ox = blockIdx.x * blockDim.x + threadIdx.x;
+    int oy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (ox >= out_w || oy >= out_h)
+        return;
+
+    float scale_y = (float)in_h / (float)out_h;
+    float fs_y    = silo_fmaxf(scale_y, 1.0f);
+    float inv_fsy = 1.0f / fs_y;
+    float rad_y   = 2.0f * fs_y;
+    float cy      = ((float)oy + 0.5f) * scale_y - 0.5f;
+    int y0        = (int)silo_ceilf(cy - rad_y);
+    int y1        = (int)floorf(cy + rad_y);
+
+    float sr = 0.0f, sg = 0.0f, sb = 0.0f, wsum = 0.0f;
+    for (int iy = y0; iy <= y1; iy++) {
+        float w = dev_mitchell_w((cy - (float)iy) * inv_fsy);
+        int sy = silo_clamp_i(iy, 0, in_h - 1);
+        size_t idx = (size_t)sy * out_w + ox;
+        sr = silo_fmaf(w, src_hr[idx], sr);
+        sg = silo_fmaf(w, src_hg[idx], sg);
+        sb = silo_fmaf(w, src_hb[idx], sb);
+        wsum += w;
+    }
+
+    float inv = (wsum > 1e-6f) ? (1.0f / wsum) : 0.0f;
+    float rgb10k[3] = {
+        dev_pq_eotf_10k(sr * inv),
+        dev_pq_eotf_10k(sg * inv),
+        dev_pq_eotf_10k(sb * inv),
+    };
+    float lms10k[3];
+    dev_mat3_apply(params->src_rgb_to_lms, rgb10k, lms10k);
+
+    float out_y, out_cb, out_cr;
+    dev_eval_from_lms10k(params, lms10k, gamut_tex, &out_y, &out_cb, &out_cr);
+
+    float dy = enable_dither ? silo_bayer8x8(ox, oy) : 0.0f;
+    dst_y[(size_t)oy * dst_y_stride + ox] = (unsigned char)silo_f2u8_255(out_y * 255.0f + dy);
+    dst_tm_uv[(size_t)oy * out_w + ox]    = make_float2(out_cb * 255.0f, out_cr * 255.0f);
 }

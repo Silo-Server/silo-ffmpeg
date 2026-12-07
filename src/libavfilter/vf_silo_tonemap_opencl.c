@@ -35,7 +35,9 @@
 
 extern const char *ff_source_silo_tonemap_cl;
 
-#define SILO_OCL_LUT_CACHE_SIZE 16
+#define SILO_OCL_LUT_CACHE_SIZE      16
+#define SILO_OCL_DOVI_LUT_CACHE_SIZE 4
+#define SILO_OCL_DOVI_LUT_MAX_DIM    65
 
 static const enum AVPixelFormat supported_in_formats[] = {
     AV_PIX_FMT_P010,
@@ -56,6 +58,7 @@ typedef struct SiloOCLLutEntry {
     uint64_t last_used;
     cl_mem   image3d;
     int      lut_size;
+    int      is_dovi_pq_rgb_in;
 } SiloOCLLutEntry;
 
 typedef struct SiloTonemapOpenCLContext {
@@ -73,6 +76,7 @@ typedef struct SiloTonemapOpenCLContext {
     int in_w, in_h;
     int out_w, out_h;
     int is_scaled;
+    int use_mitchell_scaled;
     int lut_size;
     float norm_scale;
 
@@ -81,15 +85,48 @@ typedef struct SiloTonemapOpenCLContext {
     int               last_desc_valid;
     SiloFrameColorDesc last_desc;
     SiloColorResolved  last_resolved;
+    int               uploaded_params_valid;
+    uint64_t          uploaded_params_hash;
 
     int              initialised;
     cl_command_queue command_queue;
+    cl_kernel        kernel_gamut_lut_gen;
+    cl_kernel        kernel_dovi_pq_lut_gen;
     cl_kernel        kernel_lut_gen;
     cl_kernel        kernel_apply;
+    cl_kernel        kernel_mitchell_h_y;
+    cl_kernel        kernel_mitchell_h_uv;
+    cl_kernel        kernel_mitchell_v_tm;
+    cl_kernel        kernel_chroma_420;
+    cl_kernel        kernel_dovi_h;
+    cl_kernel        kernel_mitchell_v_tm_rgb;
     cl_mem           params_buf;
     cl_mem           lut_staging_buf;
+    cl_mem           gamut_staging_buf;
+    cl_mem           gamut_lut_img;
+    cl_mem           dummy_gamut_img;
+    uint64_t         gamut_lut_hash;
+    int              gamut_lut_valid;
+    cl_mem           horiz_y_img;
+    cl_mem           horiz_uv_img;
+    cl_mem           tm_uv_img;
+    cl_mem           dovi_hrgb_img;
+
+    cl_mem           hy_spans_buf;
+    cl_mem           hy_taps_buf;
+    cl_mem           vy_spans_buf;
+    cl_mem           vy_taps_buf;
+    cl_mem           huv_spans_buf;
+    cl_mem           huv_taps_buf;
+    cl_mem           vuv_spans_buf;
+    cl_mem           vuv_taps_buf;
+    cl_mem           dv_h_spans_buf;
+    cl_mem           dv_h_weights_buf;
+    int              uv_tables_valid;
+    enum AVChromaLocation uv_tables_chroma_loc;
 
     SiloOCLLutEntry  lut_cache[SILO_OCL_LUT_CACHE_SIZE];
+    SiloOCLLutEntry  dovi_pq_cache[SILO_OCL_DOVI_LUT_CACHE_SIZE];
     uint64_t         lru_counter;
 } SiloTonemapOpenCLContext;
 
@@ -135,7 +172,55 @@ static void silo_tonemap_opencl_release_cl(AVFilterContext *avctx)
         ctx->lut_cache[i].hash = 0;
         ctx->lut_cache[i].last_used = 0;
         ctx->lut_cache[i].lut_size = 0;
+        ctx->lut_cache[i].is_dovi_pq_rgb_in = 0;
     }
+    for (int i = 0; i < SILO_OCL_DOVI_LUT_CACHE_SIZE; i++) {
+        CL_RELEASE_MEMORY(ctx->dovi_pq_cache[i].image3d);
+        ctx->dovi_pq_cache[i].image3d = NULL;
+        ctx->dovi_pq_cache[i].hash = 0;
+        ctx->dovi_pq_cache[i].last_used = 0;
+        ctx->dovi_pq_cache[i].lut_size = 0;
+    }
+
+    CL_RELEASE_MEMORY(ctx->dv_h_weights_buf);
+    ctx->dv_h_weights_buf = NULL;
+    CL_RELEASE_MEMORY(ctx->dv_h_spans_buf);
+    ctx->dv_h_spans_buf = NULL;
+    CL_RELEASE_MEMORY(ctx->vuv_taps_buf);
+    ctx->vuv_taps_buf = NULL;
+    CL_RELEASE_MEMORY(ctx->vuv_spans_buf);
+    ctx->vuv_spans_buf = NULL;
+    CL_RELEASE_MEMORY(ctx->huv_taps_buf);
+    ctx->huv_taps_buf = NULL;
+    CL_RELEASE_MEMORY(ctx->huv_spans_buf);
+    ctx->huv_spans_buf = NULL;
+    CL_RELEASE_MEMORY(ctx->vy_taps_buf);
+    ctx->vy_taps_buf = NULL;
+    CL_RELEASE_MEMORY(ctx->vy_spans_buf);
+    ctx->vy_spans_buf = NULL;
+    CL_RELEASE_MEMORY(ctx->hy_taps_buf);
+    ctx->hy_taps_buf = NULL;
+    CL_RELEASE_MEMORY(ctx->hy_spans_buf);
+    ctx->hy_spans_buf = NULL;
+    ctx->uv_tables_valid = 0;
+
+    CL_RELEASE_MEMORY(ctx->dovi_hrgb_img);
+    ctx->dovi_hrgb_img = NULL;
+    CL_RELEASE_MEMORY(ctx->tm_uv_img);
+    ctx->tm_uv_img = NULL;
+    CL_RELEASE_MEMORY(ctx->horiz_uv_img);
+    ctx->horiz_uv_img = NULL;
+    CL_RELEASE_MEMORY(ctx->horiz_y_img);
+    ctx->horiz_y_img = NULL;
+
+    CL_RELEASE_MEMORY(ctx->dummy_gamut_img);
+    ctx->dummy_gamut_img = NULL;
+    CL_RELEASE_MEMORY(ctx->gamut_lut_img);
+    ctx->gamut_lut_img = NULL;
+    CL_RELEASE_MEMORY(ctx->gamut_staging_buf);
+    ctx->gamut_staging_buf = NULL;
+    ctx->gamut_lut_valid = 0;
+    ctx->gamut_lut_hash = 0;
 
     CL_RELEASE_MEMORY(ctx->lut_staging_buf);
     ctx->lut_staging_buf = NULL;
@@ -143,8 +228,25 @@ static void silo_tonemap_opencl_release_cl(AVFilterContext *avctx)
     CL_RELEASE_MEMORY(ctx->params_buf);
     ctx->params_buf = NULL;
 
+    CL_RELEASE_KERNEL(ctx->kernel_mitchell_v_tm_rgb);
+    ctx->kernel_mitchell_v_tm_rgb = NULL;
+    CL_RELEASE_KERNEL(ctx->kernel_dovi_h);
+    ctx->kernel_dovi_h = NULL;
+    CL_RELEASE_KERNEL(ctx->kernel_chroma_420);
+    ctx->kernel_chroma_420 = NULL;
+    CL_RELEASE_KERNEL(ctx->kernel_mitchell_v_tm);
+    ctx->kernel_mitchell_v_tm = NULL;
+    CL_RELEASE_KERNEL(ctx->kernel_mitchell_h_uv);
+    ctx->kernel_mitchell_h_uv = NULL;
+    CL_RELEASE_KERNEL(ctx->kernel_mitchell_h_y);
+    ctx->kernel_mitchell_h_y = NULL;
+
     CL_RELEASE_KERNEL(ctx->kernel_lut_gen);
     ctx->kernel_lut_gen = NULL;
+    CL_RELEASE_KERNEL(ctx->kernel_dovi_pq_lut_gen);
+    ctx->kernel_dovi_pq_lut_gen = NULL;
+    CL_RELEASE_KERNEL(ctx->kernel_gamut_lut_gen);
+    ctx->kernel_gamut_lut_gen = NULL;
 
     CL_RELEASE_KERNEL(ctx->kernel_apply);
     ctx->kernel_apply = NULL;
@@ -156,6 +258,15 @@ static void silo_tonemap_opencl_release_cl(AVFilterContext *avctx)
         ctx->command_queue = NULL;
     }
 
+    if (ctx->ocf.program) {
+        cle = clReleaseProgram(ctx->ocf.program);
+        if (cle != CL_SUCCESS)
+            av_log(avctx, AV_LOG_ERROR, "Failed to release OpenCL program: %d.\n", cle);
+        ctx->ocf.program = NULL;
+    }
+
+    ctx->uploaded_params_valid = 0;
+    ctx->uploaded_params_hash = 0;
     ctx->initialised = 0;
 }
 
@@ -163,6 +274,415 @@ static av_cold void silo_tonemap_opencl_uninit(AVFilterContext *avctx)
 {
     silo_tonemap_opencl_release_cl(avctx);
     ff_opencl_filter_uninit(avctx);
+}
+
+/*
+ * Build the OpenCL program directly with "-cl-finite-math-only" and WITHOUT
+ * "-cl-unsafe-math-optimizations" (which ff_opencl_filter_load_program adds
+ * unconditionally and which triggers Intel IGC 2.34.x pow/math miscompiles).
+ */
+static int silo_opencl_load_program(AVFilterContext *avctx, const char *src)
+{
+    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    cl_int cle;
+
+    ctx->ocf.program = clCreateProgramWithSource(ctx->ocf.hwctx->context,
+                                                 1, &src, NULL, &cle);
+    if (!ctx->ocf.program || cle != CL_SUCCESS) {
+        av_log(avctx, AV_LOG_ERROR, "Failed to create OpenCL program: %d.\n", cle);
+        return AVERROR(EIO);
+    }
+
+    cle = clBuildProgram(ctx->ocf.program, 1, &ctx->ocf.hwctx->device_id,
+                         "-cl-finite-math-only", NULL, NULL);
+    if (cle != CL_SUCCESS) {
+        size_t log_len = 0;
+        av_log(avctx, AV_LOG_ERROR, "Failed to build OpenCL program: %d.\n", cle);
+        if (clGetProgramBuildInfo(ctx->ocf.program, ctx->ocf.hwctx->device_id,
+                                  CL_PROGRAM_BUILD_LOG, 0, NULL, &log_len) == CL_SUCCESS &&
+            log_len > 0) {
+            char *log_buf = av_malloc(log_len + 1);
+            if (log_buf) {
+                if (clGetProgramBuildInfo(ctx->ocf.program, ctx->ocf.hwctx->device_id,
+                                          CL_PROGRAM_BUILD_LOG, log_len, log_buf, NULL) == CL_SUCCESS) {
+                    log_buf[log_len] = '\0';
+                    av_log(avctx, AV_LOG_ERROR, "OpenCL build log:\n%s\n", log_buf);
+                }
+                av_free(log_buf);
+            }
+        }
+        clReleaseProgram(ctx->ocf.program);
+        ctx->ocf.program = NULL;
+        return AVERROR(EIO);
+    }
+
+    return 0;
+}
+
+static uint64_t ocl_fnv1a_bytes(const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t compute_gamut_lut_hash(const SiloColorResolved *r)
+{
+    uint64_t h = 14695981039346656037ULL;
+    h ^= ocl_fnv1a_bytes(r->src_lms_to_rgb, sizeof(r->src_lms_to_rgb));
+    h *= 1099511628211ULL;
+    h ^= ocl_fnv1a_bytes(r->dst_rgb_to_lms, sizeof(r->dst_rgb_to_lms));
+    h *= 1099511628211ULL;
+    h ^= ocl_fnv1a_bytes(r->dst_lms_to_rgb, sizeof(r->dst_lms_to_rgb));
+    h *= 1099511628211ULL;
+    float fvals[7] = {
+        r->gamut_min_pq, r->gamut_max_pq,
+        r->gamut_min_rgb, r->gamut_max_rgb,
+        r->perceptual_deadzone, r->perceptual_strength, r->softclip_knee
+    };
+    h ^= ocl_fnv1a_bytes(fvals, sizeof(fvals));
+    return h;
+}
+
+/* Requires ctx->params_buf to already hold *resolved */
+static int ensure_gamut_lut_cl(AVFilterContext *avctx,
+                               const SiloColorResolved *resolved,
+                               cl_mem *out_gamut_img)
+{
+    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    cl_int cle;
+    int err;
+
+    if (!resolved->need_gamut_map || resolved->gamut_mode != SILO_GAMUT_PERCEPTUAL) {
+        *out_gamut_img = ctx->dummy_gamut_img;
+        return 0;
+    }
+
+    uint64_t ghash = compute_gamut_lut_hash(resolved);
+    if (ctx->gamut_lut_valid && ctx->gamut_lut_img && ctx->gamut_lut_hash == ghash) {
+        *out_gamut_img = ctx->gamut_lut_img;
+        return 0;
+    }
+
+    if (!ctx->gamut_staging_buf) {
+        size_t bytes = (size_t)48 * 32 * 256 * 4 * sizeof(cl_ushort);
+        ctx->gamut_staging_buf = clCreateBuffer(ctx->ocf.hwctx->context,
+                                                CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS,
+                                                bytes, NULL, &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to allocate OpenCL gamut staging buffer: %d.\n", cle);
+    }
+
+    if (!ctx->gamut_lut_img) {
+        cl_image_format img_fmt = {
+            .image_channel_order     = CL_RGBA,
+            .image_channel_data_type = CL_UNORM_INT16,
+        };
+        cl_image_desc img_desc = {
+            .image_type        = CL_MEM_OBJECT_IMAGE3D,
+            .image_width       = 48,
+            .image_height      = 32,
+            .image_depth       = 256,
+            .image_row_pitch   = 0,
+            .image_slice_pitch = 0,
+        };
+        ctx->gamut_lut_img = clCreateImage(ctx->ocf.hwctx->context,
+                                           CL_MEM_READ_ONLY | CL_MEM_HOST_NO_ACCESS,
+                                           &img_fmt, &img_desc, NULL, &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create OpenCL 48x32x256 gamut 3D image: %d.\n", cle);
+    }
+
+    {
+        size_t total     = (size_t)48 * 32 * 256;
+        size_t local_sz  = 64;
+        size_t global_sz = FFALIGN(total, local_sz);
+
+        CL_SET_KERNEL_ARG(ctx->kernel_gamut_lut_gen, 0, cl_mem, &ctx->gamut_staging_buf);
+        CL_SET_KERNEL_ARG(ctx->kernel_gamut_lut_gen, 1, cl_mem, &ctx->params_buf);
+
+        cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_gamut_lut_gen,
+                                     1, NULL, &global_sz, &local_sz,
+                                     0, NULL, NULL);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_gamut_lut_gen_cl: %d.\n", cle);
+    }
+
+    {
+        const size_t origin[3] = { 0, 0, 0 };
+        const size_t region[3] = { 48, 32, 256 };
+        cle = clEnqueueCopyBufferToImage(ctx->command_queue,
+                                         ctx->gamut_staging_buf,
+                                         ctx->gamut_lut_img,
+                                         0, origin, region,
+                                         0, NULL, NULL);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to copy OpenCL gamut LUT to 3D image: %d.\n", cle);
+    }
+
+    ctx->gamut_lut_hash  = ghash;
+    ctx->gamut_lut_valid = 1;
+    *out_gamut_img = ctx->gamut_lut_img;
+    return 0;
+
+fail:
+    return err;
+}
+
+static float ocl_mitchell_w(float x)
+{
+    x = fabsf(x);
+    if (x < 1.0f)
+        return ((21.0f * x - 36.0f) * x * x + 16.0f) * (1.0f / 18.0f);
+    if (x < 2.0f)
+        return (((-7.0f * x + 36.0f) * x - 60.0f) * x + 32.0f) * (1.0f / 18.0f);
+    return 0.0f;
+}
+
+/*
+ * Build CPU-precomputed Mitchell-Netravali 1D tap table folded into consecutive
+ * same-sign hardware-bilinear pairs (u_norm, weight), with norm_scale baked in.
+ */
+static int build_bilinear_table_cl(AVFilterContext *avctx,
+                                   int in_dim, int out_dim,
+                                   float shift, float scale_mult,
+                                   cl_mem *out_spans, cl_mem *out_taps)
+{
+    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    const float scale  = (float)in_dim / (float)out_dim;
+    const float fs     = fmaxf(scale, 1.0f);
+    const float inv_fs = 1.0f / fs;
+    const float rad    = 2.0f * fs;
+    const int max_raw  = (int)ceilf(2.0f * rad) + 4;
+    cl_int2   *spans   = NULL;
+    cl_float2 *taps    = NULL;
+    int       *raw_idx = NULL;
+    float     *raw_wt  = NULL;
+    size_t tap_cap = (size_t)out_dim * (size_t)((max_raw + 1) / 2 + 2);
+    size_t tap_cnt = 0;
+    cl_int cle;
+    int err = 0;
+
+    spans   = av_calloc((size_t)out_dim, sizeof(*spans));
+    taps    = av_calloc(tap_cap, sizeof(*taps));
+    raw_idx = av_calloc((size_t)max_raw, sizeof(*raw_idx));
+    raw_wt  = av_calloc((size_t)max_raw, sizeof(*raw_wt));
+    if (!spans || !taps || !raw_idx || !raw_wt) {
+        err = AVERROR(ENOMEM);
+        goto done;
+    }
+
+    for (int o = 0; o < out_dim; o++) {
+        float c = ((float)o + 0.5f) * scale - 0.5f + shift;
+        int i0 = (int)ceilf(c - rad);
+        int i1 = (int)floorf(c + rad);
+        int m = 0;
+        float wsum = 0.0f;
+
+        for (int ix = i0; ix <= i1; ix++) {
+            float w = ocl_mitchell_w((c - (float)ix) * inv_fs);
+            int sx = av_clip(ix, 0, in_dim - 1);
+            wsum += w;
+            if (m > 0 && raw_idx[m - 1] == sx) {
+                raw_wt[m - 1] += w;
+            } else {
+                raw_idx[m] = sx;
+                raw_wt[m]  = w;
+                m++;
+            }
+        }
+        float inv_w = (wsum > 1e-6f) ? (scale_mult / wsum) : 0.0f;
+        for (int k = 0; k < m; k++)
+            raw_wt[k] *= inv_w;
+
+        size_t start = tap_cnt;
+        int k = 0;
+        while (k < m) {
+            if (tap_cnt >= tap_cap) {
+                size_t new_cap = tap_cap * 2;
+                cl_float2 *nt = av_realloc_array(taps, new_cap, sizeof(*taps));
+                if (!nt) {
+                    err = AVERROR(ENOMEM);
+                    goto done;
+                }
+                taps = nt;
+                tap_cap = new_cap;
+            }
+            if (k + 1 < m && raw_idx[k + 1] == raw_idx[k] + 1 &&
+                ((raw_wt[k] > 0.0f && raw_wt[k + 1] > 0.0f) ||
+                 (raw_wt[k] < 0.0f && raw_wt[k + 1] < 0.0f))) {
+                float W = raw_wt[k] + raw_wt[k + 1];
+                float pos = ((float)raw_idx[k] * raw_wt[k] + (float)raw_idx[k + 1] * raw_wt[k + 1]) / W;
+                taps[tap_cnt].s[0] = (pos + 0.5f) / (float)in_dim;
+                taps[tap_cnt].s[1] = W;
+                tap_cnt++;
+                k += 2;
+            } else {
+                taps[tap_cnt].s[0] = ((float)raw_idx[k] + 0.5f) / (float)in_dim;
+                taps[tap_cnt].s[1] = raw_wt[k];
+                tap_cnt++;
+                k += 1;
+            }
+        }
+        spans[o].s[0] = (cl_int)start;
+        spans[o].s[1] = (cl_int)(tap_cnt - start);
+    }
+
+    if (tap_cnt == 0)
+        tap_cnt = 1;
+
+    CL_RELEASE_MEMORY(*out_spans);
+    *out_spans = NULL;
+    CL_RELEASE_MEMORY(*out_taps);
+    *out_taps = NULL;
+
+    *out_spans = clCreateBuffer(ctx->ocf.hwctx->context,
+                                CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                (size_t)out_dim * sizeof(*spans), spans, &cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create OpenCL Mitchell span table: %d.\n", cle);
+
+    *out_taps = clCreateBuffer(ctx->ocf.hwctx->context,
+                               CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                               tap_cnt * sizeof(*taps), taps, &cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create OpenCL Mitchell tap table: %d.\n", cle);
+
+    err = 0;
+    goto done;
+fail:
+    CL_RELEASE_MEMORY(*out_spans);
+    *out_spans = NULL;
+    CL_RELEASE_MEMORY(*out_taps);
+    *out_taps = NULL;
+done:
+    av_free(raw_wt);
+    av_free(raw_idx);
+    av_free(taps);
+    av_free(spans);
+    return err;
+}
+
+static int build_dovi_h_table_cl(AVFilterContext *avctx,
+                                 int in_w, int out_w,
+                                 cl_mem *out_spans, cl_mem *out_weights)
+{
+    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    const float scale  = (float)in_w / (float)out_w;
+    const float fs     = fmaxf(scale, 1.0f);
+    const float inv_fs = 1.0f / fs;
+    const float rad    = 2.0f * fs;
+    const int max_raw  = (int)ceilf(2.0f * rad) + 4;
+    cl_int4 *spans = NULL;
+    float   *wts   = NULL;
+    size_t wt_cap  = (size_t)out_w * (size_t)max_raw;
+    size_t wt_cnt  = 0;
+    cl_int cle;
+    int err = 0;
+
+    spans = av_calloc((size_t)out_w, sizeof(*spans));
+    wts   = av_calloc(wt_cap, sizeof(*wts));
+    if (!spans || !wts) {
+        err = AVERROR(ENOMEM);
+        goto done;
+    }
+
+    for (int ox = 0; ox < out_w; ox++) {
+        float c = ((float)ox + 0.5f) * scale - 0.5f;
+        int x0 = (int)ceilf(c - rad);
+        int x1 = (int)floorf(c + rad);
+        int cnt = x1 - x0 + 1;
+        size_t start = wt_cnt;
+        float wsum = 0.0f;
+
+        if (wt_cnt + (size_t)cnt > wt_cap) {
+            size_t new_cap = FFMAX(wt_cap * 2, wt_cnt + (size_t)cnt);
+            float *nw = av_realloc_array(wts, new_cap, sizeof(*wts));
+            if (!nw) {
+                err = AVERROR(ENOMEM);
+                goto done;
+            }
+            wts = nw;
+            wt_cap = new_cap;
+        }
+        for (int ix = x0; ix <= x1; ix++) {
+            float w = ocl_mitchell_w((c - (float)ix) * inv_fs);
+            wts[wt_cnt++] = w;
+            wsum += w;
+        }
+        float inv_w = (wsum > 1e-6f) ? (1.0f / wsum) : 0.0f;
+        for (int k = 0; k < cnt; k++)
+            wts[start + (size_t)k] *= inv_w;
+
+        spans[ox].s[0] = (cl_int)start;
+        spans[ox].s[1] = (cl_int)cnt;
+        spans[ox].s[2] = (cl_int)x0;
+        spans[ox].s[3] = 0;
+    }
+
+    if (wt_cnt == 0)
+        wt_cnt = 1;
+
+    CL_RELEASE_MEMORY(*out_spans);
+    *out_spans = NULL;
+    CL_RELEASE_MEMORY(*out_weights);
+    *out_weights = NULL;
+
+    *out_spans = clCreateBuffer(ctx->ocf.hwctx->context,
+                                CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                (size_t)out_w * sizeof(*spans), spans, &cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create OpenCL DV span table: %d.\n", cle);
+
+    *out_weights = clCreateBuffer(ctx->ocf.hwctx->context,
+                                  CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                  wt_cnt * sizeof(*wts), wts, &cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create OpenCL DV weight table: %d.\n", cle);
+
+    err = 0;
+    goto done;
+fail:
+    CL_RELEASE_MEMORY(*out_spans);
+    *out_spans = NULL;
+    CL_RELEASE_MEMORY(*out_weights);
+    *out_weights = NULL;
+done:
+    av_free(wts);
+    av_free(spans);
+    return err;
+}
+
+static int ensure_dovi_cl_resources(AVFilterContext *avctx)
+{
+    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    cl_int cle;
+    int err;
+
+    if (!ctx->dovi_hrgb_img) {
+        cl_image_format fmt = {
+            .image_channel_order     = CL_RGBA,
+            .image_channel_data_type = CL_HALF_FLOAT,
+        };
+        cl_image_desc desc = {
+            .image_type      = CL_MEM_OBJECT_IMAGE2D,
+            .image_width     = (size_t)ctx->out_w,
+            .image_height    = (size_t)ctx->in_h,
+            .image_row_pitch = 0,
+        };
+        ctx->dovi_hrgb_img = clCreateImage(ctx->ocf.hwctx->context,
+                                           CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS,
+                                           &fmt, &desc, NULL, &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to allocate OpenCL DV H-RGB image (%dx%d): %d.\n",
+                         ctx->out_w, ctx->in_h, cle);
+    }
+
+    if (!ctx->dv_h_spans_buf) {
+        err = build_dovi_h_table_cl(avctx, ctx->in_w, ctx->out_w,
+                                    &ctx->dv_h_spans_buf, &ctx->dv_h_weights_buf);
+        if (err < 0)
+            goto fail;
+    }
+    return 0;
+
+fail:
+    return err;
 }
 
 static int silo_tonemap_opencl_init_cl(AVFilterContext *avctx)
@@ -174,7 +694,7 @@ static int silo_tonemap_opencl_init_cl(AVFilterContext *avctx)
     cl_int cle;
     int err;
 
-    err = ff_opencl_filter_load_program(avctx, &src, 1);
+    err = silo_opencl_load_program(avctx, src);
     if (err < 0)
         return err;
 
@@ -183,37 +703,18 @@ static int silo_tonemap_opencl_init_cl(AVFilterContext *avctx)
                                               0, &cle);
     CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create OpenCL command queue: %d.\n", cle);
 
-    ctx->kernel_lut_gen = clCreateKernel(ctx->ocf.program, "silo_lut_gen_cl", &cle);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create silo_lut_gen_cl kernel: %d.\n", cle);
-
-    if (!ctx->is_scaled) {
-        if (ctx->in_planes == 2 && ctx->out_planes == 2)
-            apply_name = "silo_apply_1to1_sp_to_sp";
-        else if (ctx->in_planes == 3 && ctx->out_planes == 2)
-            apply_name = "silo_apply_1to1_p_to_sp";
-        else if (ctx->in_planes == 2 && ctx->out_planes == 3)
-            apply_name = "silo_apply_1to1_sp_to_p";
-        else
-            apply_name = "silo_apply_1to1_p_to_p";
-    } else {
-        if (ctx->in_planes == 2 && ctx->out_planes == 2)
-            apply_name = "silo_apply_scale_sp_to_sp";
-        else if (ctx->in_planes == 3 && ctx->out_planes == 2)
-            apply_name = "silo_apply_scale_p_to_sp";
-        else if (ctx->in_planes == 2 && ctx->out_planes == 3)
-            apply_name = "silo_apply_scale_sp_to_p";
-        else
-            apply_name = "silo_apply_scale_p_to_p";
-    }
-
-    ctx->kernel_apply = clCreateKernel(ctx->ocf.program, apply_name, &cle);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create %s kernel: %d.\n", apply_name, cle);
-
     ctx->params_buf = clCreateBuffer(ctx->ocf.hwctx->context,
                                      CL_MEM_READ_ONLY,
                                      sizeof(SiloColorResolved),
                                      NULL, &cle);
     CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to allocate OpenCL params buffer: %d.\n", cle);
+
+    ctx->kernel_gamut_lut_gen = clCreateKernel(ctx->ocf.program, "silo_gamut_lut_gen_cl", &cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create silo_gamut_lut_gen_cl kernel: %d.\n", cle);
+    ctx->kernel_dovi_pq_lut_gen = clCreateKernel(ctx->ocf.program, "silo_dovi_pq_lut_gen_cl", &cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create silo_dovi_pq_lut_gen_cl kernel: %d.\n", cle);
+    ctx->kernel_lut_gen = clCreateKernel(ctx->ocf.program, "silo_lut_gen_cl", &cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create silo_lut_gen_cl kernel: %d.\n", cle);
 
     staging_bytes = (size_t)ctx->lut_size * (size_t)ctx->lut_size * (size_t)ctx->lut_size *
                     4 * sizeof(cl_ushort);
@@ -222,6 +723,117 @@ static int silo_tonemap_opencl_init_cl(AVFilterContext *avctx)
                                           staging_bytes, NULL, &cle);
     CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to allocate OpenCL LUT staging buffer (%zu bytes): %d.\n",
                      staging_bytes, cle);
+
+    {
+        cl_image_format dummy_fmt = {
+            .image_channel_order     = CL_RGBA,
+            .image_channel_data_type = CL_UNORM_INT16,
+        };
+        cl_image_desc dummy_desc = {
+            .image_type        = CL_MEM_OBJECT_IMAGE3D,
+            .image_width       = 1,
+            .image_height      = 1,
+            .image_depth       = 1,
+            .image_row_pitch   = 0,
+            .image_slice_pitch = 0,
+        };
+        cl_ushort zero_texel[4] = { 0, 32768, 32768, 65535 };
+        ctx->dummy_gamut_img = clCreateImage(ctx->ocf.hwctx->context,
+                                             CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                             &dummy_fmt, &dummy_desc, zero_texel, &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create dummy OpenCL 3D gamut image: %d.\n", cle);
+    }
+
+    if (ctx->use_mitchell_scaled) {
+        const char *huv_name = (ctx->in_planes == 2) ? "silo_mitchell_h_uv_sp_cl"
+                                                     : "silo_mitchell_h_uv_p_cl";
+        const char *c420_name = (ctx->out_planes == 2) ? "silo_chroma_420_mitchell_sp_cl"
+                                                       : "silo_chroma_420_mitchell_p_cl";
+        const char *dv_name  = (ctx->in_planes == 2) ? "silo_dovi_mitchell_h_sp_cl"
+                                                     : "silo_dovi_mitchell_h_p_cl";
+        int in_ch = (ctx->in_h + 1) >> 1;
+
+        ctx->kernel_mitchell_h_y = clCreateKernel(ctx->ocf.program, "silo_mitchell_h_y_cl", &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create silo_mitchell_h_y_cl kernel: %d.\n", cle);
+        ctx->kernel_mitchell_h_uv = clCreateKernel(ctx->ocf.program, huv_name, &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create %s kernel: %d.\n", huv_name, cle);
+        ctx->kernel_mitchell_v_tm = clCreateKernel(ctx->ocf.program, "silo_mitchell_v_tonemap_444_cl", &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create silo_mitchell_v_tonemap_444_cl kernel: %d.\n", cle);
+        ctx->kernel_chroma_420 = clCreateKernel(ctx->ocf.program, c420_name, &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create %s kernel: %d.\n", c420_name, cle);
+        ctx->kernel_dovi_h = clCreateKernel(ctx->ocf.program, dv_name, &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create %s kernel: %d.\n", dv_name, cle);
+        ctx->kernel_mitchell_v_tm_rgb = clCreateKernel(ctx->ocf.program, "silo_mitchell_v_tonemap_rgb_cl", &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create silo_mitchell_v_tonemap_rgb_cl kernel: %d.\n", cle);
+
+        {
+            cl_image_format fmt_r = { .image_channel_order = CL_R, .image_channel_data_type = CL_HALF_FLOAT };
+            cl_image_format fmt_rg = { .image_channel_order = CL_RG, .image_channel_data_type = CL_HALF_FLOAT };
+            cl_image_desc desc_hy = {
+                .image_type   = CL_MEM_OBJECT_IMAGE2D,
+                .image_width  = (size_t)ctx->out_w,
+                .image_height = (size_t)ctx->in_h,
+            };
+            cl_image_desc desc_huv = {
+                .image_type   = CL_MEM_OBJECT_IMAGE2D,
+                .image_width  = (size_t)ctx->out_w,
+                .image_height = (size_t)in_ch,
+            };
+            cl_image_desc desc_tm = {
+                .image_type   = CL_MEM_OBJECT_IMAGE2D,
+                .image_width  = (size_t)ctx->out_w,
+                .image_height = (size_t)ctx->out_h,
+            };
+
+            ctx->horiz_y_img = clCreateImage(ctx->ocf.hwctx->context,
+                                             CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS,
+                                             &fmt_r, &desc_hy, NULL, &cle);
+            CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to allocate OpenCL horiz_y image: %d.\n", cle);
+
+            ctx->horiz_uv_img = clCreateImage(ctx->ocf.hwctx->context,
+                                              CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS,
+                                              &fmt_rg, &desc_huv, NULL, &cle);
+            CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to allocate OpenCL horiz_uv image: %d.\n", cle);
+
+            ctx->tm_uv_img = clCreateImage(ctx->ocf.hwctx->context,
+                                           CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS,
+                                           &fmt_rg, &desc_tm, NULL, &cle);
+            CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to allocate OpenCL tm_uv image: %d.\n", cle);
+        }
+
+        err = build_bilinear_table_cl(avctx, ctx->in_w, ctx->out_w, 0.0f, ctx->norm_scale,
+                                      &ctx->hy_spans_buf, &ctx->hy_taps_buf);
+        if (err < 0)
+            goto fail;
+        err = build_bilinear_table_cl(avctx, ctx->in_h, ctx->out_h, 0.0f, 1.0f,
+                                      &ctx->vy_spans_buf, &ctx->vy_taps_buf);
+        if (err < 0)
+            goto fail;
+        ctx->uv_tables_valid = 0;
+    } else {
+        if (!ctx->is_scaled) {
+            if (ctx->in_planes == 2 && ctx->out_planes == 2)
+                apply_name = "silo_apply_1to1_sp_to_sp";
+            else if (ctx->in_planes == 3 && ctx->out_planes == 2)
+                apply_name = "silo_apply_1to1_p_to_sp";
+            else if (ctx->in_planes == 2 && ctx->out_planes == 3)
+                apply_name = "silo_apply_1to1_sp_to_p";
+            else
+                apply_name = "silo_apply_1to1_p_to_p";
+        } else {
+            if (ctx->in_planes == 2 && ctx->out_planes == 2)
+                apply_name = "silo_apply_scale_sp_to_sp";
+            else if (ctx->in_planes == 3 && ctx->out_planes == 2)
+                apply_name = "silo_apply_scale_p_to_sp";
+            else if (ctx->in_planes == 2 && ctx->out_planes == 3)
+                apply_name = "silo_apply_scale_sp_to_p";
+            else
+                apply_name = "silo_apply_scale_p_to_p";
+        }
+
+        ctx->kernel_apply = clCreateKernel(ctx->ocf.program, apply_name, &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create %s kernel: %d.\n", apply_name, cle);
+    }
 
     ctx->initialised = 1;
     return 0;
@@ -299,7 +911,11 @@ static int silo_tonemap_opencl_config_output(AVFilterLink *outlink)
         return ret;
     }
     ctx->is_scaled = (ctx->out_w != ctx->in_w || ctx->out_h != ctx->in_h);
+    ctx->use_mitchell_scaled = (ctx->is_scaled && ctx->opt.quality != SILO_QUALITY_FAST);
     ctx->last_desc_valid = 0;
+
+    if (ctx->initialised)
+        silo_tonemap_opencl_release_cl(avctx);
 
     ctx->ocf.output_format = out_fmt;
     ctx->ocf.output_width  = ctx->out_w;
@@ -333,8 +949,132 @@ static int silo_tonemap_opencl_config_output(AVFilterLink *outlink)
     return 0;
 }
 
+static uint64_t compute_dovi_pq_lut_hash(const SiloColorResolved *r)
+{
+    uint64_t h = 14695981039346656037ULL;
+    h ^= ocl_fnv1a_bytes(r->dovi.comp, sizeof(r->dovi.comp));
+    h *= 1099511628211ULL;
+    h ^= ocl_fnv1a_bytes(r->yuv_to_rgb, sizeof(r->yuv_to_rgb));
+    h *= 1099511628211ULL;
+    h ^= ocl_fnv1a_bytes(r->yuv_to_rgb_offset, sizeof(r->yuv_to_rgb_offset));
+    h *= 1099511628211ULL;
+    h ^= ocl_fnv1a_bytes(r->dovi_lms_to_bt2020, sizeof(r->dovi_lms_to_bt2020));
+    h *= 1099511628211ULL;
+    h ^= ocl_fnv1a_bytes(r->lut_min, sizeof(r->lut_min));
+    h *= 1099511628211ULL;
+    h ^= ocl_fnv1a_bytes(r->lut_max, sizeof(r->lut_max));
+    return h;
+}
+
+static int get_or_build_dovi_pq_lut3d(AVFilterContext *avctx,
+                                      const SiloColorResolved *resolved,
+                                      int *out_dim,
+                                      cl_mem *out_image3d)
+{
+    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    const int n = FFMIN(ctx->lut_size, SILO_OCL_DOVI_LUT_MAX_DIM);
+    uint64_t dhash = compute_dovi_pq_lut_hash(resolved);
+    int hit = -1, victim = 0;
+    uint64_t oldest = UINT64_MAX;
+    cl_int cle;
+    int err;
+
+    *out_dim = n;
+    for (int i = 0; i < SILO_OCL_DOVI_LUT_CACHE_SIZE; i++) {
+        if (ctx->dovi_pq_cache[i].image3d &&
+            ctx->dovi_pq_cache[i].lut_size == n &&
+            ctx->dovi_pq_cache[i].hash == dhash) {
+            hit = i;
+            break;
+        }
+        if (!ctx->dovi_pq_cache[i].image3d) {
+            victim = i;
+            oldest = 0;
+        } else if (ctx->dovi_pq_cache[i].last_used < oldest) {
+            oldest = ctx->dovi_pq_cache[i].last_used;
+            victim = i;
+        }
+    }
+
+    if (hit >= 0) {
+        ctx->dovi_pq_cache[hit].last_used = ++ctx->lru_counter;
+        *out_image3d = ctx->dovi_pq_cache[hit].image3d;
+        return 0;
+    }
+
+    SiloOCLLutEntry *slot = &ctx->dovi_pq_cache[victim];
+    if (!slot->image3d || slot->lut_size != n) {
+        if (slot->image3d) {
+            clReleaseMemObject(slot->image3d);
+            slot->image3d = NULL;
+        }
+        cl_image_format img_fmt = {
+            .image_channel_order     = CL_RGBA,
+            .image_channel_data_type = CL_HALF_FLOAT,
+        };
+        cl_image_desc img_desc = {
+            .image_type        = CL_MEM_OBJECT_IMAGE3D,
+            .image_width       = (size_t)n,
+            .image_height      = (size_t)n,
+            .image_depth       = (size_t)n,
+            .image_row_pitch   = 0,
+            .image_slice_pitch = 0,
+        };
+        slot->image3d = clCreateImage(ctx->ocf.hwctx->context,
+                                      CL_MEM_READ_ONLY | CL_MEM_HOST_NO_ACCESS,
+                                      &img_fmt, &img_desc, NULL, &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create OpenCL DV PQ 3D LUT image (%d^3): %d.\n", n, cle);
+        slot->lut_size = n;
+    }
+
+    if (!ctx->uploaded_params_valid || ctx->uploaded_params_hash != resolved->hash) {
+        ctx->resolved_staging = *resolved;
+        cle = clEnqueueWriteBuffer(ctx->command_queue, ctx->params_buf, CL_FALSE,
+                                   0, sizeof(SiloColorResolved), &ctx->resolved_staging,
+                                   0, NULL, NULL);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to write OpenCL color params buffer: %d.\n", cle);
+        ctx->uploaded_params_hash = resolved->hash;
+        ctx->uploaded_params_valid = 1;
+    }
+
+    {
+        cl_int cl_n = n;
+        size_t total = (size_t)n * (size_t)n * (size_t)n;
+        size_t local_sz = 64;
+        size_t global_sz = FFALIGN(total, local_sz);
+
+        CL_SET_KERNEL_ARG(ctx->kernel_dovi_pq_lut_gen, 0, cl_mem, &ctx->lut_staging_buf);
+        CL_SET_KERNEL_ARG(ctx->kernel_dovi_pq_lut_gen, 1, cl_mem, &ctx->params_buf);
+        CL_SET_KERNEL_ARG(ctx->kernel_dovi_pq_lut_gen, 2, cl_int, &cl_n);
+
+        cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_dovi_pq_lut_gen,
+                                     1, NULL, &global_sz, &local_sz, 0, NULL, NULL);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_dovi_pq_lut_gen_cl: %d.\n", cle);
+    }
+
+    {
+        const size_t origin[3] = { 0, 0, 0 };
+        const size_t region[3] = { (size_t)n, (size_t)n, (size_t)n };
+        cle = clEnqueueCopyBufferToImage(ctx->command_queue,
+                                         ctx->lut_staging_buf,
+                                         slot->image3d,
+                                         0, origin, region,
+                                         0, NULL, NULL);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to copy OpenCL DV PQ LUT buffer to 3D image: %d.\n", cle);
+    }
+
+    slot->hash = dhash;
+    slot->last_used = ++ctx->lru_counter;
+    *out_image3d = slot->image3d;
+    return 0;
+
+fail:
+    return err;
+}
+
 static int get_or_build_lut3d(AVFilterContext *avctx,
                               const SiloColorResolved *resolved,
+                              int is_dovi_pq_rgb_in,
                               cl_mem *out_image3d)
 {
     SiloTonemapOpenCLContext *ctx = avctx->priv;
@@ -348,6 +1088,7 @@ static int get_or_build_lut3d(AVFilterContext *avctx,
     for (int i = 0; i < SILO_OCL_LUT_CACHE_SIZE; i++) {
         if (ctx->lut_cache[i].image3d &&
             ctx->lut_cache[i].lut_size == n &&
+            ctx->lut_cache[i].is_dovi_pq_rgb_in == is_dovi_pq_rgb_in &&
             ctx->lut_cache[i].hash == resolved->hash) {
             hit = i;
             break;
@@ -394,22 +1135,34 @@ static int get_or_build_lut3d(AVFilterContext *avctx,
     }
 
     /* Copy params to persistent struct before async write */
-    ctx->resolved_staging = *resolved;
-    cle = clEnqueueWriteBuffer(ctx->command_queue, ctx->params_buf, CL_FALSE,
-                               0, sizeof(SiloColorResolved), &ctx->resolved_staging,
-                               0, NULL, NULL);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to write OpenCL color params buffer: %d.\n", cle);
+    if (!ctx->uploaded_params_valid || ctx->uploaded_params_hash != resolved->hash) {
+        ctx->resolved_staging = *resolved;
+        cle = clEnqueueWriteBuffer(ctx->command_queue, ctx->params_buf, CL_FALSE,
+                                   0, sizeof(SiloColorResolved), &ctx->resolved_staging,
+                                   0, NULL, NULL);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to write OpenCL color params buffer: %d.\n", cle);
+        ctx->uploaded_params_hash = resolved->hash;
+        ctx->uploaded_params_valid = 1;
+    }
+
+    cl_mem gamut_img = ctx->dummy_gamut_img;
+    err = ensure_gamut_lut_cl(avctx, resolved, &gamut_img);
+    if (err < 0)
+        goto fail;
 
     /* Dispatch GPU 3D LUT generator into flat staging buffer */
     {
         cl_int cl_n = n;
+        cl_int cl_dv_rgb = is_dovi_pq_rgb_in ? 1 : 0;
         size_t total = (size_t)n * (size_t)n * (size_t)n;
         size_t local_sz = 64;
         size_t global_sz = FFALIGN(total, local_sz);
 
         CL_SET_KERNEL_ARG(ctx->kernel_lut_gen, 0, cl_mem, &ctx->lut_staging_buf);
         CL_SET_KERNEL_ARG(ctx->kernel_lut_gen, 1, cl_mem, &ctx->params_buf);
-        CL_SET_KERNEL_ARG(ctx->kernel_lut_gen, 2, cl_int, &cl_n);
+        CL_SET_KERNEL_ARG(ctx->kernel_lut_gen, 2, cl_mem, &gamut_img);
+        CL_SET_KERNEL_ARG(ctx->kernel_lut_gen, 3, cl_int, &cl_n);
+        CL_SET_KERNEL_ARG(ctx->kernel_lut_gen, 4, cl_int, &cl_dv_rgb);
 
         cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_lut_gen,
                                      1, NULL, &global_sz, &local_sz,
@@ -430,6 +1183,7 @@ static int get_or_build_lut3d(AVFilterContext *avctx,
     }
 
     slot->hash = resolved->hash;
+    slot->is_dovi_pq_rgb_in = is_dovi_pq_rgb_in;
     slot->last_used = ++ctx->lru_counter;
     *out_image3d = slot->image3d;
     return 0;
@@ -493,57 +1247,6 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
         ctx->last_desc_valid = 1;
     }
 
-    err = get_or_build_lut3d(avctx, &resolved, &lut3d);
-    if (err < 0)
-        goto fail;
-
-    /* Fold P010 normalization, tight LUT domain, and texel-center [0.5/N .. (N-0.5)/N] */
-    {
-        const float n_f = (float)ctx->lut_size;
-        const float grid_scale = (n_f - 1.0f) / n_f;
-        const float half_texel = 0.5f / n_f;
-
-        tex_scale.s[0] = ctx->norm_scale * resolved.lut_scale[0] * grid_scale;
-        tex_scale.s[1] = ctx->norm_scale * resolved.lut_scale[1] * grid_scale;
-        tex_scale.s[2] = ctx->norm_scale * resolved.lut_scale[2] * grid_scale;
-        tex_scale.s[3] = 0.0f;
-
-        tex_offset.s[0] = resolved.lut_offset[0] * grid_scale + half_texel;
-        tex_offset.s[1] = resolved.lut_offset[1] * grid_scale + half_texel;
-        tex_offset.s[2] = resolved.lut_offset[2] * grid_scale + half_texel;
-        tex_offset.s[3] = 0.0f;
-    }
-
-    /* Chroma siting offset in normalized UV texture coordinates */
-    {
-        const float in_cw = (float)((ctx->in_w + 1) >> 1);
-        const float in_ch = (float)((ctx->in_h + 1) >> 1);
-        switch (input->chroma_location) {
-        case AVCHROMA_LOC_TOPLEFT:
-            chroma_delta.s[0] = 0.25f / in_cw;
-            chroma_delta.s[1] = 0.25f / in_ch;
-            break;
-        case AVCHROMA_LOC_CENTER:
-            chroma_delta.s[0] = 0.0f;
-            chroma_delta.s[1] = 0.0f;
-            break;
-        case AVCHROMA_LOC_LEFT:
-        case AVCHROMA_LOC_UNSPECIFIED:
-        default:
-            chroma_delta.s[0] = 0.25f / in_cw;
-            chroma_delta.s[1] = 0.0f;
-            break;
-        }
-    }
-
-    /* 4-tap area downscale offset (enabled when downscaling > 1.25x) */
-    {
-        float ratio_x = (float)ctx->in_w / (float)ctx->out_w;
-        float ratio_y = (float)ctx->in_h / (float)ctx->out_h;
-        tap_delta.s[0] = (ratio_x > 1.25f) ? (0.25f / (float)ctx->out_w) : 0.0f;
-        tap_delta.s[1] = (ratio_y > 1.25f) ? (0.25f / (float)ctx->out_h) : 0.0f;
-    }
-
     if (!output->data[0] || !output->data[1] || !input->data[0] || !input->data[1] ||
         (ctx->out_planes == 3 && !output->data[2]) ||
         (ctx->in_planes  == 3 && !input->data[2])) {
@@ -551,42 +1254,324 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
         goto fail;
     }
 
-    CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_mem, &output->data[0]);
-    CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_mem, &output->data[1]);
-    if (ctx->out_planes == 3) {
-        CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_mem, &output->data[2]);
+    if (ctx->use_mitchell_scaled) {
+        cl_int in_w_cl  = ctx->in_w,  in_h_cl  = ctx->in_h;
+        cl_int in_cw_cl = (ctx->in_w + 1) >> 1, in_ch_cl = (ctx->in_h + 1) >> 1;
+        cl_int out_cw_cl = (ctx->out_w + 1) >> 1, out_ch_cl = (ctx->out_h + 1) >> 1;
+        cl_float shift_x_cl = 0.25f, shift_y_cl = 0.0f;
+
+        out_w_cl     = ctx->out_w;
+        out_h_cl     = ctx->out_h;
+        do_dither_cl = ctx->opt.dither ? 1 : 0;
+
+        switch (input->chroma_location) {
+        case AVCHROMA_LOC_TOPLEFT:
+            shift_x_cl = 0.25f; shift_y_cl = 0.25f; break;
+        case AVCHROMA_LOC_CENTER:
+            shift_x_cl = 0.0f;  shift_y_cl = 0.0f;  break;
+        case AVCHROMA_LOC_TOP:
+            shift_x_cl = 0.0f;  shift_y_cl = 0.25f; break;
+        case AVCHROMA_LOC_BOTTOMLEFT:
+            shift_x_cl = 0.25f; shift_y_cl = -0.25f; break;
+        case AVCHROMA_LOC_BOTTOM:
+            shift_x_cl = 0.0f;  shift_y_cl = -0.25f; break;
+        case AVCHROMA_LOC_LEFT:
+        case AVCHROMA_LOC_UNSPECIFIED:
+        default:
+            shift_x_cl = 0.25f; shift_y_cl = 0.0f;  break;
+        }
+
+        const float n_f        = (float)ctx->lut_size;
+        const float grid_scale = (n_f - 1.0f) / n_f;
+        const float half_texel = 0.5f / n_f;
+
+        if (resolved.src_is_dovi_ipt) {
+            cl_mem dovi_pq_lut3d = NULL;
+            int dv_n = 0;
+            cl_float4 dv_tex_scale, dv_tex_offset;
+            cl_float4 tm_tex_scale, tm_tex_offset;
+            cl_float2 dv_chroma_delta;
+            dv_chroma_delta.s[0] = shift_x_cl / (float)in_cw_cl;
+            dv_chroma_delta.s[1] = shift_y_cl / (float)in_ch_cl;
+
+            err = ensure_dovi_cl_resources(avctx);
+            if (err < 0)
+                goto fail;
+            err = get_or_build_dovi_pq_lut3d(avctx, &resolved, &dv_n, &dovi_pq_lut3d);
+            if (err < 0)
+                goto fail;
+            err = get_or_build_lut3d(avctx, &resolved, 1, &lut3d);
+            if (err < 0)
+                goto fail;
+
+            {
+                const float dn_f = (float)dv_n;
+                const float d_gs = (dn_f - 1.0f) / dn_f;
+                const float d_ht = 0.5f / dn_f;
+                dv_tex_scale.s[0]  = ctx->norm_scale * resolved.lut_scale[0] * d_gs;
+                dv_tex_scale.s[1]  = ctx->norm_scale * resolved.lut_scale[1] * d_gs;
+                dv_tex_scale.s[2]  = ctx->norm_scale * resolved.lut_scale[2] * d_gs;
+                dv_tex_scale.s[3]  = 0.0f;
+                dv_tex_offset.s[0] = resolved.lut_offset[0] * d_gs + d_ht;
+                dv_tex_offset.s[1] = resolved.lut_offset[1] * d_gs + d_ht;
+                dv_tex_offset.s[2] = resolved.lut_offset[2] * d_gs + d_ht;
+                dv_tex_offset.s[3] = 0.0f;
+            }
+
+            tm_tex_scale.s[0] = tm_tex_scale.s[1] = tm_tex_scale.s[2] = grid_scale;
+            tm_tex_scale.s[3] = 0.0f;
+            tm_tex_offset.s[0] = tm_tex_offset.s[1] = tm_tex_offset.s[2] = half_texel;
+            tm_tex_offset.s[3] = 0.0f;
+
+            /* SLM-tiled L2-resident 41^3 DV P5 3D-LUT + precomputed H-Mitchell (32x4) */
+            idx_arg = 0;
+            CL_SET_KERNEL_ARG(ctx->kernel_dovi_h, idx_arg++, cl_mem, &input->data[0]);
+            CL_SET_KERNEL_ARG(ctx->kernel_dovi_h, idx_arg++, cl_mem, &input->data[1]);
+            if (ctx->in_planes == 3) {
+                CL_SET_KERNEL_ARG(ctx->kernel_dovi_h, idx_arg++, cl_mem, &input->data[2]);
+            }
+            CL_SET_KERNEL_ARG(ctx->kernel_dovi_h, idx_arg++, cl_mem,    &dovi_pq_lut3d);
+            CL_SET_KERNEL_ARG(ctx->kernel_dovi_h, idx_arg++, cl_mem,    &ctx->dovi_hrgb_img);
+            CL_SET_KERNEL_ARG(ctx->kernel_dovi_h, idx_arg++, cl_mem,    &ctx->dv_h_spans_buf);
+            CL_SET_KERNEL_ARG(ctx->kernel_dovi_h, idx_arg++, cl_mem,    &ctx->dv_h_weights_buf);
+            CL_SET_KERNEL_ARG(ctx->kernel_dovi_h, idx_arg++, cl_int,    &in_w_cl);
+            CL_SET_KERNEL_ARG(ctx->kernel_dovi_h, idx_arg++, cl_int,    &in_h_cl);
+            CL_SET_KERNEL_ARG(ctx->kernel_dovi_h, idx_arg++, cl_int,    &out_w_cl);
+            CL_SET_KERNEL_ARG(ctx->kernel_dovi_h, idx_arg++, cl_float4, &dv_tex_scale);
+            CL_SET_KERNEL_ARG(ctx->kernel_dovi_h, idx_arg++, cl_float4, &dv_tex_offset);
+            CL_SET_KERNEL_ARG(ctx->kernel_dovi_h, idx_arg++, cl_float2, &dv_chroma_delta);
+
+            local_work[0]  = 32;
+            local_work[1]  = 4;
+            global_work[0] = FFALIGN((size_t)ctx->out_w, local_work[0]);
+            global_work[1] = FFALIGN((size_t)ctx->in_h,  local_work[1]);
+            cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_dovi_h,
+                                         2, NULL, global_work, local_work, 0, NULL, NULL);
+            CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_dovi_mitchell_h_cl: %d.\n", cle);
+
+            /* 2-columns-per-thread Vertical bilinear-pair Mitchell + 65^3 3D-LUT */
+            idx_arg = 0;
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm_rgb, idx_arg++, cl_mem,    &ctx->dovi_hrgb_img);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm_rgb, idx_arg++, cl_mem,    &output->data[0]);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm_rgb, idx_arg++, cl_mem,    &ctx->tm_uv_img);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm_rgb, idx_arg++, cl_mem,    &ctx->vy_spans_buf);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm_rgb, idx_arg++, cl_mem,    &ctx->vy_taps_buf);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm_rgb, idx_arg++, cl_int,    &out_w_cl);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm_rgb, idx_arg++, cl_int,    &out_h_cl);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm_rgb, idx_arg++, cl_int,    &do_dither_cl);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm_rgb, idx_arg++, cl_mem,    &lut3d);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm_rgb, idx_arg++, cl_float4, &tm_tex_scale);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm_rgb, idx_arg++, cl_float4, &tm_tex_offset);
+
+            local_work[0]  = 16;
+            local_work[1]  = 8;
+            global_work[0] = FFALIGN((size_t)((ctx->out_w + 1) >> 1), local_work[0]);
+            global_work[1] = FFALIGN((size_t)ctx->out_h, local_work[1]);
+            cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_mitchell_v_tm_rgb,
+                                         2, NULL, global_work, local_work, 0, NULL, NULL);
+            CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_mitchell_v_tonemap_rgb_cl: %d.\n", cle);
+        } else {
+            if (!ctx->uv_tables_valid || ctx->uv_tables_chroma_loc != input->chroma_location) {
+                err = build_bilinear_table_cl(avctx, in_cw_cl, ctx->out_w,
+                                              shift_x_cl, ctx->norm_scale,
+                                              &ctx->huv_spans_buf, &ctx->huv_taps_buf);
+                if (err < 0)
+                    goto fail;
+                err = build_bilinear_table_cl(avctx, in_ch_cl, ctx->out_h,
+                                              shift_y_cl, 1.0f,
+                                              &ctx->vuv_spans_buf, &ctx->vuv_taps_buf);
+                if (err < 0)
+                    goto fail;
+                ctx->uv_tables_chroma_loc = input->chroma_location;
+                ctx->uv_tables_valid = 1;
+            }
+
+            err = get_or_build_lut3d(avctx, &resolved, 0, &lut3d);
+            if (err < 0)
+                goto fail;
+
+            /* Mitchell-H already baked norm_scale into weights; fold LUT domain + texel center */
+            tex_scale.s[0]  = resolved.lut_scale[0] * grid_scale;
+            tex_scale.s[1]  = resolved.lut_scale[1] * grid_scale;
+            tex_scale.s[2]  = resolved.lut_scale[2] * grid_scale;
+            tex_scale.s[3]  = 0.0f;
+            tex_offset.s[0] = resolved.lut_offset[0] * grid_scale + half_texel;
+            tex_offset.s[1] = resolved.lut_offset[1] * grid_scale + half_texel;
+            tex_offset.s[2] = resolved.lut_offset[2] * grid_scale + half_texel;
+            tex_offset.s[3] = 0.0f;
+
+            /* 4-rows-per-thread Horizontal bilinear-pair Mitchell Y (Tile4-aligned 32x8) */
+            local_work[0] = 32;
+            local_work[1] = 8;
+            idx_arg = 0;
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_mem, &input->data[0]);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_mem, &ctx->horiz_y_img);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_mem, &ctx->hy_spans_buf);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_mem, &ctx->hy_taps_buf);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_int, &in_h_cl);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_int, &out_w_cl);
+
+            global_work[0] = FFALIGN((size_t)ctx->out_w, local_work[0]);
+            global_work[1] = FFALIGN((size_t)((ctx->in_h + 3) >> 2), local_work[1]);
+            cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_mitchell_h_y,
+                                         2, NULL, global_work, local_work, 0, NULL, NULL);
+            CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_mitchell_h_y_cl: %d.\n", cle);
+
+            /* 4-rows-per-thread Horizontal bilinear-pair Mitchell UV (Tile4-aligned 32x8) */
+            idx_arg = 0;
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_mem, &input->data[1]);
+            if (ctx->in_planes == 3) {
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_mem, &input->data[2]);
+            }
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_mem, &ctx->horiz_uv_img);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_mem, &ctx->huv_spans_buf);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_mem, &ctx->huv_taps_buf);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_int, &in_ch_cl);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_int, &out_w_cl);
+
+            global_work[0] = FFALIGN((size_t)ctx->out_w, local_work[0]);
+            global_work[1] = FFALIGN((size_t)((in_ch_cl + 3) >> 2), local_work[1]);
+            cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_mitchell_h_uv,
+                                         2, NULL, global_work, local_work, 0, NULL, NULL);
+            CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_mitchell_h_uv_cl: %d.\n", cle);
+
+            /* 4-columns-per-thread Vertical bilinear-pair Mitchell + 65^3 3D-LUT */
+            local_work[0] = 16;
+            local_work[1] = 8;
+            idx_arg = 0;
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->horiz_y_img);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->horiz_uv_img);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &output->data[0]);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->tm_uv_img);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->vy_spans_buf);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->vy_taps_buf);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->vuv_spans_buf);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->vuv_taps_buf);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_int,    &out_w_cl);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_int,    &out_h_cl);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_int,    &do_dither_cl);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &lut3d);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_float4, &tex_scale);
+            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_float4, &tex_offset);
+
+            global_work[0] = FFALIGN((size_t)((ctx->out_w + 3) >> 2), local_work[0]);
+            global_work[1] = FFALIGN((size_t)ctx->out_h, local_work[1]);
+            cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_mitchell_v_tm,
+                                         2, NULL, global_work, local_work, 0, NULL, NULL);
+            CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_mitchell_v_tonemap_444_cl: %d.\n", cle);
+        }
+
+        /* Single-pass 7x8 Mitchell 4:2:0 chroma downsampling via 5x4 bilinear folding */
+        idx_arg = 0;
+        CL_SET_KERNEL_ARG(ctx->kernel_chroma_420, idx_arg++, cl_mem, &ctx->tm_uv_img);
+        CL_SET_KERNEL_ARG(ctx->kernel_chroma_420, idx_arg++, cl_mem, &output->data[1]);
+        if (ctx->out_planes == 3) {
+            CL_SET_KERNEL_ARG(ctx->kernel_chroma_420, idx_arg++, cl_mem, &output->data[2]);
+        }
+        CL_SET_KERNEL_ARG(ctx->kernel_chroma_420, idx_arg++, cl_int, &out_w_cl);
+        CL_SET_KERNEL_ARG(ctx->kernel_chroma_420, idx_arg++, cl_int, &out_h_cl);
+        CL_SET_KERNEL_ARG(ctx->kernel_chroma_420, idx_arg++, cl_int, &out_cw_cl);
+        CL_SET_KERNEL_ARG(ctx->kernel_chroma_420, idx_arg++, cl_int, &out_ch_cl);
+        CL_SET_KERNEL_ARG(ctx->kernel_chroma_420, idx_arg++, cl_int, &do_dither_cl);
+
+        local_work[0]  = 16;
+        local_work[1]  = 16;
+        global_work[0] = FFALIGN((size_t)out_cw_cl, local_work[0]);
+        global_work[1] = FFALIGN((size_t)out_ch_cl, local_work[1]);
+        cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_chroma_420,
+                                     2, NULL, global_work, local_work, 0, NULL, NULL);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_chroma_420_mitchell_cl: %d.\n", cle);
+
+        output->chroma_location = AVCHROMA_LOC_LEFT;
+    } else {
+        err = get_or_build_lut3d(avctx, &resolved, 0, &lut3d);
+        if (err < 0)
+            goto fail;
+
+        /* Fold P010 normalization, tight LUT domain, and texel-center [0.5/N .. (N-0.5)/N] */
+        {
+            const float n_f = (float)ctx->lut_size;
+            const float grid_scale = (n_f - 1.0f) / n_f;
+            const float half_texel = 0.5f / n_f;
+
+            tex_scale.s[0] = ctx->norm_scale * resolved.lut_scale[0] * grid_scale;
+            tex_scale.s[1] = ctx->norm_scale * resolved.lut_scale[1] * grid_scale;
+            tex_scale.s[2] = ctx->norm_scale * resolved.lut_scale[2] * grid_scale;
+            tex_scale.s[3] = 0.0f;
+
+            tex_offset.s[0] = resolved.lut_offset[0] * grid_scale + half_texel;
+            tex_offset.s[1] = resolved.lut_offset[1] * grid_scale + half_texel;
+            tex_offset.s[2] = resolved.lut_offset[2] * grid_scale + half_texel;
+            tex_offset.s[3] = 0.0f;
+        }
+
+        /* Chroma siting offset in normalized UV texture coordinates */
+        {
+            const float in_cw = (float)((ctx->in_w + 1) >> 1);
+            const float in_ch = (float)((ctx->in_h + 1) >> 1);
+            switch (input->chroma_location) {
+            case AVCHROMA_LOC_TOPLEFT:
+                chroma_delta.s[0] = 0.25f / in_cw;
+                chroma_delta.s[1] = 0.25f / in_ch;
+                break;
+            case AVCHROMA_LOC_CENTER:
+                chroma_delta.s[0] = 0.0f;
+                chroma_delta.s[1] = 0.0f;
+                break;
+            case AVCHROMA_LOC_LEFT:
+            case AVCHROMA_LOC_UNSPECIFIED:
+            default:
+                chroma_delta.s[0] = 0.25f / in_cw;
+                chroma_delta.s[1] = 0.0f;
+                break;
+            }
+        }
+
+        /* 4-tap area downscale offset (enabled when downscaling > 1.25x) */
+        {
+            float ratio_x = (float)ctx->in_w / (float)ctx->out_w;
+            float ratio_y = (float)ctx->in_h / (float)ctx->out_h;
+            tap_delta.s[0] = (ratio_x > 1.25f) ? (0.25f / (float)ctx->out_w) : 0.0f;
+            tap_delta.s[1] = (ratio_y > 1.25f) ? (0.25f / (float)ctx->out_h) : 0.0f;
+        }
+
+        CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_mem, &output->data[0]);
+        CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_mem, &output->data[1]);
+        if (ctx->out_planes == 3) {
+            CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_mem, &output->data[2]);
+        }
+
+        CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_mem, &input->data[0]);
+        CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_mem, &input->data[1]);
+        if (ctx->in_planes == 3) {
+            CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_mem, &input->data[2]);
+        }
+
+        CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_mem,    &lut3d);
+        CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_float4, &tex_scale);
+        CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_float4, &tex_offset);
+        CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_float2, &chroma_delta);
+        if (ctx->is_scaled) {
+            CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_float2, &tap_delta);
+        }
+
+        out_w_cl     = ctx->out_w;
+        out_h_cl     = ctx->out_h;
+        do_dither_cl = ctx->opt.dither ? 1 : 0;
+        CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_int, &out_w_cl);
+        CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_int, &out_h_cl);
+        CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_int, &do_dither_cl);
+
+        local_work[0]  = 16;
+        local_work[1]  = 16;
+        global_work[0] = FFALIGN((size_t)((ctx->out_w + 1) >> 1), local_work[0]);
+        global_work[1] = FFALIGN((size_t)((ctx->out_h + 1) >> 1), local_work[1]);
+
+        cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_apply,
+                                     2, NULL, global_work, local_work,
+                                     0, NULL, NULL);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_tonemap_opencl apply kernel: %d.\n", cle);
     }
-
-    CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_mem, &input->data[0]);
-    CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_mem, &input->data[1]);
-    if (ctx->in_planes == 3) {
-        CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_mem, &input->data[2]);
-    }
-
-    CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_mem,    &lut3d);
-    CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_float4, &tex_scale);
-    CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_float4, &tex_offset);
-    CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_float2, &chroma_delta);
-    if (ctx->is_scaled) {
-        CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_float2, &tap_delta);
-    }
-
-    out_w_cl     = ctx->out_w;
-    out_h_cl     = ctx->out_h;
-    do_dither_cl = ctx->opt.dither ? 1 : 0;
-    CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_int, &out_w_cl);
-    CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_int, &out_h_cl);
-    CL_SET_KERNEL_ARG(ctx->kernel_apply, idx_arg++, cl_int, &do_dither_cl);
-
-    local_work[0]  = 16;
-    local_work[1]  = 16;
-    global_work[0] = FFALIGN((size_t)((ctx->out_w + 1) >> 1), local_work[0]);
-    global_work[1] = FFALIGN((size_t)((ctx->out_h + 1) >> 1), local_work[1]);
-
-    cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_apply,
-                                 2, NULL, global_work, local_work,
-                                 0, NULL, NULL);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_tonemap_opencl apply kernel: %d.\n", cle);
 
     /*
      * Explicitly synchronize OpenCL command queue before handing output frame
