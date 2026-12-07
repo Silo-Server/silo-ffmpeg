@@ -22,8 +22,8 @@ High-performance FFmpeg distribution for [Silo](https://siloserver.org), structu
 | `silo_tonemap` | CPU SIMD (runtime-dispatched AVX-512, AVX2, ARM64 NEON, scalar) | Slice-threaded ITU-R legal-aligned Q15 3D LUT (`65³` `high`, `39³` `fast`) + 16-slot LRU cache, pure-integer tetrahedral interpolation, fused optional downscale (`w`/`h`). |
 | `silo_tonemap_vt` | Apple Silicon Metal + VideoToolbox | Zero-copy `IOSurface` (`P010` → 8-bit `NV12`), on-GPU `RGB10A2Unorm` 3D LUT + 16-slot LRU cache, 4-slot pipelined command ring, 6-sample UV-reuse 4×2 compute kernel, fused optional downscale (`w`/`h`). |
 | `silo_tonemap_opencl` | OpenCL 1.2+ (Intel Arc / VAAPI / QSV, AMD, NVIDIA) | Portable on-GPU 3D LUT generation via `clEnqueueCopyBufferToImage` (no `cl_khr_3d_image_writes` required), 16-slot LRU cache, explicit queue sync for VAAPI/QSV interop, fused optional downscale (`w`/`h`). |
-| `silo_subtitles_cuda` | CUDA + `libass` | Event-driven dirty-rect GPU subtitle burn-in on `NV12`/`P010`/`YUV420P` CUDA frames (`.ass`/`.ssa` + built-in `.srt` parser). Zero GPU work when no subtitle is visible; zero CPU re-pack/PCIe upload when `detect_change == 0`; 32×32 tile-binned in-place compositing. |
-| `silo_subtitles_vt` | Apple Metal + `libass` | Event-driven 16×16 tile-binned dirty-rect Metal subtitle burn-in directly on VideoToolbox `NV12`/`P010` `IOSurface` frames with zero full-frame CPU roundtrips. |
+| `silo_subtitles_cuda` | CUDA + `libavformat`/`libavcodec`/`libass` | Drop-in `subtitles=` replacement for CUDA `NV12`/`P010`/`YUV420P` frames (`.mks` staged tracks, `.mkv`/`.mp4` with `si=N`, embedded font attachments, `.ass`/`.ssa`/`.srt`/`.vtt`, `fontsdir`, `charenc`, `force_style`). Zero GPU work when no subtitle is visible; zero CPU re-pack/PCIe upload when `detect_change == 0`; 32×32 tile-binned compositing. |
+| `silo_subtitles_vt` | Apple Metal + `libavformat`/`libavcodec`/`libass` | Drop-in `subtitles=` replacement for VideoToolbox `NV12`/`P010` `IOSurface` frames with 16×16 tile-binned dirty-rect Metal compositing and zero full-frame CPU roundtrips. |
 
 ## Measured Performance & Quality
 

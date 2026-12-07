@@ -35,7 +35,7 @@
 #include "filters.h"
 #include "formats.h"
 #include "metal/utils.h"
-#include "silo_srt.h"
+#include "silo_sub_lavf.h"
 #include "video.h"
 
 extern char ff_vf_silo_subtitles_vt_metallib_data[];
@@ -85,8 +85,11 @@ typedef struct SiloSubtitlesVTContext {
     char *filename;
     char *fontsdir;
     char *force_style;
+    char *charenc;
+    int stream_index;
     int original_w, original_h;
     int alpha;
+    int shaping;
 
     /* libass state */
     ASS_Library  *ass_library;
@@ -150,106 +153,6 @@ static void ass_log_cb(int ass_level, const char *fmt, va_list args, void *ctx)
         : AV_LOG_DEBUG;
     av_vlog(ctx, level, fmt, args);
     av_log(ctx, level, "\n");
-}
-
-static int apply_force_style(AVFilterContext *avctx)
-{
-    SiloSubtitlesVTContext *ctx = avctx->priv;
-    if (!ctx->force_style)
-        return 0;
-
-    char **list = NULL;
-    char *temp = av_strdup(ctx->force_style);
-    if (!temp)
-        return AVERROR(ENOMEM);
-
-    char *ptr = temp;
-    int count = 0;
-    while (ptr && *ptr) {
-        char *comma = strchr(ptr, ',');
-        if (comma)
-            *comma = '\0';
-        av_dynarray_add(&list, &count, ptr);
-        if (!list) {
-            av_free(temp);
-            return AVERROR(ENOMEM);
-        }
-        ptr = comma ? comma + 1 : NULL;
-    }
-    av_dynarray_add(&list, &count, NULL);
-    if (!list) {
-        av_free(temp);
-        return AVERROR(ENOMEM);
-    }
-
-    ass_set_style_overrides(ctx->ass_library, list);
-    av_free(list);
-    av_free(temp);
-    return 0;
-}
-
-static int load_subtitle_file(AVFilterContext *avctx)
-{
-    SiloSubtitlesVTContext *ctx = avctx->priv;
-    const char *path = ctx->filename;
-    const char *ext = strrchr(path, '.');
-    int is_ass_ext = ext && (!av_strcasecmp(ext, ".ass") || !av_strcasecmp(ext, ".ssa"));
-    int is_srt_ext = ext && (!av_strcasecmp(ext, ".srt"));
-
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        av_log(avctx, AV_LOG_ERROR, "Unable to open subtitle file '%s'\n", path);
-        return AVERROR(ENOENT);
-    }
-
-    if (fseek(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
-        return AVERROR(EIO);
-    }
-    long fsz = ftell(fp);
-    if (fsz < 0 || fsz > 64L * 1024L * 1024L) {
-        fclose(fp);
-        av_log(avctx, AV_LOG_ERROR, "Invalid subtitle file size (%ld) for '%s'\n", fsz, path);
-        return AVERROR(EINVAL);
-    }
-    rewind(fp);
-
-    char *raw = av_malloc((size_t)fsz + 1);
-    if (!raw) {
-        fclose(fp);
-        return AVERROR(ENOMEM);
-    }
-    size_t nread = fsz > 0 ? fread(raw, 1, (size_t)fsz, fp) : 0;
-    fclose(fp);
-    raw[nread] = '\0';
-
-    int looks_ass = is_ass_ext ||
-                    (!is_srt_ext && (strstr(raw, "[Script Info]") != NULL ||
-                                     strstr(raw, "[Events]") != NULL));
-
-    if (looks_ass) {
-        ctx->ass_track = ass_read_memory(ctx->ass_library, raw, nread, NULL);
-        av_free(raw);
-    } else {
-        char *ass_data = NULL;
-        size_t ass_len = 0;
-        int ret = silo_srt_to_ass(raw, nread, 384, 288, &ass_data, &ass_len);
-        av_free(raw);
-        if (ret < 0)
-            return ret;
-        ctx->ass_track = ass_read_memory(ctx->ass_library, ass_data, ass_len, NULL);
-        av_free(ass_data);
-    }
-
-    if (!ctx->ass_track) {
-        av_log(avctx, AV_LOG_ERROR, "Failed to parse subtitle track '%s'\n", path);
-        return AVERROR(EINVAL);
-    }
-
-    if (ctx->force_style)
-        ass_process_force_style(ctx->ass_track);
-
-    return 0;
 }
 
 /* ---- Metal setup & shared buffer helpers ---- */
@@ -407,18 +310,15 @@ static av_cold int silo_subtitles_vt_init(AVFilterContext *avctx)
         ass_set_fonts_dir(ctx->ass_library, ctx->fontsdir);
     ass_set_extract_fonts(ctx->ass_library, 1);
 
-    ret = apply_force_style(avctx);
-    if (ret < 0)
-        return ret;
-
     ctx->ass_renderer = ass_renderer_init(ctx->ass_library);
     if (!ctx->ass_renderer) {
         av_log(avctx, AV_LOG_ERROR, "Could not initialize libass renderer\n");
         return AVERROR(ENOMEM);
     }
-    ass_set_fonts(ctx->ass_renderer, NULL, NULL, ASS_FONTPROVIDER_AUTODETECT, NULL, 1);
 
-    ret = load_subtitle_file(avctx);
+    ret = silo_sub_load_track_lavf(avctx, ctx->ass_library, ctx->ass_renderer,
+                                   ctx->filename, ctx->stream_index,
+                                   ctx->charenc, ctx->force_style, &ctx->ass_track);
     if (ret < 0)
         return ret;
 
@@ -515,6 +415,8 @@ static int silo_subtitles_vt_config_input(AVFilterLink *inlink)
     } else {
         ass_set_storage_size(ctx->ass_renderer, inlink->w, inlink->h);
     }
+    if (ctx->shaping != -1)
+        ass_set_shaper(ctx->ass_renderer, ctx->shaping);
 
     ctx->cached_valid = 0;
     return 0;
@@ -841,11 +743,13 @@ static int silo_subtitles_vt_filter_frame(AVFilterLink *inlink, AVFrame *in)
     }
 
     /* Fast Path 2 vs Changed Path */
+    enum AVColorSpace spc = silo_sub_resolve_colorspace(ctx->ass_track->YCbCrMatrix, in->colorspace);
+    enum AVColorRange rng = silo_sub_resolve_range(ctx->ass_track->YCbCrMatrix, in->color_range);
     int cs_changed = !ctx->cached_valid ||
-                     (in->colorspace  != ctx->cached_colorspace) ||
-                     (in->color_range != ctx->cached_color_range);
+                     (spc != ctx->cached_colorspace) ||
+                     (rng != ctx->cached_color_range);
     if (detect_change != 0 || cs_changed) {
-        int ret = rebuild_subtitle_gpu_data(avctx, ctx, img, in->colorspace, in->color_range);
+        int ret = rebuild_subtitle_gpu_data(avctx, ctx, img, spc, rng);
         if (ret < 0) {
             av_frame_free(&in);
             return ret;
@@ -983,12 +887,19 @@ fail:
 #define FLAGS (AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_FILTERING_PARAM)
 
 static const AVOption silo_subtitles_vt_options[] = {
-    { "filename",      "Set subtitle file path (.ass, .ssa, .srt)", OFFSET(filename),    AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
-    { "f",             "Set subtitle file path (.ass, .ssa, .srt)", OFFSET(filename),    AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
-    { "original_size", "Set original video size",                   OFFSET(original_w),  AV_OPT_TYPE_IMAGE_SIZE, { .str = NULL }, 0, 0, FLAGS },
-    { "fontsdir",      "Set directory containing additional fonts", OFFSET(fontsdir),    AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
-    { "force_style",   "Force subtitle style overrides",            OFFSET(force_style), AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
-    { "alpha",         "Process alpha (reserved)",                  OFFSET(alpha),       AV_OPT_TYPE_BOOL,       { .i64 = 0 },    0, 1, FLAGS },
+    { "filename",      "Set subtitle file or media container path", OFFSET(filename),     AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
+    { "f",             "Set subtitle file or media container path", OFFSET(filename),     AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
+    { "original_size", "Set original video size",                   OFFSET(original_w),   AV_OPT_TYPE_IMAGE_SIZE, { .str = NULL }, 0, 0, FLAGS },
+    { "fontsdir",      "Set directory containing additional fonts", OFFSET(fontsdir),     AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
+    { "force_style",   "Force subtitle style overrides",            OFFSET(force_style),  AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
+    { "charenc",       "Set input character encoding",              OFFSET(charenc),      AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
+    { "stream_index",  "Set subtitle stream index",                 OFFSET(stream_index), AV_OPT_TYPE_INT,        { .i64 = -1 },  -1, INT_MAX, FLAGS },
+    { "si",            "Set subtitle stream index",                 OFFSET(stream_index), AV_OPT_TYPE_INT,        { .i64 = -1 },  -1, INT_MAX, FLAGS },
+    { "alpha",         "Process alpha (reserved)",                  OFFSET(alpha),        AV_OPT_TYPE_BOOL,       { .i64 = 0 },    0, 1, FLAGS },
+    { "shaping",       "Set libass text shaping engine",            OFFSET(shaping),      AV_OPT_TYPE_INT,        { .i64 = ASS_SHAPING_COMPLEX }, -1, 1, FLAGS, .unit = "shaping" },
+        { "auto",      NULL,              0, AV_OPT_TYPE_CONST, { .i64 = -1 },                  INT_MIN, INT_MAX, FLAGS, .unit = "shaping" },
+        { "simple",    "Simple shaping",  0, AV_OPT_TYPE_CONST, { .i64 = ASS_SHAPING_SIMPLE },  INT_MIN, INT_MAX, FLAGS, .unit = "shaping" },
+        { "complex",   "Complex shaping", 0, AV_OPT_TYPE_CONST, { .i64 = ASS_SHAPING_COMPLEX }, INT_MIN, INT_MAX, FLAGS, .unit = "shaping" },
     { NULL }
 };
 

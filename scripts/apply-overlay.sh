@@ -66,10 +66,10 @@ if has_opencl:
 if has_vt:
     cfg_deps.append('silo_tonemap_vt_filter_deps="metal corevideo videotoolbox const_nan"')
 if has_sub_cu:
-    cfg_deps.append('silo_subtitles_cuda_filter_deps="ffnvcodec libass"')
+    cfg_deps.append('silo_subtitles_cuda_filter_deps="ffnvcodec avformat avcodec libass"')
     cfg_deps.append('silo_subtitles_cuda_filter_deps_any="cuda_nvcc cuda_llvm"')
 if has_sub_vt:
-    cfg_deps.append('silo_subtitles_vt_filter_deps="metal corevideo videotoolbox libass"')
+    cfg_deps.append('silo_subtitles_vt_filter_deps="metal corevideo videotoolbox avformat avcodec libass"')
 
 replace_marked_block(ff / "configure", 'tonemap_opencl_filter_deps=', "SILO_FILTERS_DEPS", cfg_deps)
 

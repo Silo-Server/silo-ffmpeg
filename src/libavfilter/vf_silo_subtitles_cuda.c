@@ -41,7 +41,7 @@
 #include "video.h"
 
 #include "cuda/load_helper.h"
-#include "silo_srt.h"
+#include "silo_sub_lavf.h"
 
 extern const unsigned char ff_silo_subtitles_ptx_data[];
 extern const unsigned int  ff_silo_subtitles_ptx_len;
@@ -99,6 +99,8 @@ typedef struct SiloSubtitlesCUDAContext {
     char *filename;
     char *fontsdir;
     char *force_style;
+    char *charenc;
+    int   stream_index;
     int   original_w;
     int   original_h;
     int   alpha;
@@ -108,7 +110,6 @@ typedef struct SiloSubtitlesCUDAContext {
     ASS_Library  *library;
     ASS_Renderer *renderer;
     ASS_Track    *track;
-    char         *force_style_copy;
 
     /* Frame format & tile grid */
     enum AVPixelFormat sw_fmt;
@@ -148,119 +149,6 @@ static void silo_ass_log_cb(int ass_level, const char *fmt, va_list args, void *
     int clipped = av_clip(ass_level, 0, FF_ARRAY_ELEMS(ass_log_level_map) - 1);
     av_vlog(ctx, ass_log_level_map[clipped], fmt, args);
     av_log(ctx, ass_log_level_map[clipped], "\n");
-}
-
-static int file_looks_like_ass(const char *filename, const char *data, size_t len)
-{
-    const char *dot = strrchr(filename, '.');
-    if (dot && (!av_strcasecmp(dot, ".ass") || !av_strcasecmp(dot, ".ssa")))
-        return 1;
-
-    /* Peek at first ~1KB for ASS section headers */
-    size_t scan = FFMIN(len, (size_t)1024);
-    for (size_t i = 0; i + 12 <= scan; i++) {
-        if (!av_strncasecmp(data + i, "[Script Info]", 13) ||
-            !av_strncasecmp(data + i, "[V4+ Styles]", 12) ||
-            !av_strncasecmp(data + i, "[V4 Styles]", 11))
-            return 1;
-    }
-    return 0;
-}
-
-static int load_subtitle_track(AVFilterContext *ctx)
-{
-    SiloSubtitlesCUDAContext *s = ctx->priv;
-    FILE *fp;
-    long fsize;
-    char *raw = NULL;
-    size_t nread;
-    const char *text;
-    size_t text_len;
-    int ret = 0;
-
-    fp = fopen(s->filename, "rb");
-    if (!fp) {
-        av_log(ctx, AV_LOG_ERROR, "Unable to open subtitle file '%s'\n", s->filename);
-        return AVERROR(ENOENT);
-    }
-
-    if (fseek(fp, 0, SEEK_END) != 0 || (fsize = ftell(fp)) < 0 || fseek(fp, 0, SEEK_SET) != 0) {
-        fclose(fp);
-        av_log(ctx, AV_LOG_ERROR, "Unable to determine size of '%s'\n", s->filename);
-        return AVERROR(EIO);
-    }
-    if (fsize > 64 * 1024 * 1024) {
-        fclose(fp);
-        av_log(ctx, AV_LOG_ERROR, "Subtitle file '%s' exceeds 64 MB limit\n", s->filename);
-        return AVERROR(EINVAL);
-    }
-
-    raw = av_malloc((size_t)fsize + 1);
-    if (!raw) {
-        fclose(fp);
-        return AVERROR(ENOMEM);
-    }
-    nread = fread(raw, 1, (size_t)fsize, fp);
-    fclose(fp);
-    raw[nread] = '\0';
-
-    /* Strip UTF-8 BOM if present */
-    text = raw;
-    text_len = nread;
-    if (text_len >= 3 &&
-        (uint8_t)text[0] == 0xEF &&
-        (uint8_t)text[1] == 0xBB &&
-        (uint8_t)text[2] == 0xBF) {
-        text += 3;
-        text_len -= 3;
-    }
-
-    if (file_looks_like_ass(s->filename, text, text_len)) {
-        s->track = ass_read_memory(s->library, (char *)text, text_len, NULL);
-    } else {
-        char *ass_buf = NULL;
-        size_t ass_len = 0;
-        ret = silo_srt_to_ass(text, text_len, 384, 288, &ass_buf, &ass_len);
-        if (ret < 0) {
-            av_free(raw);
-            return ret;
-        }
-        s->track = ass_read_memory(s->library, ass_buf, ass_len, NULL);
-        av_free(ass_buf);
-    }
-    av_free(raw);
-
-    if (!s->track) {
-        av_log(ctx, AV_LOG_ERROR, "Failed to parse subtitle track from '%s'\n", s->filename);
-        return AVERROR(EINVAL);
-    }
-
-    if (s->force_style && s->force_style[0]) {
-        char **list = NULL;
-        char *tmp = NULL;
-        int n = 0;
-
-        s->force_style_copy = av_strdup(s->force_style);
-        if (!s->force_style_copy)
-            return AVERROR(ENOMEM);
-
-        for (char *tok = av_strtok(s->force_style_copy, ",", &tmp);
-             tok != NULL;
-             tok = av_strtok(NULL, ",", &tmp)) {
-            av_dynarray_add(&list, &n, tok);
-            if (!list)
-                return AVERROR(ENOMEM);
-        }
-        av_dynarray_add(&list, &n, NULL);
-        if (!list)
-            return AVERROR(ENOMEM);
-
-        ass_set_style_overrides(s->library, list);
-        ass_process_force_style(s->track);
-        av_free(list);
-    }
-
-    return 0;
 }
 
 /* ---- RGB -> YCbCr conversion for subtitle colors ---- */
@@ -325,37 +213,6 @@ static void compute_subtitle_ycbcr(uint32_t ass_color,
     }
 }
 
-static enum AVColorSpace resolve_ass_colorspace(ASS_YCbCrMatrix m, enum AVColorSpace frame_csp)
-{
-    switch (m) {
-    case YCBCR_NONE:          return (frame_csp != AVCOL_SPC_UNSPECIFIED) ? frame_csp : AVCOL_SPC_BT709;
-    case YCBCR_BT709_TV:
-    case YCBCR_BT709_PC:      return AVCOL_SPC_BT709;
-    case YCBCR_SMPTE240M_TV:
-    case YCBCR_SMPTE240M_PC:  return AVCOL_SPC_SMPTE240M;
-    case YCBCR_FCC_TV:
-    case YCBCR_FCC_PC:        return AVCOL_SPC_FCC;
-    case YCBCR_BT601_TV:
-    case YCBCR_BT601_PC:      return AVCOL_SPC_SMPTE170M;
-    case YCBCR_DEFAULT:
-    case YCBCR_UNKNOWN:
-    default:
-        return (frame_csp != AVCOL_SPC_UNSPECIFIED) ? frame_csp : AVCOL_SPC_BT709;
-    }
-}
-
-static enum AVColorRange resolve_ass_range(ASS_YCbCrMatrix m, enum AVColorRange frame_range)
-{
-    switch (m) {
-    case YCBCR_NONE:          return (frame_range != AVCOL_RANGE_UNSPECIFIED) ? frame_range : AVCOL_RANGE_MPEG;
-    case YCBCR_BT709_PC:
-    case YCBCR_BT601_PC:
-    case YCBCR_SMPTE240M_PC:
-    case YCBCR_FCC_PC:        return AVCOL_RANGE_JPEG;
-    default:                  return AVCOL_RANGE_MPEG;
-    }
-}
-
 /* ---- CUDA Filter Lifecycle ---- */
 
 static av_cold int silo_subtitles_cuda_init(AVFilterContext *ctx)
@@ -382,9 +239,9 @@ static av_cold int silo_subtitles_cuda_init(AVFilterContext *ctx)
         return AVERROR(ENOMEM);
     }
 
-    ass_set_fonts(s->renderer, NULL, "sans-serif", ASS_FONTPROVIDER_AUTODETECT, NULL, 1);
-
-    return load_subtitle_track(ctx);
+    return silo_sub_load_track_lavf(ctx, s->library, s->renderer,
+                                    s->filename, s->stream_index,
+                                    s->charenc, s->force_style, &s->track);
 }
 
 static av_cold void silo_subtitles_cuda_uninit(AVFilterContext *ctx)
@@ -423,7 +280,6 @@ static av_cold void silo_subtitles_cuda_uninit(AVFilterContext *ctx)
 
     av_freep(&s->tile_counts);
     av_freep(&s->tile_write_pos);
-    av_freep(&s->force_style_copy);
     av_buffer_unref(&s->hw_device_ctx);
 
     if (s->track) {
@@ -617,8 +473,8 @@ static int upload_ass_images(AVFilterContext *ctx, const AVFrame *frame, const A
     const int ntiles_total = ntx * nty;
     const int is_10bit = (s->sw_fmt == AV_PIX_FMT_P010);
 
-    enum AVColorSpace csp = resolve_ass_colorspace(s->track->YCbCrMatrix, frame->colorspace);
-    enum AVColorRange rng = resolve_ass_range(s->track->YCbCrMatrix, frame->color_range);
+    enum AVColorSpace csp = silo_sub_resolve_colorspace(s->track->YCbCrMatrix, frame->colorspace);
+    enum AVColorRange rng = silo_sub_resolve_range(s->track->YCbCrMatrix, frame->color_range);
 
     /* Pass 1: count valid clipped rects, atlas bytes, and tile overlaps (overflow-checked) */
     uint32_t num_rects = 0;
@@ -981,13 +837,16 @@ fail:
 #define FLAGS (AV_OPT_FLAG_FILTERING_PARAM | AV_OPT_FLAG_VIDEO_PARAM)
 
 static const AVOption silo_subtitles_cuda_options[] = {
-    { "filename",      "Set subtitle file path (.ass, .ssa, .srt)", OFFSET(filename),    AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
-    { "f",             "Set subtitle file path (.ass, .ssa, .srt)", OFFSET(filename),    AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
-    { "fontsdir",      "Directory containing additional fonts",     OFFSET(fontsdir),    AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
-    { "force_style",   "Force ASS subtitle style overrides",        OFFSET(force_style), AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
-    { "original_size", "Original video size for font scaling",      OFFSET(original_w),  AV_OPT_TYPE_IMAGE_SIZE, { .str = NULL }, 0, 0, FLAGS },
-    { "alpha",         "Enable processing of alpha channel",        OFFSET(alpha),       AV_OPT_TYPE_BOOL,       { .i64 = 0 },    0, 1, FLAGS },
-    { "shaping",       "Set libass text shaping engine",            OFFSET(shaping),     AV_OPT_TYPE_INT,        { .i64 = ASS_SHAPING_COMPLEX }, -1, 1, FLAGS, .unit = "shaping" },
+    { "filename",      "Set subtitle file or media container path", OFFSET(filename),     AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
+    { "f",             "Set subtitle file or media container path", OFFSET(filename),     AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
+    { "fontsdir",      "Directory containing additional fonts",     OFFSET(fontsdir),     AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
+    { "force_style",   "Force ASS subtitle style overrides",        OFFSET(force_style),  AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
+    { "charenc",       "Set input character encoding",              OFFSET(charenc),      AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
+    { "stream_index",  "Set subtitle stream index",                 OFFSET(stream_index), AV_OPT_TYPE_INT,        { .i64 = -1 },  -1, INT_MAX, FLAGS },
+    { "si",            "Set subtitle stream index",                 OFFSET(stream_index), AV_OPT_TYPE_INT,        { .i64 = -1 },  -1, INT_MAX, FLAGS },
+    { "original_size", "Original video size for font scaling",      OFFSET(original_w),   AV_OPT_TYPE_IMAGE_SIZE, { .str = NULL }, 0, 0, FLAGS },
+    { "alpha",         "Enable processing of alpha channel",        OFFSET(alpha),        AV_OPT_TYPE_BOOL,       { .i64 = 0 },    0, 1, FLAGS },
+    { "shaping",       "Set libass text shaping engine",            OFFSET(shaping),      AV_OPT_TYPE_INT,        { .i64 = ASS_SHAPING_COMPLEX }, -1, 1, FLAGS, .unit = "shaping" },
         { "auto",      NULL,              0, AV_OPT_TYPE_CONST, { .i64 = -1 },                  INT_MIN, INT_MAX, FLAGS, .unit = "shaping" },
         { "simple",    "Simple shaping",  0, AV_OPT_TYPE_CONST, { .i64 = ASS_SHAPING_SIMPLE },  INT_MIN, INT_MAX, FLAGS, .unit = "shaping" },
         { "complex",   "Complex shaping", 0, AV_OPT_TYPE_CONST, { .i64 = ASS_SHAPING_COMPLEX }, INT_MIN, INT_MAX, FLAGS, .unit = "shaping" },
