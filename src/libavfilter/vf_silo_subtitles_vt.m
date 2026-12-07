@@ -817,6 +817,7 @@ static int silo_subtitles_vt_filter_frame(AVFilterLink *inlink, AVFrame *in)
         @autoreleasepool {
             id<MTLCommandBuffer> cmd = [ctx->mtl_queue commandBufferWithUnretainedReferences];
             if (!cmd) {
+                av_log(avctx, AV_LOG_ERROR, "silo_subtitles_vt failed to create Metal command buffer\n");
                 err = AVERROR_EXTERNAL;
                 goto fail;
             }
