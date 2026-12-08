@@ -376,6 +376,13 @@ __constant sampler_t linear_sampler =
 __constant sampler_t nearest_sampler =
     CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_NEAREST;
 
+/* Round toward zero to half float (tone-mapped values in [0, 1]; the reference keeps them in a
+ * 16-bit float target, which truncates). */
+static inline ushort f32_to_f16_rtz(float f)
+{
+    return f32_to_f16(as_float(as_uint(f) & 0xFFFFE000u));
+}
+
 static inline ushort f32_to_u16(float f)
 {
     float c = clamp(f, 0.0f, 1.0f) * 65535.0f;
@@ -646,7 +653,7 @@ __kernel void silo_lut_gen_cl(
         float cr_in = mix(r->lut_min[2], r->lut_max[2], (float)icr * inv);
         yuv = eval_ycbcr_cl(r, gamut_lut, y_in, cb_in, cr_in);
     }
-    lut_out[idx] = (ushort4)(f32_to_f16(yuv.x), f32_to_f16(yuv.y), f32_to_f16(yuv.z), (ushort)0);
+    lut_out[idx] = (ushort4)(f32_to_f16_rtz(yuv.x), f32_to_f16_rtz(yuv.y), f32_to_f16_rtz(yuv.z), (ushort)0);
 }
 
 static inline float3 lookup_lut3d(__read_only image3d_t lut3d,

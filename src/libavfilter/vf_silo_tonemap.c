@@ -147,6 +147,10 @@ typedef struct SiloTonemapContext {
     struct SiloMitchell1D *m_vy;
     struct SiloMitchell1D *m_hc;
     struct SiloMitchell1D *m_vc;
+    /* Plans of the vertical-first path. Its first pass keeps the normalised sample in Q14 and truncates
+     * it to half-float precision (see mitchell_trunc_half_q14), so the gains are folded into the weights. */
+    struct SiloMitchell1D *m_hy_t, *m_vy_t, *m_hc_t, *m_vc_t;
+    int in_depth;       /* bits per input sample */
     enum AVChromaLocation m_chroma_loc;
 
     /* Scratch buffers for Mitchell-444 scaled path (allocated once in config_props) */
@@ -795,6 +799,17 @@ typedef struct LutBuildTask {
     int is_dovi_pq_rgb_in;
 } LutBuildTask;
 
+/* Round toward zero to half-float precision (valid above the half subnormal range, i.e. for
+ * the [0, 1] colour values used here). The reference keeps its results in 16-bit float targets. */
+static inline float silo_trunc_half_f(float f)
+{
+    union { float f; uint32_t u; } v = { .f = f };
+    if (f < 6.2e-5f)
+        return f;
+    v.u &= 0xFFFFE000u;
+    return v.f;
+}
+
 static int build_lut_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
 {
     const LutBuildTask *t = (const LutBuildTask *)arg;
@@ -821,9 +836,9 @@ static int build_lut_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jo
                     fast_mat3(r->src_rgb_to_lms, rgb10k, lms10k);
                     float oy, ocb, ocr;
                     fast_eval_from_lms10k(r, lms10k, t->gamut_lut, &oy, &ocb, &ocr);
-                    row[ig * 4 + 0] = (uint16_t)(av_clipf(oy,  0.0f, 1.0f) * 32640.0f + 0.5f);
-                    row[ig * 4 + 1] = (uint16_t)(av_clipf(ocb, 0.0f, 1.0f) * 32640.0f + 0.5f);
-                    row[ig * 4 + 2] = (uint16_t)(av_clipf(ocr, 0.0f, 1.0f) * 32640.0f + 0.5f);
+                    row[ig * 4 + 0] = (uint16_t)(silo_trunc_half_f(av_clipf(oy,  0.0f, 1.0f)) * 32640.0f + 0.5f);
+                    row[ig * 4 + 1] = (uint16_t)(silo_trunc_half_f(av_clipf(ocb, 0.0f, 1.0f)) * 32640.0f + 0.5f);
+                    row[ig * 4 + 2] = (uint16_t)(silo_trunc_half_f(av_clipf(ocr, 0.0f, 1.0f)) * 32640.0f + 0.5f);
                     row[ig * 4 + 3] = 0;
                 }
             }
@@ -844,9 +859,9 @@ static int build_lut_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jo
                 float cb = cb0 + ((float)icb * inv_c) * cb_span;
                 float oy, ocb, ocr;
                 fast_eval_ycbcr(r, t->gamut_lut, y, cb, cr, &oy, &ocb, &ocr);
-                row[icb * 4 + 0] = (uint16_t)(av_clipf(oy,  0.0f, 1.0f) * 32640.0f + 0.5f);
-                row[icb * 4 + 1] = (uint16_t)(av_clipf(ocb, 0.0f, 1.0f) * 32640.0f + 0.5f);
-                row[icb * 4 + 2] = (uint16_t)(av_clipf(ocr, 0.0f, 1.0f) * 32640.0f + 0.5f);
+                row[icb * 4 + 0] = (uint16_t)(silo_trunc_half_f(av_clipf(oy,  0.0f, 1.0f)) * 32640.0f + 0.5f);
+                row[icb * 4 + 1] = (uint16_t)(silo_trunc_half_f(av_clipf(ocb, 0.0f, 1.0f)) * 32640.0f + 0.5f);
+                row[icb * 4 + 2] = (uint16_t)(silo_trunc_half_f(av_clipf(ocr, 0.0f, 1.0f)) * 32640.0f + 0.5f);
                 row[icb * 4 + 3] = 0;
             }
         }
@@ -2638,7 +2653,8 @@ static void mitchell_1d_free(SiloMitchell1D **pp)
 }
 
 /* triangle != 0 builds the anti-aliased bilinear (triangle, radius 1) filter of quality=balanced. */
-static SiloMitchell1D *mitchell_1d_create(int in_len, int out_len, float shift, int triangle)
+/* qsum is the integer the Q14 weights of each output sum to (16384 = unity gain). */
+static SiloMitchell1D *mitchell_1d_create(int in_len, int out_len, float shift, int triangle, int qsum)
 {
     SiloMitchell1D *p = av_mallocz(sizeof(*p));
     if (!p)
@@ -2711,7 +2727,7 @@ static SiloMitchell1D *mitchell_1d_create(int in_len, int out_len, float shift, 
         for (int k = 0; k < cnt; k++) {
             double wn = (double)wf[k] * inv_w;
             wf[k] = (float)wn;
-            int q = (int)llround(wn * 16384.0);
+            int q = (int)llround(wn * (double)qsum);
             wq[k] = (int16_t)q;
             sum_q += q;
             if (wf[k] > max_w) {
@@ -2719,7 +2735,7 @@ static SiloMitchell1D *mitchell_1d_create(int in_len, int out_len, float shift, 
                 max_k = k;
             }
         }
-        wq[max_k] = (int16_t)(wq[max_k] + (16384 - sum_q));
+        wq[max_k] = (int16_t)(wq[max_k] + (qsum - sum_q));
         for (int k = cnt; k < max_taps; k++) {
             wf[k] = 0.0f;
             wq[k] = 0;
@@ -2871,6 +2887,10 @@ static void free_mitchell_state(SiloTonemapContext *s)
     mitchell_1d_free(&s->m_vy);
     mitchell_1d_free(&s->m_hc);
     mitchell_1d_free(&s->m_vc);
+    mitchell_1d_free(&s->m_hy_t);
+    mitchell_1d_free(&s->m_vy_t);
+    mitchell_1d_free(&s->m_hc_t);
+    mitchell_1d_free(&s->m_vc_t);
     av_freep(&s->m_horiz_y);
     av_freep(&s->m_horiz_u);
     av_freep(&s->m_horiz_v);
@@ -2894,6 +2914,20 @@ static inline void get_chroma_shifts(enum AVChromaLocation loc, float *sx, float
     }
 }
 
+/* Weight sums of the vertical-first path for d-bit input codes (max code M = 2^d - 1):
+ * vertical: sum = 2^14 * 2^d / M, so (sum of code * w) >> d is the normalised sample in Q14;
+ * horizontal: sum = 4 * (M << (12 - d)), so (sum of q14 * w) >> 14 is the sample on a 14-bit code scale
+ * [0 .. 4 * max_q12], which the LUT axis map of this path expects. */
+static int mitchell_qsum_v(int depth)
+{
+    return (int)llround(16384.0 * (double)(1 << depth) / (double)((1 << depth) - 1));
+}
+
+static int mitchell_qsum_h(int depth)
+{
+    return 4 * (((1 << depth) - 1) << (12 - depth));
+}
+
 static int ensure_mitchell_chroma_plans(SiloTonemapContext *s, enum AVChromaLocation loc)
 {
     if (loc == AVCHROMA_LOC_UNSPECIFIED)
@@ -2906,11 +2940,19 @@ static int ensure_mitchell_chroma_plans(SiloTonemapContext *s, enum AVChromaLoca
     int in_ch = (s->in_h + 1) >> 1;
     mitchell_1d_free(&s->m_hc);
     mitchell_1d_free(&s->m_vc);
-    s->m_hc = mitchell_1d_create(in_cw, s->out_w, sx, s->balanced);
-    s->m_vc = mitchell_1d_create(in_ch, s->out_h, sy, s->balanced);
-    if (!s->m_hc || !s->m_vc) {
+    s->m_hc = mitchell_1d_create(in_cw, s->out_w, sx, s->balanced, 16384);
+    s->m_vc = mitchell_1d_create(in_ch, s->out_h, sy, s->balanced, 16384);
+    mitchell_1d_free(&s->m_hc_t);
+    mitchell_1d_free(&s->m_vc_t);
+    if (s->in_depth > 8) {
+        s->m_hc_t = mitchell_1d_create(in_cw, s->out_w, sx, s->balanced, mitchell_qsum_h(s->in_depth));
+        s->m_vc_t = mitchell_1d_create(in_ch, s->out_h, sy, s->balanced, mitchell_qsum_v(s->in_depth));
+    }
+    if (!s->m_hc || !s->m_vc || (s->in_depth > 8 && (!s->m_hc_t || !s->m_vc_t))) {
         mitchell_1d_free(&s->m_hc);
         mitchell_1d_free(&s->m_vc);
+        mitchell_1d_free(&s->m_hc_t);
+        mitchell_1d_free(&s->m_vc_t);
         return AVERROR(ENOMEM);
     }
     s->m_chroma_loc = loc;
@@ -3462,10 +3504,18 @@ static inline void mitchell_v_row_dispatch(enum SiloSimdBackend simd,
 #define SILO_VFIRST_BAND 8   /* output rows per band in the vertical-first path */
 #endif
 
-static inline void mitchell_vrows_scalar(const int16_t *const *restrict rows, const int16_t *restrict w, int n,
-                                         int x0, int width, int shift, int lo, int hi, int16_t *restrict dst)
+/* Truncate a positive Q14 value to the precision a half float has at that magnitude:
+ * 1 Q14 unit below 0.125, then 2, 4, 8 and 16 units per binade. This is what a renderer that stores
+ * its scaled image in a 16-bit float target keeps, and it decides how flat areas round in 8 bits. */
+static inline int mitchell_trunc_half_q14(int v)
 {
-    const int32_t rnd = 1 << (shift - 1);
+    return v > 16383 ? (v & ~15) : v > 8191 ? (v & ~7) : v > 4095 ? (v & ~3) : v > 2047 ? (v & ~1) : v;
+}
+
+static inline void mitchell_vrows_scalar(const int16_t *const *restrict rows, const int16_t *restrict w, int n,
+                                         int x0, int width, int shift, int lo, int hi, int16_t *restrict dst, int trunc)
+{
+    const int32_t rnd = trunc ? 0 : (1 << (shift - 1));
     for (int x = x0; x < width; x++) {
         int32_t acc = rnd;
         for (int k = 0; k < n; k++)
@@ -3473,19 +3523,28 @@ static inline void mitchell_vrows_scalar(const int16_t *const *restrict rows, co
         int v = acc >> shift;
         if (v < -32768) v = -32768; else if (v > 32767) v = 32767;
         if (v < lo) v = lo; else if (v > hi) v = hi;
-        dst[x] = (int16_t)v;
+        dst[x] = (int16_t)(trunc ? mitchell_trunc_half_q14(v) : v);
     }
 }
 
 #if defined(SILO_HAVE_X86_SIMD)
+static SILO_TARGET_AVX512 SILO_ALWAYS_INLINE __m512i mitchell_trunc_half_avx512(__m512i r)
+{
+    __m512i low = _mm512_maskz_set1_epi16(_mm512_cmpgt_epi16_mask(r, _mm512_set1_epi16(2047)), 1);
+    low = _mm512_mask_set1_epi16(low, _mm512_cmpgt_epi16_mask(r, _mm512_set1_epi16(4095)), 3);
+    low = _mm512_mask_set1_epi16(low, _mm512_cmpgt_epi16_mask(r, _mm512_set1_epi16(8191)), 7);
+    low = _mm512_mask_set1_epi16(low, _mm512_cmpgt_epi16_mask(r, _mm512_set1_epi16(16383)), 15);
+    return _mm512_andnot_si512(low, r);
+}
+
 static SILO_TARGET_AVX512 void mitchell_vrows_avx512(const int16_t *const *restrict rows, const int16_t *restrict w, int n,
-                                                     int width, int shift, int lo, int hi, int16_t *restrict dst)
+                                                     int width, int shift, int lo, int hi, int16_t *restrict dst, int trunc)
 {
     __m512i wp[SILO_MITCHELL_MAX_VTAPS / 2];
     const int np = n >> 1;
     for (int k = 0; k < np; k++)
         wp[k] = _mm512_set1_epi32((int32_t)((uint32_t)(uint16_t)w[2 * k] | ((uint32_t)(uint16_t)w[2 * k + 1] << 16)));
-    const __m512i v_rnd = _mm512_set1_epi32(1 << (shift - 1));
+    const __m512i v_rnd = _mm512_set1_epi32(trunc ? 0 : (1 << (shift - 1)));
     const __m128i v_sh  = _mm_cvtsi32_si128(shift);
     const __m512i v_lo  = _mm512_set1_epi16((int16_t)lo);
     const __m512i v_hi  = _mm512_set1_epi16((int16_t)hi);
@@ -3501,6 +3560,8 @@ static SILO_TARGET_AVX512 void mitchell_vrows_avx512(const int16_t *const *restr
         }
         __m512i r = _mm512_packs_epi32(_mm512_sra_epi32(alo, v_sh), _mm512_sra_epi32(ahi, v_sh));
         r = _mm512_min_epi16(_mm512_max_epi16(r, v_lo), v_hi);
+        if (trunc)
+            r = mitchell_trunc_half_avx512(r);
         _mm512_storeu_si512((void *)(dst + x), r);
     }
     if (x < width) {
@@ -3514,18 +3575,20 @@ static SILO_TARGET_AVX512 void mitchell_vrows_avx512(const int16_t *const *restr
         }
         __m512i r = _mm512_packs_epi32(_mm512_sra_epi32(alo, v_sh), _mm512_sra_epi32(ahi, v_sh));
         r = _mm512_min_epi16(_mm512_max_epi16(r, v_lo), v_hi);
+        if (trunc)
+            r = mitchell_trunc_half_avx512(r);
         _mm512_mask_storeu_epi16((void *)(dst + x), m, r);
     }
 }
 
 static SILO_TARGET_AVX2 void mitchell_vrows_avx2(const int16_t *const *restrict rows, const int16_t *restrict w, int n,
-                                                 int width, int shift, int lo, int hi, int16_t *restrict dst)
+                                                 int width, int shift, int lo, int hi, int16_t *restrict dst, int trunc)
 {
     __m256i wp[SILO_MITCHELL_MAX_VTAPS / 2];
     const int np = n >> 1;
     for (int k = 0; k < np; k++)
         wp[k] = _mm256_set1_epi32((int32_t)((uint32_t)(uint16_t)w[2 * k] | ((uint32_t)(uint16_t)w[2 * k + 1] << 16)));
-    const __m256i v_rnd = _mm256_set1_epi32(1 << (shift - 1));
+    const __m256i v_rnd = _mm256_set1_epi32(trunc ? 0 : (1 << (shift - 1)));
     const __m128i v_sh  = _mm_cvtsi32_si128(shift);
     const __m256i v_lo  = _mm256_set1_epi16((int16_t)lo);
     const __m256i v_hi  = _mm256_set1_epi16((int16_t)hi);
@@ -3541,20 +3604,36 @@ static SILO_TARGET_AVX2 void mitchell_vrows_avx2(const int16_t *const *restrict 
         }
         __m256i r = _mm256_packs_epi32(_mm256_sra_epi32(alo, v_sh), _mm256_sra_epi32(ahi, v_sh));
         r = _mm256_min_epi16(_mm256_max_epi16(r, v_lo), v_hi);
+        if (trunc) {
+            __m256i low = _mm256_and_si256(_mm256_cmpgt_epi16(r, _mm256_set1_epi16(2047)), _mm256_set1_epi16(1));
+            low = _mm256_or_si256(low, _mm256_and_si256(_mm256_cmpgt_epi16(r, _mm256_set1_epi16(4095)), _mm256_set1_epi16(2)));
+            low = _mm256_or_si256(low, _mm256_and_si256(_mm256_cmpgt_epi16(r, _mm256_set1_epi16(8191)), _mm256_set1_epi16(4)));
+            low = _mm256_or_si256(low, _mm256_and_si256(_mm256_cmpgt_epi16(r, _mm256_set1_epi16(16383)), _mm256_set1_epi16(8)));
+            r = _mm256_andnot_si256(low, r);
+        }
         _mm256_storeu_si256((__m256i *)(dst + x), r);
     }
     if (x < width)
-        mitchell_vrows_scalar(rows, w, n, x, width, shift, lo, hi, dst);
+        mitchell_vrows_scalar(rows, w, n, x, width, shift, lo, hi, dst, trunc);
 }
 #endif
 
 #if defined(SILO_HAVE_NEON_SIMD)
 /* All callers pass samples of at most 14 significant bits, so two rows can be summed in 16 bits
  * when the tap weights are mirror-symmetric (integer-centred phases such as 3:1 and 2:1). */
-static void mitchell_vrows_neon(const int16_t *const *restrict rows, const int16_t *restrict w, int n,
-                                int width, int shift, int lo, int hi, int16_t *restrict dst)
+static inline int16x8_t mitchell_trunc_half_neon(int16x8_t r)
 {
-    const int32x4_t v_rnd = vdupq_n_s32(1 << (shift - 1));
+    int16x8_t low = vandq_s16(vreinterpretq_s16_u16(vcgtq_s16(r, vdupq_n_s16(2047))), vdupq_n_s16(1));
+    low = vorrq_s16(low, vandq_s16(vreinterpretq_s16_u16(vcgtq_s16(r, vdupq_n_s16(4095))), vdupq_n_s16(2)));
+    low = vorrq_s16(low, vandq_s16(vreinterpretq_s16_u16(vcgtq_s16(r, vdupq_n_s16(8191))), vdupq_n_s16(4)));
+    low = vorrq_s16(low, vandq_s16(vreinterpretq_s16_u16(vcgtq_s16(r, vdupq_n_s16(16383))), vdupq_n_s16(8)));
+    return vbicq_s16(r, low);
+}
+
+static void mitchell_vrows_neon(const int16_t *const *restrict rows, const int16_t *restrict w, int n,
+                                int width, int shift, int lo, int hi, int16_t *restrict dst, int trunc)
+{
+    const int32x4_t v_rnd = vdupq_n_s32(trunc ? 0 : (1 << (shift - 1)));
     const int32x4_t v_nsh = vdupq_n_s32(-shift);
     const int16x8_t v_lo  = vdupq_n_s16((int16_t)lo);
     const int16x8_t v_hi  = vdupq_n_s16((int16_t)hi);
@@ -3581,8 +3660,14 @@ static void mitchell_vrows_neon(const int16_t *const *restrict rows, const int16
             }
             int16x8_t r0 = vcombine_s16(vqmovn_s32(vshlq_s32(a0, v_nsh)), vqmovn_s32(vshlq_s32(a1, v_nsh)));
             int16x8_t r1 = vcombine_s16(vqmovn_s32(vshlq_s32(a2, v_nsh)), vqmovn_s32(vshlq_s32(a3, v_nsh)));
-            vst1q_s16(dst + x,     vminq_s16(vmaxq_s16(r0, v_lo), v_hi));
-            vst1q_s16(dst + x + 8, vminq_s16(vmaxq_s16(r1, v_lo), v_hi));
+            r0 = vminq_s16(vmaxq_s16(r0, v_lo), v_hi);
+            r1 = vminq_s16(vmaxq_s16(r1, v_lo), v_hi);
+            if (trunc) {
+                r0 = mitchell_trunc_half_neon(r0);
+                r1 = mitchell_trunc_half_neon(r1);
+            }
+            vst1q_s16(dst + x,     r0);
+            vst1q_s16(dst + x + 8, r1);
         }
     } else {
         for (; x + 16 <= width; x += 16) {
@@ -3597,19 +3682,25 @@ static void mitchell_vrows_neon(const int16_t *const *restrict rows, const int16
             }
             int16x8_t r0 = vcombine_s16(vqmovn_s32(vshlq_s32(a0, v_nsh)), vqmovn_s32(vshlq_s32(a1, v_nsh)));
             int16x8_t r1 = vcombine_s16(vqmovn_s32(vshlq_s32(a2, v_nsh)), vqmovn_s32(vshlq_s32(a3, v_nsh)));
-            vst1q_s16(dst + x,     vminq_s16(vmaxq_s16(r0, v_lo), v_hi));
-            vst1q_s16(dst + x + 8, vminq_s16(vmaxq_s16(r1, v_lo), v_hi));
+            r0 = vminq_s16(vmaxq_s16(r0, v_lo), v_hi);
+            r1 = vminq_s16(vmaxq_s16(r1, v_lo), v_hi);
+            if (trunc) {
+                r0 = mitchell_trunc_half_neon(r0);
+                r1 = mitchell_trunc_half_neon(r1);
+            }
+            vst1q_s16(dst + x,     r0);
+            vst1q_s16(dst + x + 8, r1);
         }
     }
     if (x < width)
-        mitchell_vrows_scalar(rows, w, n, x, width, shift, lo, hi, dst);
+        mitchell_vrows_scalar(rows, w, n, x, width, shift, lo, hi, dst, trunc);
 }
 #endif
 
 /* Vertical Mitchell for output row oy over a plane of int16 samples (source frame or intermediate). */
 static inline void mitchell_vplane_row(enum SiloSimdBackend simd, const SiloMitchell1D *restrict p,
                                        const uint8_t *restrict plane, ptrdiff_t linesize,
-                                       int width, int oy, int shift, int lo, int hi, int16_t *restrict dst)
+                                       int width, int oy, int shift, int lo, int hi, int16_t *restrict dst, int trunc)
 {
     const int16_t *rows[SILO_MITCHELL_MAX_VTAPS];
     const int mt = p->max_taps;
@@ -3620,20 +3711,20 @@ static inline void mitchell_vplane_row(enum SiloSimdBackend simd, const SiloMitc
         rows[k] = (const int16_t *)(plane + (ptrdiff_t)idx[k] * linesize);
 #if defined(SILO_HAVE_X86_SIMD)
     if (simd == SILO_SIMD_AVX512) {
-        mitchell_vrows_avx512(rows, w, n, width, shift, lo, hi, dst);
+        mitchell_vrows_avx512(rows, w, n, width, shift, lo, hi, dst, trunc);
         return;
     }
     if (simd == SILO_SIMD_AVX2) {
-        mitchell_vrows_avx2(rows, w, n, width, shift, lo, hi, dst);
+        mitchell_vrows_avx2(rows, w, n, width, shift, lo, hi, dst, trunc);
         return;
     }
 #elif defined(SILO_HAVE_NEON_SIMD)
     if (simd == SILO_SIMD_NEON) {
-        mitchell_vrows_neon(rows, w, n, width, shift, lo, hi, dst);
+        mitchell_vrows_neon(rows, w, n, width, shift, lo, hi, dst, trunc);
         return;
     }
 #endif
-    mitchell_vrows_scalar(rows, w, n, 0, width, shift, lo, hi, dst);
+    mitchell_vrows_scalar(rows, w, n, 0, width, shift, lo, hi, dst, trunc);
 }
 
 /* Clamp a signed Q12 row to [0, max_q12] in place (the tone-map LUT stage expects unsigned Q12). */
@@ -3762,20 +3853,20 @@ static inline void mitchell_vrows_dispatch(enum SiloSimdBackend simd,
 {
 #if defined(SILO_HAVE_X86_SIMD)
     if (simd == SILO_SIMD_AVX512) {
-        mitchell_vrows_avx512(rows, w, n, width, shift, lo, hi, dst);
+        mitchell_vrows_avx512(rows, w, n, width, shift, lo, hi, dst, 0);
         return;
     }
     if (simd == SILO_SIMD_AVX2) {
-        mitchell_vrows_avx2(rows, w, n, width, shift, lo, hi, dst);
+        mitchell_vrows_avx2(rows, w, n, width, shift, lo, hi, dst, 0);
         return;
     }
 #elif defined(SILO_HAVE_NEON_SIMD)
     if (simd == SILO_SIMD_NEON) {
-        mitchell_vrows_neon(rows, w, n, width, shift, lo, hi, dst);
+        mitchell_vrows_neon(rows, w, n, width, shift, lo, hi, dst, 0);
         return;
     }
 #endif
-    mitchell_vrows_scalar(rows, w, n, 0, width, shift, lo, hi, dst);
+    mitchell_vrows_scalar(rows, w, n, 0, width, shift, lo, hi, dst, 0);
 }
 
 #if defined(SILO_HAVE_X86_SIMD)
@@ -5135,18 +5226,18 @@ static int mitchell_vfirst_tm_slice(AVFilterContext *ctx, void *arg, int jobnr, 
     for (int ob = oy0; ob < oy1; ob += band) {
         const int nb = FFMIN(band, oy1 - ob);
         for (int i = 0; i < nb; i++) {
-            mitchell_vplane_row(s->simd, s->m_vy, in->data[0], in->linesize[0], in_w, ob + i,
-                                t->h_shift, -32768, 32767, vtmp);
-            mitchell_h_row_clamped(s->simd, s->m_hy, vtmp, (int16_t *)(hy + (size_t)i * row_pad),
-                                   14, 8192, t->max_q12, hscr);
+            mitchell_vplane_row(s->simd, s->m_vy_t, in->data[0], in->linesize[0], in_w, ob + i,
+                                s->in_depth, -32768, 32767, vtmp, 1);
+            mitchell_h_row_clamped(s->simd, s->m_hy_t, vtmp, (int16_t *)(hy + (size_t)i * row_pad),
+                                   14, 8192, 4 * t->max_q12, hscr);
         }
         for (int pl = 1; pl <= 2; pl++) {
             uint16_t *hc = (pl == 1) ? hu : hv;
             for (int i = 0; i < nb; i++) {
-                mitchell_vplane_row(s->simd, s->m_vc, in->data[pl], in->linesize[pl], in_cw, ob + i,
-                                    t->h_shift, -32768, 32767, vtmp);
-                mitchell_h_row_clamped(s->simd, s->m_hc, vtmp, (int16_t *)(hc + (size_t)i * row_pad),
-                                       14, 8192, t->max_q12, hscr);
+                mitchell_vplane_row(s->simd, s->m_vc_t, in->data[pl], in->linesize[pl], in_cw, ob + i,
+                                    s->in_depth, -32768, 32767, vtmp, 1);
+                mitchell_h_row_clamped(s->simd, s->m_hc_t, vtmp, (int16_t *)(hc + (size_t)i * row_pad),
+                                       14, 8192, 4 * t->max_q12, hscr);
             }
         }
         for (int i = 0; i < nb; i++) {
@@ -5488,9 +5579,9 @@ static int mitchell_dovi_pass2_v_tm_slice(AVFilterContext *ctx, void *arg, int j
     for (int oy = oy0; oy < oy1; oy++) {
         if (s->m_vy->max_taps <= SILO_MITCHELL_MAX_VTAPS) {
             const ptrdiff_t hstride = (ptrdiff_t)out_w * (ptrdiff_t)sizeof(int16_t);
-            mitchell_vplane_row(s->simd, s->m_vy, (const uint8_t *)s->m_horiz_y,  hstride, out_w, oy, 14, 0, 4095, (int16_t *)rq);
-            mitchell_vplane_row(s->simd, s->m_vy, (const uint8_t *)s->m_dovi_h_g, hstride, out_w, oy, 14, 0, 4095, (int16_t *)gq);
-            mitchell_vplane_row(s->simd, s->m_vy, (const uint8_t *)s->m_dovi_h_b, hstride, out_w, oy, 14, 0, 4095, (int16_t *)bq);
+            mitchell_vplane_row(s->simd, s->m_vy, (const uint8_t *)s->m_horiz_y,  hstride, out_w, oy, 14, 0, 4095, (int16_t *)rq, 0);
+            mitchell_vplane_row(s->simd, s->m_vy, (const uint8_t *)s->m_dovi_h_g, hstride, out_w, oy, 14, 0, 4095, (int16_t *)gq, 0);
+            mitchell_vplane_row(s->simd, s->m_vy, (const uint8_t *)s->m_dovi_h_b, hstride, out_w, oy, 14, 0, 4095, (int16_t *)bq, 0);
         } else {
             mitchell_v_row_dispatch(s->simd, s->m_vy, s->m_horiz_y,  out_w, oy, 4095, rq);
             mitchell_v_row_dispatch(s->simd, s->m_vy, s->m_dovi_h_g, out_w, oy, 4095, gq);
@@ -5927,9 +6018,17 @@ static int config_props(AVFilterLink *outlink)
 
         int out_cw = s->out_w >> 1;
 
-        s->m_hy = mitchell_1d_create(s->in_w, s->out_w, 0.0f, s->balanced);
-        s->m_vy = mitchell_1d_create(s->in_h, s->out_h, 0.0f, s->balanced);
-        if (!s->m_hy || !s->m_vy) {
+        s->m_hy = mitchell_1d_create(s->in_w, s->out_w, 0.0f, s->balanced, 16384);
+        s->m_vy = mitchell_1d_create(s->in_h, s->out_h, 0.0f, s->balanced, 16384);
+        {
+            const AVPixFmtDescriptor *idesc = av_pix_fmt_desc_get(inlink->format);
+            s->in_depth = (idesc && idesc->comp[0].depth >= 8 && idesc->comp[0].depth <= 12) ? idesc->comp[0].depth : 8;
+        }
+        if (s->in_depth > 8) {
+            s->m_hy_t = mitchell_1d_create(s->in_w, s->out_w, 0.0f, s->balanced, mitchell_qsum_h(s->in_depth));
+            s->m_vy_t = mitchell_1d_create(s->in_h, s->out_h, 0.0f, s->balanced, mitchell_qsum_v(s->in_depth));
+        }
+        if (!s->m_hy || !s->m_vy || (s->in_depth > 8 && (!s->m_hy_t || !s->m_vy_t))) {
             free_mitchell_state(s);
             return AVERROR(ENOMEM);
         }
@@ -6087,9 +6186,16 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
             ff_filter_execute(ctx, mitchell_dovi_pass1_lut_h_slice, &mtask, NULL, nj_in);
             ff_filter_execute(ctx, mitchell_dovi_pass2_v_tm_slice,  &mtask, NULL, nj_out);
         } else {
-            /* Compute Q12 axis map directly for 12-bit Mitchell output [0..max_q12] */
-            const double max_sample = (double)mtask.max_q12;
-            const double pow2_b     = 4096.0;
+            /* Planar 10/12-bit input (software decode) takes the vertical-first path; packed and
+             * 8-bit input, and very large reductions, keep the horizontal-first passes. */
+            const int planar_16 = (mtask.in_fmt == AV_PIX_FMT_YUV420P10LE || mtask.in_fmt == AV_PIX_FMT_YUV420P12LE);
+            const int vfirst = planar_16 && s->m_vy_t && s->m_vc_t && s->m_hy_t && s->m_hc_t &&
+                               s->in_depth == mtask.src_bit_depth &&
+                               s->m_vy_t->max_taps <= SILO_MITCHELL_MAX_VTAPS && s->m_vc_t->max_taps <= SILO_MITCHELL_MAX_VTAPS;
+            /* Axis map for the scaled samples: the vertical-first path hands the LUT 14-bit samples
+             * [0 .. 4 * max_q12], the horizontal-first path 12-bit ones [0 .. max_q12]. */
+            const double max_sample = (double)(vfirst ? 4 * mtask.max_q12 : mtask.max_q12);
+            const double pow2_b     = vfirst ? 16384.0 : 4096.0;
             const int dims[3]       = { lut->ny, lut->nc, lut->nc };
             for (int c = 0; c < 3; c++) {
                 double span = (double)(dims[c] - 1) * 32768.0 * (double)(1 << SILO_AXIS_SHIFT);
@@ -6103,15 +6209,11 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                 mtask.map[c].k_u16     = (uint16_t)av_clip((int)llround(k16), 0, 65535);
                 mtask.map[c].neg_off16 = (uint16_t)av_clip((int)llround(nof), 0, 65535);
                 mtask.map[c].max_q9    = (uint16_t)((dims[c] - 1) * 512 - 1);
-                mtask.map[c].shift_u16 = 4; /* 16 - 12 */
+                mtask.map[c].shift_u16 = vfirst ? 2 : 4; /* 16 - sample bits */
             }
             int nj_p1 = FFMIN(s->in_h,  nj_cap);
             int nj_p2 = FFMIN(s->out_h, nj_cap);
-            /* Planar 10/12-bit input (software decode) takes the vertical-first path; packed and
-             * 8-bit input, and very large reductions, keep the horizontal-first passes. */
-            const int planar_16 = (mtask.in_fmt == AV_PIX_FMT_YUV420P10LE || mtask.in_fmt == AV_PIX_FMT_YUV420P12LE);
-            if (planar_16 &&
-                s->m_vy->max_taps <= SILO_MITCHELL_MAX_VTAPS && s->m_vc->max_taps <= SILO_MITCHELL_MAX_VTAPS) {
+            if (vfirst) {
                 ff_filter_execute(ctx, mitchell_vfirst_tm_slice, &mtask, NULL, nj_p2);
             } else {
                 ret = ensure_mitchell_hfirst_buffers(s, 1);
