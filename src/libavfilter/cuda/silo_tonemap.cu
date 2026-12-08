@@ -164,6 +164,17 @@ static __inline__ __device__ unsigned short silo_float_to_half_rn(float f)
     return h;
 }
 
+/* Truncate (round toward zero) to half-float precision. A renderer that keeps its scaled image in a
+ * 16-bit float target stores it this way; matching it decides which way flat areas round in 8 bits. */
+static __inline__ __device__ float silo_trunc_half(float f)
+{
+    unsigned short h;
+    float r;
+    asm("cvt.rz.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(r) : "h"(h));
+    return r;
+}
+
 static __inline__ __device__ unsigned int silo_f2u8_fast(float v)
 {
     unsigned int r;
@@ -1603,7 +1614,7 @@ extern "C" __global__ void silo_mitchell_h_y(
         }
     }
 
-    dst_hy[(size_t)y * out_w + ox] = (wsum > 1e-6f) ? ((sum / wsum) * in_inv_max) : 0.0f;
+    dst_hy[(size_t)y * out_w + ox] = (wsum > 1e-6f) ? silo_trunc_half((sum / wsum) * in_inv_max) : 0.0f;
 }
 
 extern "C" __global__ void silo_mitchell_h_uv(
@@ -1672,7 +1683,7 @@ extern "C" __global__ void silo_mitchell_h_uv(
     }
 
     float inv = (wsum > 1e-6f) ? (in_inv_max / wsum) : 0.0f;
-    dst_huv[(size_t)cy * out_w + ox] = make_float2(sum_u * inv, sum_v * inv);
+    dst_huv[(size_t)cy * out_w + ox] = make_float2(silo_trunc_half(sum_u * inv), silo_trunc_half(sum_v * inv));
 }
 
 extern "C" __global__ void silo_mitchell_v_tonemap_444(
@@ -1730,15 +1741,16 @@ extern "C" __global__ void silo_mitchell_v_tonemap_444(
         wsum_c += w;
     }
     float inv_wc = (wsum_c > 1e-6f) ? (1.0f / wsum_c) : 0.0f;
-    float cb_val = sum_u * inv_wc;
-    float cr_val = sum_v * inv_wc;
+    float cb_val = silo_trunc_half(sum_u * inv_wc);
+    float cr_val = silo_trunc_half(sum_v * inv_wc);
+    y_val = silo_trunc_half(y_val);
 
     float out_y, out_cb, out_cr;
     dev_eval_ycbcr(params, gamut_tex, y_val, cb_val, cr_val, &out_y, &out_cb, &out_cr);
 
     float dy = enable_dither ? silo_bayer8x8(ox, oy) : 0.0f;
-    dst_y[(size_t)oy * dst_y_stride + ox] = (unsigned char)silo_f2u8_255(out_y * 255.0f + dy);
-    dst_tm_uv[(size_t)oy * out_w + ox]    = make_float2(out_cb * 255.0f, out_cr * 255.0f);
+    dst_y[(size_t)oy * dst_y_stride + ox] = (unsigned char)silo_f2u8_255(silo_trunc_half(out_y) * 255.0f + dy);
+    dst_tm_uv[(size_t)oy * out_w + ox]    = make_float2(silo_trunc_half(out_cb) * 255.0f, silo_trunc_half(out_cr) * 255.0f);
 }
 
 extern "C" __global__ void silo_chroma_h_mitchell_420(
@@ -1905,9 +1917,9 @@ extern "C" __global__ void silo_mitchell_h_rgb(
 
     float inv = (wsum > 1e-6f) ? (1.0f / wsum) : 0.0f;
     size_t dst_idx = (size_t)y * out_w + ox;
-    dst_hr[dst_idx] = sr * inv;
-    dst_hg[dst_idx] = sg * inv;
-    dst_hb[dst_idx] = sb * inv;
+    dst_hr[dst_idx] = silo_trunc_half(sr * inv);
+    dst_hg[dst_idx] = silo_trunc_half(sg * inv);
+    dst_hb[dst_idx] = silo_trunc_half(sb * inv);
 }
 
 extern "C" __global__ void silo_mitchell_v_tonemap_rgb(
@@ -1948,9 +1960,9 @@ extern "C" __global__ void silo_mitchell_v_tonemap_rgb(
 
     float inv = (wsum > 1e-6f) ? (1.0f / wsum) : 0.0f;
     float rgb10k[3] = {
-        dev_pq_eotf_10k(sr * inv),
-        dev_pq_eotf_10k(sg * inv),
-        dev_pq_eotf_10k(sb * inv),
+        dev_pq_eotf_10k(silo_trunc_half(sr * inv)),
+        dev_pq_eotf_10k(silo_trunc_half(sg * inv)),
+        dev_pq_eotf_10k(silo_trunc_half(sb * inv)),
     };
     float lms10k[3];
     dev_mat3_apply(params->src_rgb_to_lms, rgb10k, lms10k);
@@ -1959,8 +1971,8 @@ extern "C" __global__ void silo_mitchell_v_tonemap_rgb(
     dev_eval_from_lms10k(params, lms10k, gamut_tex, &out_y, &out_cb, &out_cr);
 
     float dy = enable_dither ? silo_bayer8x8(ox, oy) : 0.0f;
-    dst_y[(size_t)oy * dst_y_stride + ox] = (unsigned char)silo_f2u8_255(out_y * 255.0f + dy);
-    dst_tm_uv[(size_t)oy * out_w + ox]    = make_float2(out_cb * 255.0f, out_cr * 255.0f);
+    dst_y[(size_t)oy * dst_y_stride + ox] = (unsigned char)silo_f2u8_255(silo_trunc_half(out_y) * 255.0f + dy);
+    dst_tm_uv[(size_t)oy * out_w + ox]    = make_float2(silo_trunc_half(out_cb) * 255.0f, silo_trunc_half(out_cr) * 255.0f);
 }
 
 /* ============================================================================
@@ -2004,7 +2016,7 @@ extern "C" __global__ void silo_tab_h_y_##TP(                                   
             _Pragma("unroll")                                                                  \
             for (int k = 0; k < TP; k++)                                                       \
                 sum = silo_fmaf(w[k], (float)(row[sx[k]] >> sh), sum);                         \
-            dst_hy[(size_t)(y0 + r) * out_w + ox] = sum;                                       \
+            dst_hy[(size_t)(y0 + r) * out_w + ox] = silo_trunc_half(sum);                      \
         }                                                                                      \
     } else {                                                                                   \
         for (int r = 0; r < rows; r++) {                                                       \
@@ -2013,7 +2025,7 @@ extern "C" __global__ void silo_tab_h_y_##TP(                                   
             _Pragma("unroll")                                                                  \
             for (int k = 0; k < TP; k++)                                                       \
                 sum = silo_fmaf(w[k], (float)row[sx[k]], sum);                                 \
-            dst_hy[(size_t)(y0 + r) * out_w + ox] = sum;                                       \
+            dst_hy[(size_t)(y0 + r) * out_w + ox] = silo_trunc_half(sum);                      \
         }                                                                                      \
     }                                                                                          \
 }
@@ -2072,7 +2084,7 @@ extern "C" __global__ void silo_tab_h_uv_8(
                 sv = silo_fmaf(w[k], (float)rv[sx[k]], sv);
             }
         }
-        dst_huv[(size_t)cy * out_w + ox] = make_float2(su, sv);
+        dst_huv[(size_t)cy * out_w + ox] = make_float2(silo_trunc_half(su), silo_trunc_half(sv));
     }
 }
 
@@ -2116,11 +2128,12 @@ extern "C" __global__ void NAME(                                                
                                        silo_fmaf(cr_val, lsv, lov), silo_fmaf(y_val, lsy, loy)); \
         out_y = p.x * (1.0f / 255.0f); out_cb = p.y * (1.0f / 255.0f); out_cr = p.z * (1.0f / 255.0f); \
     } else {                                                                                   \
+        y_val = silo_trunc_half(y_val); cb_val = silo_trunc_half(cb_val); cr_val = silo_trunc_half(cr_val); \
         dev_eval_ycbcr(params, gamut_tex, y_val, cb_val, cr_val, &out_y, &out_cb, &out_cr);    \
     }                                                                                          \
     float dy = enable_dither ? silo_bayer8x8(ox, oy) : 0.0f;                                   \
-    dst_y[(size_t)oy * dst_y_stride + ox] = (unsigned char)silo_f2u8_255(out_y * 255.0f + dy); \
-    dst_tm_uv[(size_t)oy * out_w + ox]    = make_float2(out_cb * 255.0f, out_cr * 255.0f);     \
+    dst_y[(size_t)oy * dst_y_stride + ox] = (unsigned char)silo_f2u8_255(silo_trunc_half(out_y) * 255.0f + dy); \
+    dst_tm_uv[(size_t)oy * out_w + ox]    = make_float2(silo_trunc_half(out_cb) * 255.0f, silo_trunc_half(out_cr) * 255.0f);     \
 }
 
 SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_8,  8,  0)
