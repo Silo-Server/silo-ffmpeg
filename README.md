@@ -63,6 +63,12 @@ docker build --file docker/Dockerfile.release-trixie --target runtime-test \
 ./scripts/build-macos.sh
 ```
 
+## Credits
+
+- **Emby ([Emby Compared](https://emby.media/compared/)):** Inspired the unified 3D-LUT HDR tone-mapping and GPU subtitle burn-in approach in this repository, along with the benchmark methodology and the four public 4K HDR test clips used for our measurements. All filter code in `silo-ffmpeg` is an independent implementation.
+- **[jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg) and [FFmpeg](https://ffmpeg.org):** Base FFmpeg distribution, patch series, and `vf_subtitles.c` subtitle loading.
+- **[libplacebo](https://code.videolan.org/videolan/libplacebo):** Reference renderer and LGPL-2.1-or-later HDR color science and tone-mapping math adapted in `src/libavfilter/silo_color.c`.
+
 ## License
 
 silo-ffmpeg is licensed the same way as FFmpeg and `jellyfin-ffmpeg`:
