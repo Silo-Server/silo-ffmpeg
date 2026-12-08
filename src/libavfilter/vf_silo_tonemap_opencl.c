@@ -17,6 +17,7 @@
 
 #define CL_USE_DEPRECATED_OPENCL_1_2_APIS
 
+#include "libavutil/bprint.h"
 #include "libavutil/common.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/mathematics.h"
@@ -129,7 +130,20 @@ typedef struct SiloTonemapOpenCLContext {
     SiloOCLLutEntry  lut_cache[SILO_OCL_LUT_CACHE_SIZE];
     SiloOCLLutEntry  dovi_pq_cache[SILO_OCL_DOVI_LUT_CACHE_SIZE];
     uint64_t         lru_counter;
+
+    /* Intel block-IO path (see bio_setup) */
+    int              opt_block_io;
+    struct {
+        int state;                       /* 0 = not tried, 1 = ready, -1 = unavailable for this stream */
+        enum AVChromaLocation chroma_loc;
+        int rows;                        /* output rows per thread in the vertical passes */
+        cl_program program;
+        cl_kernel  k_vy, k_vuv, k_final, k_c420_v, k_c420_h;
+        cl_mem     img[6];
+    } bio;
 } SiloTonemapOpenCLContext;
+
+static void bio_free(AVFilterContext *avctx);
 
 static int format_in_list(enum AVPixelFormat fmt,
                           const enum AVPixelFormat *list, int nb)
@@ -205,6 +219,7 @@ static void silo_tonemap_opencl_release_cl(AVFilterContext *avctx)
     ctx->hy_spans_buf = NULL;
     ctx->uv_tables_valid = 0;
 
+    bio_free(avctx);
     CL_RELEASE_MEMORY(ctx->dovi_hrgb_img);
     ctx->dovi_hrgb_img = NULL;
     CL_RELEASE_MEMORY(ctx->tm_uv_img);
@@ -684,6 +699,471 @@ static int ensure_dovi_cl_resources(AVFilterContext *avctx)
     }
     return 0;
 
+fail:
+    return err;
+}
+
+/* ==========================================================================
+ * Intel block-IO path (cl_intel_media_block_io) for the fused Mitchell resize
+ *
+ * Same filter as the generic kernels (separable Mitchell-Netravali, 3D LUT,
+ * Mitchell 4:2:0), restructured around the data port instead of the sampler:
+ *   1. vertical pass: lanes = 16 source columns, 8 rows per block read, the
+ *      results are written as raw half-float words into RGBA16F images;
+ *   2. horizontal pass + LUT: one lane makes 4 adjacent output pixels from
+ *      packed texels (4 luma or 2 chroma samples each) with literal weights;
+ *   3. 4:2:0 chroma: block reads over a "column = 4-pixel group" layout.
+ * The kernel source is generated for the exact geometry at first use. It is
+ * used when the scaling ratios repeat with a short period (16:9 sources to
+ * the usual targets); every other case keeps the generic kernels.
+ * ========================================================================== */
+
+#define SILO_BIO_G        4     /* output pixels per lane in the horizontal pass */
+#define SILO_BIO_MAX_TAPS 32
+
+typedef struct SiloBioTaps {
+    int   start;
+    int   n;
+    float w[SILO_BIO_MAX_TAPS];
+} SiloBioTaps;
+
+/* Same construction as build_bilinear_table_cl(), without the bilinear folding. Zero-weight ends are trimmed. */
+static int bio_taps(int in_dim, int out_dim, float shift, int o, SiloBioTaps *t)
+{
+    const float scale  = (float)in_dim / (float)out_dim;
+    const float fs     = fmaxf(scale, 1.0f);
+    const float inv_fs = 1.0f / fs;
+    const float rad    = 2.0f * fs;
+    const float c      = ((float)o + 0.5f) * scale - 0.5f + shift;
+    const int i0 = (int)ceilf(c - rad);
+    const int i1 = (int)floorf(c + rad);
+    float w[SILO_BIO_MAX_TAPS + 8];
+    float wsum = 0.0f;
+    int n = i1 - i0 + 1, a = 0, b;
+
+    if (n < 1 || n > SILO_BIO_MAX_TAPS)
+        return AVERROR(EINVAL);
+    for (int k = 0; k < n; k++) {
+        w[k] = ocl_mitchell_w((c - (float)(i0 + k)) * inv_fs);
+        wsum += w[k];
+    }
+    if (!(wsum > 1e-6f))
+        return AVERROR(EINVAL);
+    for (int k = 0; k < n; k++)
+        w[k] /= wsum;
+    b = n;
+    while (a < b - 1 && fabsf(w[a]) < 1e-9f) a++;
+    while (b > a + 1 && fabsf(w[b - 1]) < 1e-9f) b--;
+    t->start = i0 + a;
+    t->n     = b - a;
+    memcpy(t->w, w + a, (size_t)t->n * sizeof(float));
+    return 0;
+}
+
+/* The taps must repeat every `period` outputs with a source advance of `adv`. */
+static int bio_periodic(int in_dim, int out_dim, float shift, int period, int adv)
+{
+    SiloBioTaps a, b;
+    for (int o = 0; o + period < out_dim; o++) {
+        if (bio_taps(in_dim, out_dim, shift, o, &a) < 0 ||
+            bio_taps(in_dim, out_dim, shift, o + period, &b) < 0)
+            return 0;
+        if (b.start != a.start + adv || b.n != a.n)
+            return 0;
+        for (int k = 0; k < a.n; k++)
+            if (fabsf(a.w[k] - b.w[k]) > 2e-6f)
+                return 0;
+    }
+    return 1;
+}
+
+static int bio_floor_div(int a, int b)
+{
+    int q = a / b;
+    return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
+}
+
+/* Vertical pass: R output rows per thread from ceil(span / 8) block reads of 8 rows. */
+static int bio_gen_vpass(AVBPrint *bp, const char *name, int in_dim, int out_dim, float shift,
+                         int R, float code_scale)
+{
+    SiloBioTaps t[8];
+    int base = INT_MAX, top = INT_MIN, nrd;
+    const int adv = (int)((int64_t)in_dim * R / out_dim);
+
+    for (int j = 0; j < R; j++) {
+        if (bio_taps(in_dim, out_dim, shift, j, &t[j]) < 0)
+            return AVERROR(EINVAL);
+        base = FFMIN(base, t[j].start);
+        top  = FFMAX(top, t[j].start + t[j].n);
+    }
+    nrd = (top - base + 7) / 8;
+    if (nrd > 8)
+        return AVERROR(EINVAL);
+
+    av_bprintf(bp,
+        "__attribute__((intel_reqd_sub_group_size(16)))\n"
+        "__kernel void %s(__read_only image2d_t s, __write_only image2d_t d)\n{\n"
+        "    const int xb = ((int)get_global_id(0) - (int)get_sub_group_local_id()) * 2;\n"
+        "    const int g1 = (int)get_global_id(1);\n"
+        "    const int r0 = g1 * %d + (%d);\n", name, adv, base);
+    for (int i = 0; i < nrd; i++)
+        av_bprintf(bp, "    const float8 b%d = convert_float8(intel_sub_group_media_block_read_us8((int2)(xb, r0 + %d), 16, 8, s));\n",
+                   i, 8 * i);
+    for (int j = 0; j < R; j++) {
+        av_bprintf(bp, "    const float o%d = ", j);
+        for (int k = 0; k < t[j].n; k++) {
+            const int e = t[j].start - base + k;
+            av_bprintf(bp, "%s%.9ef * b%d.s%d", k ? " + " : "", (double)(t[j].w[k] * code_scale), e / 8, e % 8);
+        }
+        av_bprintf(bp, ";\n");
+    }
+    if (R == 1) {
+        av_bprintf(bp, "    intel_sub_group_media_block_write_us((int2)(xb, g1), 16, 1, as_ushort(BIO_HALF(o0)), d);\n}\n\n");
+    } else {
+        av_bprintf(bp, "    intel_sub_group_media_block_write_us%d((int2)(xb, g1 * %d), 16, %d, (ushort%d)(", R, R, R, R);
+        for (int j = 0; j < R; j++)
+            av_bprintf(bp, "%sas_ushort(BIO_HALF(o%d))", j ? ", " : "", j);
+        av_bprintf(bp, "), d);\n}\n\n");
+    }
+    return 0;
+}
+
+static const char silo_bio_prelude[] =
+    "#pragma OPENCL EXTENSION cl_intel_media_block_io : enable\n"
+    "#pragma OPENCL EXTENSION cl_intel_subgroups : enable\n"
+    "#pragma OPENCL EXTENSION cl_khr_fp16 : enable\n"
+    "#ifndef BIO_HALF\n#define BIO_HALF(x) convert_half_rtz(x)\n#endif\n"
+    "__constant sampler_t bio_lin = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;\n"
+    "__constant sampler_t bio_nn  = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_NEAREST;\n"
+    "/* packed luma texel = 4 samples; outside the row the edge sample is replicated */\n"
+    "static inline float4 bio_ld4(__read_only image2d_t im, int t, int y, int tmax) {\n"
+    "    float4 v = read_imagef(im, bio_nn, (int2)(clamp(t, 0, tmax), y));\n"
+    "    v = (t < 0) ? v.xxxx : v;\n"
+    "    return (t > tmax) ? v.wwww : v;\n"
+    "}\n"
+    "/* packed chroma texel = (U, V, U, V) of two pixels */\n"
+    "static inline float4 bio_ld4c(__read_only image2d_t im, int t, int y, int tmax) {\n"
+    "    float4 v = read_imagef(im, bio_nn, (int2)(clamp(t, 0, tmax), y));\n"
+    "    v = (t < 0) ? v.xyxy : v;\n"
+    "    return (t > tmax) ? v.zwzw : v;\n"
+    "}\n\n";
+
+/* 4:4:4 -> 4:2:0 with the same 8-tap vertical and 7-tap horizontal Mitchell as the generic kernel.
+ * Layout of the tone-mapped chroma planes: column = group of 4 pixels, row = 4 * line + pixel in group. */
+static const char silo_bio_c420[] =
+    "__attribute__((intel_reqd_sub_group_size(16)))\n"
+    "__kernel void silo_bio_c420_v(__read_only image2d_t tmu, __read_only image2d_t tmv,\n"
+    "                              __write_only image2d_t tvu, __write_only image2d_t tvv, int lmax)\n{\n"
+    "    const int xb = ((int)get_global_id(0) - (int)get_sub_group_local_id()) * 2;\n"
+    "    const int cy = get_global_id(1);\n"
+    "    const float w0 = 901.0f / 2304.0f, w1 = 295.0f / 2304.0f, w2 = -27.0f / 2304.0f, w3 = -17.0f / 2304.0f;\n"
+    "#define BIO_RD8(IM, R) convert_float8(as_half8(intel_sub_group_media_block_read_us8((int2)(xb, 4 * (2 * cy - 3) + (R)), 16, 8, IM)))\n"
+    "#define BIO_LN(IM, L) convert_float4(as_half4(intel_sub_group_media_block_read_us4((int2)(xb, 4 * clamp(L, 0, lmax)), 16, 4, IM)))\n"
+    "#define BIO_C420V(IN, OUT) { \\\n"
+    "    float4 o; \\\n"
+    "    if (cy >= 2 && 2 * cy + 4 <= lmax) { \\\n"
+    "        const float8 a = BIO_RD8(IN, 0), b = BIO_RD8(IN, 8), c = BIO_RD8(IN, 16), d = BIO_RD8(IN, 24); \\\n"
+    "        o = w3 * (a.lo + d.hi) + w2 * (a.hi + d.lo) + w1 * (b.lo + c.hi) + w0 * (b.hi + c.lo); \\\n"
+    "    } else { \\\n"
+    "        const int l = 2 * cy; \\\n"
+    "        o = w3 * (BIO_LN(IN, l - 3) + BIO_LN(IN, l + 4)) + w2 * (BIO_LN(IN, l - 2) + BIO_LN(IN, l + 3)) \\\n"
+    "          + w1 * (BIO_LN(IN, l - 1) + BIO_LN(IN, l + 2)) + w0 * (BIO_LN(IN, l) + BIO_LN(IN, l + 1)); \\\n"
+    "    } \\\n"
+    "    intel_sub_group_media_block_write_us4((int2)(xb, cy * 4), 16, 4, (ushort4)(as_ushort((half)o.x), as_ushort((half)o.y), as_ushort((half)o.z), as_ushort((half)o.w)), OUT); }\n"
+    "    BIO_C420V(tmu, tvu) BIO_C420V(tmv, tvv)\n"
+    "}\n"
+    "static inline float2 bio_c420h(__read_only image2d_t tv, int xb, int cy, int g, int gmax) {\n"
+    "    const float w0 = 128.0f / 288.0f, w1 = 77.0f / 288.0f, w2 = 8.0f / 288.0f, w3 = -5.0f / 288.0f;\n"
+    "    float4 a = convert_float4(as_half4(intel_sub_group_media_block_read_us4((int2)(xb - 2, cy * 4), 8, 4, tv)));\n"
+    "    const float4 b = convert_float4(as_half4(intel_sub_group_media_block_read_us4((int2)(xb, cy * 4), 8, 4, tv)));\n"
+    "    float4 c = convert_float4(as_half4(intel_sub_group_media_block_read_us4((int2)(xb + 2, cy * 4), 8, 4, tv)));\n"
+    "    a = (g == 0) ? b.xxxx : a;\n"
+    "    c = (g == gmax) ? b.wwww : c;\n"
+    "    const float e = w3 * (a.y + b.w) + w2 * (a.z + b.z) + w1 * (a.w + b.y) + w0 * b.x;\n"
+    "    const float o = w3 * (a.w + c.y) + w2 * (b.x + c.x) + w1 * (b.y + b.w) + w0 * b.z;\n"
+    "    return (float2)(e, o);\n"
+    "}\n"
+    "__attribute__((intel_reqd_sub_group_size(8)))\n"
+    "__kernel void silo_bio_c420_h(__read_only image2d_t tvu, __read_only image2d_t tvv, __write_only image2d_t duv, int gmax)\n{\n"
+    "    const int g = get_global_id(0), cy = get_global_id(1);\n"
+    "    const int g0 = g - (int)get_sub_group_local_id();\n"
+    "    const float2 u = clamp(bio_c420h(tvu, g0 * 2, cy, g, gmax), 0.0f, 1.0f);\n"
+    "    const float2 v = clamp(bio_c420h(tvv, g0 * 2, cy, g, gmax), 0.0f, 1.0f);\n"
+    "    const uint p = (uint)convert_uchar_sat_rte(u.x * 255.0f) | ((uint)convert_uchar_sat_rte(v.x * 255.0f) << 8)\n"
+    "                 | ((uint)convert_uchar_sat_rte(u.y * 255.0f) << 16) | ((uint)convert_uchar_sat_rte(v.y * 255.0f) << 24);\n"
+    "    intel_sub_group_media_block_write_ui((int2)(g0 * 4, cy), 8, 1, p, duv);\n"
+    "}\n";
+
+/* Horizontal pass + 3D LUT: lane = SILO_BIO_G adjacent output pixels. */
+static int bio_gen_final(AVBPrint *bp, int in_w, int in_cw, int out_w, float shift_x)
+{
+    SiloBioTaps ly[SILO_BIO_G], lc[SILO_BIO_G];
+    const int adv_l = (int)((int64_t)in_w  * SILO_BIO_G / out_w);   /* luma samples per lane */
+    const int adv_c = (int)((int64_t)in_cw * SILO_BIO_G / out_w);   /* chroma pixels per lane */
+    int lmin = INT_MAX, lmax = INT_MIN, cmin = INT_MAX, cmax = INT_MIN;
+    int lbase, ln, cbase, cn;
+
+    for (int j = 0; j < SILO_BIO_G; j++) {
+        if (bio_taps(in_w, out_w, 0.0f, j, &ly[j]) < 0 || bio_taps(in_cw, out_w, shift_x, j, &lc[j]) < 0)
+            return AVERROR(EINVAL);
+        lmin = FFMIN(lmin, ly[j].start); lmax = FFMAX(lmax, ly[j].start + ly[j].n - 1);
+        cmin = FFMIN(cmin, lc[j].start); cmax = FFMAX(cmax, lc[j].start + lc[j].n - 1);
+    }
+    lbase = bio_floor_div(lmin, 4); ln = bio_floor_div(lmax, 4) - lbase + 1;
+    cbase = bio_floor_div(cmin, 2); cn = bio_floor_div(cmax, 2) - cbase + 1;
+    if (ln > 12 || cn > 12)
+        return AVERROR(EINVAL);
+
+    av_bprintf(bp,
+        "__attribute__((intel_reqd_sub_group_size(8)))\n"
+        "__kernel void silo_bio_final(__read_only image2d_t iy, __read_only image2d_t iuv, __read_only image3d_t lut,\n"
+        "                             __write_only image2d_t dy, __write_only image2d_t tmu, __write_only image2d_t tmv,\n"
+        "                             float4 ts, float4 to)\n{\n"
+        "    const int g = get_global_id(0), oy = get_global_id(1);\n"
+        "    const int g0 = g - (int)get_sub_group_local_id();\n");
+    for (int i = 0; i < ln; i++)
+        av_bprintf(bp, "    const float4 l%d = bio_ld4(iy, g * %d + (%d), oy, %d);\n", i, adv_l / 4, lbase + i, in_w / 4 - 1);
+    for (int j = 0; j < SILO_BIO_G; j++) {
+        av_bprintf(bp, "    const float y%d = ", j);
+        for (int k = 0; k < ly[j].n; k++) {
+            const int e = ly[j].start - 4 * lbase + k;
+            av_bprintf(bp, "%s%.9ef * l%d.s%d", k ? " + " : "", (double)ly[j].w[k], e / 4, e % 4);
+        }
+        av_bprintf(bp, ";\n");
+    }
+    for (int i = 0; i < cn; i++)
+        av_bprintf(bp, "    const float4 c%d = bio_ld4c(iuv, g * %d + (%d), oy, %d);\n", i, adv_c / 2, cbase + i, in_cw / 2 - 1);
+    for (int j = 0; j < SILO_BIO_G; j++) {
+        av_bprintf(bp, "    const float2 uv%d = ", j);
+        for (int k = 0; k < lc[j].n; k++) {
+            const int e = lc[j].start - 2 * cbase + k;
+            av_bprintf(bp, "%s%.9ef * c%d.%s", k ? " + " : "", (double)lc[j].w[k], e / 2, (e % 2) ? "zw" : "xy");
+        }
+        av_bprintf(bp, ";\n");
+    }
+    for (int j = 0; j < SILO_BIO_G; j++)
+        av_bprintf(bp, "    const float4 o%d = read_imagef(lut, bio_lin, (float4)(fma(uv%d.x, ts.y, to.y), fma(uv%d.y, ts.z, to.z), fma(y%d, ts.x, to.x), 0.0f));\n",
+                   j, j, j, j);
+    av_bprintf(bp, "    const uint yy = ");
+    for (int j = 0; j < SILO_BIO_G; j++)
+        av_bprintf(bp, "%s((uint)convert_uchar_sat_rte(clamp(o%d.x, 0.0f, 1.0f) * 255.0f) << %d)", j ? " | " : "", j, 8 * j);
+    av_bprintf(bp, ";\n    intel_sub_group_media_block_write_ui((int2)(g0 * 4, oy), 8, 1, yy, dy);\n");
+    for (int p = 0; p < 2; p++) {
+        av_bprintf(bp, "    intel_sub_group_media_block_write_us4((int2)(g0 * 2, oy * 4), 8, 4, (ushort4)(");
+        for (int j = 0; j < SILO_BIO_G; j++)
+            av_bprintf(bp, "%sas_ushort(BIO_HALF(o%d.%c))", j ? ", " : "", j, p ? 'z' : 'y');
+        av_bprintf(bp, "), %s);\n", p ? "tmv" : "tmu");
+    }
+    av_bprintf(bp, "}\n\n");
+    return 0;
+}
+
+static void bio_free(AVFilterContext *avctx)
+{
+    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    cl_int cle;
+    CL_RELEASE_KERNEL(ctx->bio.k_vy);     ctx->bio.k_vy = NULL;
+    CL_RELEASE_KERNEL(ctx->bio.k_vuv);    ctx->bio.k_vuv = NULL;
+    CL_RELEASE_KERNEL(ctx->bio.k_final);  ctx->bio.k_final = NULL;
+    CL_RELEASE_KERNEL(ctx->bio.k_c420_v); ctx->bio.k_c420_v = NULL;
+    CL_RELEASE_KERNEL(ctx->bio.k_c420_h); ctx->bio.k_c420_h = NULL;
+    for (int i = 0; i < 6; i++) {
+        CL_RELEASE_MEMORY(ctx->bio.img[i]);
+        ctx->bio.img[i] = NULL;
+    }
+    if (ctx->bio.program) {
+        clReleaseProgram(ctx->bio.program);
+        ctx->bio.program = NULL;
+    }
+    ctx->bio.state = 0;
+}
+
+static int bio_device_ok(SiloTonemapOpenCLContext *ctx)
+{
+    size_t len = 0;
+    char *ext;
+    int ok;
+
+    if (clGetDeviceInfo(ctx->ocf.hwctx->device_id, CL_DEVICE_EXTENSIONS, 0, NULL, &len) != CL_SUCCESS || !len)
+        return 0;
+    ext = av_malloc(len + 1);
+    if (!ext)
+        return 0;
+    ok = clGetDeviceInfo(ctx->ocf.hwctx->device_id, CL_DEVICE_EXTENSIONS, len, ext, NULL) == CL_SUCCESS;
+    ext[len] = 0;
+    ok = ok && strstr(ext, "cl_intel_media_block_io") && strstr(ext, "cl_khr_fp16") &&
+         strstr(ext, "cl_intel_required_subgroup_size") && strstr(ext, "cl_intel_subgroups");
+    av_free(ext);
+    return ok;
+}
+
+/* Builds the kernels and intermediates for this geometry and chroma siting. Sets bio.state to 1 (ready) or -1. */
+static void bio_setup(AVFilterContext *avctx, enum AVChromaLocation loc, float shift_x, float shift_y)
+{
+    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    const int iw = ctx->in_w, ih = ctx->in_h, ow = ctx->out_w, oh = ctx->out_h;
+    const int icw = iw >> 1, ich = ih >> 1;
+    const cl_image_format fmt_rgba16f = { .image_channel_order = CL_RGBA, .image_channel_data_type = CL_HALF_FLOAT };
+    const cl_image_format fmt_r16     = { .image_channel_order = CL_R,    .image_channel_data_type = CL_UNORM_INT16 };
+    const float code_scale = ctx->norm_scale / 65535.0f;
+    AVBPrint bp;
+    const char *src;
+    cl_int cle;
+    int R = 0, err = 0;
+
+    bio_free(avctx);
+    ctx->bio.state = -1;
+    ctx->bio.chroma_loc = loc;
+
+    if (!ctx->opt_block_io || !ctx->use_mitchell_scaled || ctx->balanced || ctx->opt.dither)
+        return;
+    if (ctx->in_planes != 2 || ctx->out_planes != 2 || ctx->in_desc->comp[0].depth <= 8 ||
+        ctx->out_desc->comp[0].depth != 8)
+        return;
+    if ((iw & 15) || (ih & 1) || (ow & 63) || (oh & 1) || iw < 64 || ow < 64)
+        return;
+    if (!bio_device_ok(ctx))
+        return;
+
+    /* rows per thread in the vertical passes */
+    for (int r = 8; r >= 1 && !R; r >>= 1) {
+        if (oh % r || ((int64_t)ih * r) % oh || ((int64_t)ich * r) % oh)
+            continue;
+        if (bio_periodic(ih, oh, 0.0f, r, (int)((int64_t)ih * r / oh)) &&
+            bio_periodic(ich, oh, shift_y, r, (int)((int64_t)ich * r / oh)))
+            R = r;
+    }
+    if (!R)
+        return;
+    /* horizontal: 4 outputs per lane must advance by whole packed texels */
+    if (((int64_t)iw * SILO_BIO_G) % ow || ((int64_t)icw * SILO_BIO_G) % ow ||
+        (((int64_t)iw * SILO_BIO_G / ow) & 3) || (((int64_t)icw * SILO_BIO_G / ow) & 1))
+        return;
+    if (!bio_periodic(iw, ow, 0.0f, SILO_BIO_G, (int)((int64_t)iw * SILO_BIO_G / ow)) ||
+        !bio_periodic(icw, ow, shift_x, SILO_BIO_G, (int)((int64_t)icw * SILO_BIO_G / ow)))
+        return;
+
+    av_bprint_init(&bp, 0, AV_BPRINT_SIZE_UNLIMITED);
+    av_bprintf(&bp, "%s", silo_bio_prelude);
+    /* the chroma plane is U,V interleaved: as 16-bit columns it is in_w wide, same vertical filter per column */
+    err = bio_gen_vpass(&bp, "silo_bio_vy", ih, oh, 0.0f, R, code_scale);
+    if (err >= 0)
+        err = bio_gen_vpass(&bp, "silo_bio_vuv", ich, oh, shift_y, R, code_scale);
+    if (err >= 0)
+        err = bio_gen_final(&bp, iw, icw, ow, shift_x);
+    av_bprintf(&bp, "%s", silo_bio_c420);
+    if (err < 0 || !av_bprint_is_complete(&bp)) {
+        av_bprint_finalize(&bp, NULL);
+        return;
+    }
+
+    src = bp.str;
+    ctx->bio.program = clCreateProgramWithSource(ctx->ocf.hwctx->context, 1, &src, NULL, &cle);
+    if (ctx->bio.program && cle == CL_SUCCESS)
+        cle = clBuildProgram(ctx->bio.program, 1, &ctx->ocf.hwctx->device_id, NULL, NULL, NULL);
+    if (!ctx->bio.program || cle != CL_SUCCESS) {
+        av_log(avctx, AV_LOG_VERBOSE, "Block-IO kernels did not build (%d); using the generic kernels.\n", cle);
+        av_bprint_finalize(&bp, NULL);
+        bio_free(avctx);
+        ctx->bio.state = -1;
+        return;
+    }
+    av_bprint_finalize(&bp, NULL);
+
+#define BIO_KERNEL(field, name) do { \
+        ctx->bio.field = clCreateKernel(ctx->bio.program, name, &cle); \
+        if (!ctx->bio.field || cle != CL_SUCCESS) goto unavailable; \
+    } while (0)
+    BIO_KERNEL(k_vy,     "silo_bio_vy");
+    BIO_KERNEL(k_vuv,    "silo_bio_vuv");
+    BIO_KERNEL(k_final,  "silo_bio_final");
+    BIO_KERNEL(k_c420_v, "silo_bio_c420_v");
+    BIO_KERNEL(k_c420_h, "silo_bio_c420_h");
+#undef BIO_KERNEL
+
+    {
+        /* 0: vertical luma, 1: vertical chroma (4 words per texel); 2,3: tone-mapped U,V; 4,5: after the vertical 4:2:0 pass */
+        const size_t w[6] = { iw / 4, iw / 4, ow / 4, ow / 4, ow / 4, ow / 4 };
+        const size_t h[6] = { oh, oh, (size_t)oh * 4, (size_t)oh * 4, (size_t)(oh / 2) * 4, (size_t)(oh / 2) * 4 };
+        for (int i = 0; i < 6; i++) {
+            cl_image_desc desc = { .image_type = CL_MEM_OBJECT_IMAGE2D, .image_width = w[i], .image_height = h[i] };
+            ctx->bio.img[i] = clCreateImage(ctx->ocf.hwctx->context, CL_MEM_READ_WRITE,
+                                            i < 2 ? &fmt_rgba16f : &fmt_r16, &desc, NULL, &cle);
+            if (!ctx->bio.img[i] || cle != CL_SUCCESS)
+                goto unavailable;
+        }
+    }
+    ctx->bio.rows  = R;
+    ctx->bio.state = 1;
+    av_log(avctx, AV_LOG_VERBOSE, "Using Intel block-IO kernels (%dx%d -> %dx%d, %d rows per thread).\n", iw, ih, ow, oh, R);
+    return;
+
+unavailable:
+    bio_free(avctx);
+    ctx->bio.state = -1;
+}
+
+static int bio_run(AVFilterContext *avctx, AVFrame *input, AVFrame *output, cl_mem lut3d,
+                   cl_float4 tex_scale, cl_float4 tex_offset)
+{
+    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    const int R = ctx->bio.rows;
+    cl_mem src_y = (cl_mem)input->data[0], src_uv = (cl_mem)input->data[1];
+    cl_mem dst_y = (cl_mem)output->data[0], dst_uv = (cl_mem)output->data[1];
+    cl_int gmax = ctx->out_w / 4 - 1;
+    cl_int lmax = ctx->out_h - 1;
+    size_t gw[2], lw[2];
+    cl_int cle;
+    int err = 0, a;
+
+    /* vertical passes: lanes are 16-bit columns of the source planes */
+    lw[0] = 16; lw[1] = 1;
+    gw[0] = (size_t)ctx->in_w; gw[1] = (size_t)(ctx->out_h / R);
+    CL_SET_KERNEL_ARG(ctx->bio.k_vy, 0, cl_mem, &src_y);
+    CL_SET_KERNEL_ARG(ctx->bio.k_vy, 1, cl_mem, &ctx->bio.img[0]);
+    cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_vy, 2, NULL, gw, lw, 0, NULL, NULL);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_vy: %d.\n", cle);
+    CL_SET_KERNEL_ARG(ctx->bio.k_vuv, 0, cl_mem, &src_uv);
+    CL_SET_KERNEL_ARG(ctx->bio.k_vuv, 1, cl_mem, &ctx->bio.img[1]);
+    cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_vuv, 2, NULL, gw, lw, 0, NULL, NULL);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_vuv: %d.\n", cle);
+
+    /* horizontal pass + LUT: lanes are groups of 4 output pixels */
+    lw[0] = 8; lw[1] = 1;
+    gw[0] = (size_t)(ctx->out_w / 4); gw[1] = (size_t)ctx->out_h;
+    a = 0;
+    CL_SET_KERNEL_ARG(ctx->bio.k_final, a++, cl_mem,    &ctx->bio.img[0]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_final, a++, cl_mem,    &ctx->bio.img[1]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_final, a++, cl_mem,    &lut3d);
+    CL_SET_KERNEL_ARG(ctx->bio.k_final, a++, cl_mem,    &dst_y);
+    CL_SET_KERNEL_ARG(ctx->bio.k_final, a++, cl_mem,    &ctx->bio.img[2]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_final, a++, cl_mem,    &ctx->bio.img[3]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_final, a++, cl_float4, &tex_scale);
+    CL_SET_KERNEL_ARG(ctx->bio.k_final, a++, cl_float4, &tex_offset);
+    cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_final, 2, NULL, gw, lw, 0, NULL, NULL);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_final: %d.\n", cle);
+
+    /* 4:2:0 chroma */
+    lw[0] = 16; lw[1] = 1;
+    gw[0] = (size_t)(ctx->out_w / 4); gw[1] = (size_t)(ctx->out_h / 2);
+    a = 0;
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_mem, &ctx->bio.img[2]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_mem, &ctx->bio.img[3]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_mem, &ctx->bio.img[4]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_mem, &ctx->bio.img[5]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_int, &lmax);
+    cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_c420_v, 2, NULL, gw, lw, 0, NULL, NULL);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_c420_v: %d.\n", cle);
+    lw[0] = 8;
+    a = 0;
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_h, a++, cl_mem, &ctx->bio.img[4]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_h, a++, cl_mem, &ctx->bio.img[5]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_h, a++, cl_mem, &dst_uv);
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_h, a++, cl_int, &gmax);
+    cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_c420_h, 2, NULL, gw, lw, 0, NULL, NULL);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_c420_h: %d.\n", cle);
+    return 0;
 fail:
     return err;
 }
@@ -1206,6 +1686,7 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
     SiloColorResolved resolved;
     cl_mem lut3d = NULL;
     cl_float4 tex_scale, tex_offset;
+    int bio_done = 0;
     cl_float2 chroma_delta, tap_delta;
     cl_int out_w_cl, out_h_cl, do_dither_cl;
     size_t global_work[2], local_work[2];
@@ -1404,67 +1885,77 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
             tex_offset.s[2] = resolved.lut_offset[2] * grid_scale + half_texel;
             tex_offset.s[3] = 0.0f;
 
-            /* 4-rows-per-thread Horizontal bilinear-pair Mitchell Y (Tile4-aligned 32x8) */
-            local_work[0] = 32;
-            local_work[1] = 8;
-            idx_arg = 0;
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_mem, &input->data[0]);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_mem, &ctx->horiz_y_img);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_mem, &ctx->hy_spans_buf);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_mem, &ctx->hy_taps_buf);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_int, &in_h_cl);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_int, &out_w_cl);
+            if (!ctx->bio.state || ctx->bio.chroma_loc != input->chroma_location)
+                bio_setup(avctx, input->chroma_location, shift_x_cl, shift_y_cl);
+            if (ctx->bio.state > 0) {
+                err = bio_run(avctx, input, output, lut3d, tex_scale, tex_offset);
+                if (err < 0)
+                    goto fail;
+                bio_done = 1;
+            } else {
+                /* 4-rows-per-thread Horizontal bilinear-pair Mitchell Y (Tile4-aligned 32x8) */
+                local_work[0] = 32;
+                local_work[1] = 8;
+                idx_arg = 0;
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_mem, &input->data[0]);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_mem, &ctx->horiz_y_img);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_mem, &ctx->hy_spans_buf);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_mem, &ctx->hy_taps_buf);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_int, &in_h_cl);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_y, idx_arg++, cl_int, &out_w_cl);
 
-            global_work[0] = FFALIGN((size_t)ctx->out_w, local_work[0]);
-            global_work[1] = FFALIGN((size_t)((ctx->in_h + 3) >> 2), local_work[1]);
-            cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_mitchell_h_y,
-                                         2, NULL, global_work, local_work, 0, NULL, NULL);
-            CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_mitchell_h_y_cl: %d.\n", cle);
+                global_work[0] = FFALIGN((size_t)ctx->out_w, local_work[0]);
+                global_work[1] = FFALIGN((size_t)((ctx->in_h + 3) >> 2), local_work[1]);
+                cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_mitchell_h_y,
+                                             2, NULL, global_work, local_work, 0, NULL, NULL);
+                CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_mitchell_h_y_cl: %d.\n", cle);
 
-            /* 4-rows-per-thread Horizontal bilinear-pair Mitchell UV (Tile4-aligned 32x8) */
-            idx_arg = 0;
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_mem, &input->data[1]);
-            if (ctx->in_planes == 3) {
-                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_mem, &input->data[2]);
+                /* 4-rows-per-thread Horizontal bilinear-pair Mitchell UV (Tile4-aligned 32x8) */
+                idx_arg = 0;
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_mem, &input->data[1]);
+                if (ctx->in_planes == 3) {
+                    CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_mem, &input->data[2]);
+                }
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_mem, &ctx->horiz_uv_img);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_mem, &ctx->huv_spans_buf);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_mem, &ctx->huv_taps_buf);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_int, &in_ch_cl);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_int, &out_w_cl);
+
+                global_work[0] = FFALIGN((size_t)ctx->out_w, local_work[0]);
+                global_work[1] = FFALIGN((size_t)((in_ch_cl + 3) >> 2), local_work[1]);
+                cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_mitchell_h_uv,
+                                             2, NULL, global_work, local_work, 0, NULL, NULL);
+                CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_mitchell_h_uv_cl: %d.\n", cle);
+
+                /* 4-columns-per-thread Vertical bilinear-pair Mitchell + 65^3 3D-LUT */
+                local_work[0] = 16;
+                local_work[1] = 8;
+                idx_arg = 0;
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->horiz_y_img);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->horiz_uv_img);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &output->data[0]);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->tm_uv_img);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->vy_spans_buf);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->vy_taps_buf);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->vuv_spans_buf);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->vuv_taps_buf);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_int,    &out_w_cl);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_int,    &out_h_cl);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_int,    &do_dither_cl);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &lut3d);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_float4, &tex_scale);
+                CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_float4, &tex_offset);
+
+                global_work[0] = FFALIGN((size_t)((ctx->out_w + 3) >> 2), local_work[0]);
+                global_work[1] = FFALIGN((size_t)ctx->out_h, local_work[1]);
+                cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_mitchell_v_tm,
+                                             2, NULL, global_work, local_work, 0, NULL, NULL);
+                CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_mitchell_v_tonemap_444_cl: %d.\n", cle);
             }
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_mem, &ctx->horiz_uv_img);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_mem, &ctx->huv_spans_buf);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_mem, &ctx->huv_taps_buf);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_int, &in_ch_cl);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_h_uv, idx_arg++, cl_int, &out_w_cl);
-
-            global_work[0] = FFALIGN((size_t)ctx->out_w, local_work[0]);
-            global_work[1] = FFALIGN((size_t)((in_ch_cl + 3) >> 2), local_work[1]);
-            cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_mitchell_h_uv,
-                                         2, NULL, global_work, local_work, 0, NULL, NULL);
-            CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_mitchell_h_uv_cl: %d.\n", cle);
-
-            /* 4-columns-per-thread Vertical bilinear-pair Mitchell + 65^3 3D-LUT */
-            local_work[0] = 16;
-            local_work[1] = 8;
-            idx_arg = 0;
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->horiz_y_img);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->horiz_uv_img);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &output->data[0]);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->tm_uv_img);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->vy_spans_buf);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->vy_taps_buf);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->vuv_spans_buf);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &ctx->vuv_taps_buf);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_int,    &out_w_cl);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_int,    &out_h_cl);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_int,    &do_dither_cl);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_mem,    &lut3d);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_float4, &tex_scale);
-            CL_SET_KERNEL_ARG(ctx->kernel_mitchell_v_tm, idx_arg++, cl_float4, &tex_offset);
-
-            global_work[0] = FFALIGN((size_t)((ctx->out_w + 3) >> 2), local_work[0]);
-            global_work[1] = FFALIGN((size_t)ctx->out_h, local_work[1]);
-            cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_mitchell_v_tm,
-                                         2, NULL, global_work, local_work, 0, NULL, NULL);
-            CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_mitchell_v_tonemap_444_cl: %d.\n", cle);
         }
         /* Single-pass 7x8 Mitchell 4:2:0 chroma downsampling via 5x4 bilinear folding */
+        if (!bio_done) {
         idx_arg = 0;
         CL_SET_KERNEL_ARG(ctx->kernel_chroma_420, idx_arg++, cl_mem, &ctx->tm_uv_img);
         CL_SET_KERNEL_ARG(ctx->kernel_chroma_420, idx_arg++, cl_mem, &output->data[1]);
@@ -1484,6 +1975,7 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
         cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_chroma_420,
                                      2, NULL, global_work, local_work, 0, NULL, NULL);
         CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_chroma_420_mitchell_cl: %d.\n", cle);
+        }
 
         output->chroma_location = AVCHROMA_LOC_LEFT;
     } else {
@@ -1632,6 +2124,8 @@ static int silo_tonemap_opencl_query_formats(AVFilterContext *avctx)
 
 static const AVOption silo_tonemap_opencl_options[] = {
     SILO_TONEMAP_COMMON_OPTIONS(SiloTonemapOpenCLContext, opt),
+    { "block_io", "Use the Intel media block-IO kernels for the fused resize when the device supports them",
+      offsetof(SiloTonemapOpenCLContext, opt_block_io), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, SILO_TONEMAP_OPT_FLAGS },
     { "format", "Output pixel format (nv12 or yuv420p)", offsetof(SiloTonemapOpenCLContext, format),
       AV_OPT_TYPE_PIXEL_FMT, { .i64 = AV_PIX_FMT_NV12 }, AV_PIX_FMT_NONE, INT_MAX, SILO_TONEMAP_OPT_FLAGS },
     { NULL }
