@@ -1,20 +1,32 @@
 # Release build image for Silo FFmpeg targeting Debian Trixie (matching silo-server runtime).
-# Produces /opt/silo-ffmpeg/{bin,lib,share} compiled with Clang CUDA-LLVM (GPL-3.0-or-later,
-# redistributable). libplacebo v7.360.1 is statically linked; amd64 also bundles the legacy
+# Produces /opt/silo-ffmpeg/{bin,lib,share} compiled with Clang CUDA-LLVM. The binaries are
+# GPL-3.0-or-later (--enable-gpl --enable-version3); see LICENSE.md. libplacebo v7.360.1 is
+# statically linked; amd64 also bundles the legacy
 # Intel Media SDK runtime (libmfxhw64.so.1.35) for Gen8-Gen11 Intel QSV alongside Debian
 # Trixie's modern Intel VPL runtime (libmfx-gen1.2). All other media codecs dynamically
 # link against Debian Trixie runtime packages (verified in the `runtime-test` stage below).
+# License texts and a SOURCE manifest of the exact upstream commits are installed under
+# /opt/silo-ffmpeg/share/licenses/silo-ffmpeg.
+#
+# JELLYFIN_FFMPEG_TAG and SILO_FFMPEG_VERSION have no defaults: pass them from UPSTREAM.env
+# (scripts/build-linux.sh does) so the version banner and SOURCE manifest match the release.
 FROM debian:trixie AS builder
 
 ARG TARGETARCH=amd64
-ARG JELLYFIN_FFMPEG_TAG=v8.1.3-2
-ARG SILO_FFMPEG_VERSION=8.1.3-silo1
+ARG JELLYFIN_FFMPEG_TAG
+ARG SILO_FFMPEG_VERSION
 ARG FFNVCODEC_TAG=n13.0.19.1
 ARG VULKAN_HEADERS_TAG=v1.4.355
 ARG LIBPLACEBO_TAG=v7.360.1
 ARG INTEL_MSDK_TAG=intel-mediasdk-22.5.4
 
 ENV DEBIAN_FRONTEND=noninteractive
+# Staging area for third-party license texts and source commits, assembled into the
+# release prefix after the build.
+ENV LICENSE_STAGE=/usr/local/share/silo-ffmpeg-licenses
+
+RUN test -n "${JELLYFIN_FFMPEG_TAG}" && test -n "${SILO_FFMPEG_VERSION}" \
+    || { echo "Pass --build-arg JELLYFIN_FFMPEG_TAG and SILO_FFMPEG_VERSION from UPSTREAM.env" >&2; exit 1; }
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     autoconf automake build-essential ca-certificates cmake curl git \
@@ -40,6 +52,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN git clone --depth 1 --branch "${FFNVCODEC_TAG}" \
     https://github.com/FFmpeg/nv-codec-headers.git /tmp/nv-codec-headers \
     && make -C /tmp/nv-codec-headers PREFIX=/usr/local install \
+    && mkdir -p "${LICENSE_STAGE}" \
+    && for h in /tmp/nv-codec-headers/include/ffnvcodec/*.h; do \
+         printf '%s:\n' "$(basename "$h")"; awk '{print} /\*\//{exit}' "$h"; echo; \
+       done > "${LICENSE_STAGE}/nv-codec-headers.LICENSE" \
+    && printf 'nv-codec-headers  https://github.com/FFmpeg/nv-codec-headers  %s  %s\n' \
+         "${FFNVCODEC_TAG}" "$(git -C /tmp/nv-codec-headers rev-parse HEAD)" >> "${LICENSE_STAGE}/SOURCE.parts" \
     && rm -rf /tmp/nv-codec-headers
 
 # Vulkan-Headers >= 1.3.277 (installs /usr/local/share/vulkan/registry/vk.xml)
@@ -52,6 +70,10 @@ RUN git clone --depth 1 --branch "${VULKAN_HEADERS_TAG}" \
        -DVULKAN_HEADERS_ENABLE_TESTS=NO \
        -DVULKAN_HEADERS_ENABLE_INSTALL=YES \
     && cmake --install /tmp/Vulkan-Headers/build \
+    && mkdir -p "${LICENSE_STAGE}/Vulkan-Headers" \
+    && cp /tmp/Vulkan-Headers/LICENSE.md /tmp/Vulkan-Headers/LICENSES/* "${LICENSE_STAGE}/Vulkan-Headers/" \
+    && printf 'Vulkan-Headers  https://github.com/KhronosGroup/Vulkan-Headers  %s  %s\n' \
+         "${VULKAN_HEADERS_TAG}" "$(git -C /tmp/Vulkan-Headers rev-parse HEAD)" >> "${LICENSE_STAGE}/SOURCE.parts" \
     && rm -rf /tmp/Vulkan-Headers
 
 # Legacy Intel Media SDK runtime (libmfxhw64.so.1.35) on amd64 for Gen8-Gen11 Intel QSV
@@ -69,6 +91,10 @@ RUN if [ "${TARGETARCH}" = "amd64" ]; then \
         -DCMAKE_CXX_FLAGS="-Wno-error"; \
       ninja -C /tmp/msdk/build install; \
       strip --strip-unneeded /opt/silo-ffmpeg/lib/libmfxhw64.so.* /opt/silo-ffmpeg/lib/mfx/*.so; \
+      mkdir -p "${LICENSE_STAGE}/intel-media-sdk"; \
+      cp /tmp/msdk/LICENSE /tmp/msdk/NOTICE "${LICENSE_STAGE}/intel-media-sdk/"; \
+      printf 'Intel Media SDK  https://github.com/Intel-Media-SDK/MediaSDK  %s  %s  (amd64 only)\n' \
+        "${INTEL_MSDK_TAG}" "$(git -C /tmp/msdk rev-parse HEAD)" >> "${LICENSE_STAGE}/SOURCE.parts"; \
       rm -rf /tmp/msdk /opt/silo-ffmpeg/lib/pkgconfig/libmfxhw64.pc; \
     fi
 
@@ -102,6 +128,12 @@ RUN set -eux; \
     SHADERC_LIBS="$(pkg-config --libs shaderc)"; \
     sed -i "s|^Libs: .*|& ${SHADERC_LIBS} -lvulkan -lstdc++ -lm -lpthread -ldl|" /usr/local/lib/pkgconfig/libplacebo.pc; \
     PKG_CONFIG_PATH=/usr/local/lib/pkgconfig pkg-config --modversion --cflags --libs libplacebo; \
+    mkdir -p "${LICENSE_STAGE}/libplacebo" "${LICENSE_STAGE}/fast_float"; \
+    cp /tmp/libplacebo/LICENSE "${LICENSE_STAGE}/libplacebo/"; \
+    cp /tmp/libplacebo/3rdparty/fast_float/LICENSE-* "${LICENSE_STAGE}/fast_float/"; \
+    printf 'libplacebo  https://code.videolan.org/videolan/libplacebo  %s  %s\n' \
+        "${LIBPLACEBO_TAG}" "$(git -C /tmp/libplacebo rev-parse HEAD)" >> "${LICENSE_STAGE}/SOURCE.parts"; \
+    git -C /tmp/libplacebo submodule status --recursive | sed 's/^/  libplacebo submodule: /' >> "${LICENSE_STAGE}/SOURCE.parts"; \
     rm -rf /tmp/libplacebo
 
 # Fetch jellyfin-ffmpeg base and apply upstream Debian patches
@@ -109,17 +141,22 @@ WORKDIR /build
 RUN git clone --depth 1 --branch "${JELLYFIN_FFMPEG_TAG}" \
     https://github.com/jellyfin/jellyfin-ffmpeg.git /build/ffmpeg \
     && cd /build/ffmpeg \
+    && printf 'jellyfin-ffmpeg  https://github.com/jellyfin/jellyfin-ffmpeg  %s  %s\n' \
+         "${JELLYFIN_FFMPEG_TAG}" "$(git rev-parse HEAD)" >> "${LICENSE_STAGE}/SOURCE.parts" \
     && QUILT_PATCHES=debian/patches quilt push -a
 
 # Apply Silo filter overlay
 COPY src/ /build/silo-overlay/src/
 COPY tests/ /build/silo-overlay/tests/
 COPY scripts/apply-overlay.sh /build/silo-overlay/scripts/apply-overlay.sh
+COPY LICENSE.md NOTICE COPYING.GPLv3 COPYING.LGPLv2.1 /build/silo-overlay/
 RUN chmod +x /build/silo-overlay/scripts/apply-overlay.sh \
     && /build/silo-overlay/scripts/apply-overlay.sh /build/ffmpeg
 
 # Configure, compile, run FFmpeg-linked unit tests, and assemble clean runtime prefix
 WORKDIR /build/ffmpeg
+# Declared here so a new commit only invalidates this last build step.
+ARG SILO_FFMPEG_COMMIT=
 RUN set -eux; \
     EXTRA_ARCH_FLAGS=""; \
     if [ "${TARGETARCH}" = "amd64" ]; then \
@@ -161,7 +198,28 @@ RUN set -eux; \
          mkdir -p /opt/silo-ffmpeg-dist/lib /opt/silo-ffmpeg-dist/share; \
          cp -a /opt/silo-ffmpeg/lib/libmfxhw64.so* /opt/silo-ffmpeg/lib/mfx /opt/silo-ffmpeg-dist/lib/; \
          cp -a /opt/silo-ffmpeg/share/mfx /opt/silo-ffmpeg-dist/share/; \
-       fi
+       fi \
+    && LIC=/opt/silo-ffmpeg-dist/share/licenses/silo-ffmpeg \
+    && mkdir -p "$LIC" \
+    && cp /build/silo-overlay/LICENSE.md /build/silo-overlay/NOTICE \
+          /build/silo-overlay/COPYING.GPLv3 /build/silo-overlay/COPYING.LGPLv2.1 "$LIC/" \
+    && cp /build/ffmpeg/LICENSE.md "$LIC/FFmpeg-LICENSE.md" \
+    && cp /build/ffmpeg/debian/copyright "$LIC/jellyfin-ffmpeg.copyright" \
+    && cp -a "${LICENSE_STAGE}/." "$LIC/" \
+    && rm "$LIC/SOURCE.parts" \
+    && { \
+         echo "silo-ffmpeg ${SILO_FFMPEG_VERSION} (linux-${TARGETARCH}) was built from these sources."; \
+         echo "The release binaries are GPL-3.0-or-later; see LICENSE.md and NOTICE."; \
+         echo; \
+         echo "Component  Repository  Tag  Commit"; \
+         printf 'silo-ffmpeg  https://github.com/Silo-Server/silo-ffmpeg  v%s  %s\n' \
+           "${SILO_FFMPEG_VERSION}" "${SILO_FFMPEG_COMMIT:-not recorded}"; \
+         cat "${LICENSE_STAGE}/SOURCE.parts"; \
+         echo; \
+         echo "jellyfin-ffmpeg's debian/patches series is applied with quilt before the Silo overlay"; \
+         echo "(scripts/apply-overlay.sh). Debian Trixie packages in the build image:"; \
+         dpkg-query -W -f='  ${Package} ${Version}\n' | sort; \
+       } > "$LIC/SOURCE"
 
 # Verify clean Debian Trixie runtime dependencies, filter registration, and execution
 FROM debian:trixie-slim AS runtime-test
@@ -184,8 +242,15 @@ COPY --from=builder /opt/silo-ffmpeg-dist /opt/silo-ffmpeg
 RUN set -eux; \
     ! ldd /opt/silo-ffmpeg/bin/ffmpeg | grep -q "not found"; \
     ! ldd /opt/silo-ffmpeg/bin/ffprobe | grep -q "not found"; \
+    for f in LICENSE.md NOTICE COPYING.GPLv3 COPYING.LGPLv2.1 FFmpeg-LICENSE.md jellyfin-ffmpeg.copyright \
+             SOURCE nv-codec-headers.LICENSE Vulkan-Headers/LICENSE.md libplacebo/LICENSE fast_float/LICENSE-MIT; do \
+        test -s "/opt/silo-ffmpeg/share/licenses/silo-ffmpeg/$f"; \
+    done; \
+    grep -q '^jellyfin-ffmpeg ' /opt/silo-ffmpeg/share/licenses/silo-ffmpeg/SOURCE; \
+    grep -q '^libplacebo ' /opt/silo-ffmpeg/share/licenses/silo-ffmpeg/SOURCE; \
     if [ "${TARGETARCH}" = "amd64" ]; then \
         ! ldd /opt/silo-ffmpeg/lib/libmfxhw64.so.1.35 | grep -q "not found"; \
+        test -s /opt/silo-ffmpeg/share/licenses/silo-ffmpeg/intel-media-sdk/LICENSE; \
     fi; \
     FILTERS="$(/opt/silo-ffmpeg/bin/ffmpeg -hide_banner -filters)"; \
     for f in silo_tonemap silo_tonemap_cuda silo_tonemap_opencl silo_subtitles_cuda \

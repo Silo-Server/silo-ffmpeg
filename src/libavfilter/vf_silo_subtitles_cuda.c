@@ -11,6 +11,13 @@
  *   - In-place compositing when AVFrame is writable; async CoW otherwise.
  *
  * Copyright (c) 2026 Silo Contributors
+ *
+ * Portions adapted from FFmpeg libavfilter/vf_subtitles.c:
+ *   Copyright (c) 2011 Baptiste Coudurier
+ *   Copyright (c) 2011 Stefano Sabatini
+ *   Copyright (c) 2012 Clément Bœsch
+ * Modified for silo-ffmpeg in 2026.
+ *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 

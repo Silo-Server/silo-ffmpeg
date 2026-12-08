@@ -12,6 +12,20 @@
  *      tone mapping (e.g. 4K P010 -> 720p NV12 in a single Metal dispatch).
  *
  * Copyright (c) 2026 Silo Contributors
+ *
+ * Portions adapted from libplacebo v7.351 (src/tone_mapping.c,
+ * src/gamut_mapping.c, src/colorspace.c),
+ * https://code.videolan.org/videolan/libplacebo, which carries this notice:
+ *
+ *   This file is part of libplacebo.
+ *
+ *   libplacebo is free software; you can redistribute it and/or
+ *   modify it under the terms of the GNU Lesser General Public
+ *   License as published by the Free Software Foundation; either
+ *   version 2.1 of the License, or (at your option) any later version.
+ *
+ * Modified for silo-ffmpeg in 2026.
+ *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
