@@ -60,7 +60,10 @@ docker build --file docker/Dockerfile.release-trixie --target runtime-test \
   --build-arg JELLYFIN_FFMPEG_TAG="$JELLYFIN_FFMPEG_TAG" \
   --build-arg SILO_FFMPEG_VERSION="$SILO_FFMPEG_VERSION" .
 
-# macOS (Apple Silicon arm64 + Metal, requires Xcode + Homebrew deps)
+# macOS Apple Silicon (arm64 + Metal; requires Xcode or the Command Line Tools and the
+# Homebrew formulas `./scripts/build-macos.sh --print-brew-deps` lists). Produces a
+# self-contained tarball that bundles those libraries and runs without Homebrew.
+brew install $(./scripts/build-macos.sh --print-brew-deps)
 ./scripts/build-macos.sh
 ```
 

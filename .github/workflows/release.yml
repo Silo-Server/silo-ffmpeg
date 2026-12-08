@@ -51,9 +51,29 @@ jobs:
           name: dist-linux-${{ matrix.arch }}
           path: dist/*
 
+  build-macos:
+    name: Build macOS arm64 (self-contained tarball)
+    runs-on: macos-15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      SILO_FFMPEG_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Homebrew build dependencies
+        run: brew install $(./scripts/build-macos.sh --print-brew-deps)
+      - name: Build, bundle and verify the macOS tarball
+        run: |
+          OUT_DIR="$PWD/dist" ./scripts/build-macos.sh "$RUNNER_TEMP/build-macos"
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-arm64
+          path: dist/*
+
   publish-release:
     name: Publish GitHub Release
-    needs: build-linux
+    needs: [build-linux, build-macos]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -73,11 +93,11 @@ jobs:
           (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
           source UPSTREAM.env
-          NOTES="Prebuilt Debian Trixie Linux amd64/arm64 binaries for Silo FFmpeg (${TAG}).
+          NOTES="Prebuilt Silo FFmpeg (${TAG}) for Debian Trixie Linux amd64/arm64 and macOS Apple Silicon. The macOS tarball bundles the Homebrew libraries it uses, so it needs no Homebrew; its share/licenses/silo-ffmpeg/SOURCE file lists them and the lowest macOS version it runs on.
 
           The binaries are licensed under GPL-3.0-or-later; the silo-ffmpeg source files are LGPL-2.1-or-later. See [LICENSE.md](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/LICENSE.md) and [NOTICE](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/NOTICE).
 
-          Corresponding source: this repository at commit ${GITHUB_SHA}, built on jellyfin-ffmpeg ${JELLYFIN_FFMPEG_TAG} by [docker/Dockerfile.release-trixie](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/docker/Dockerfile.release-trixie). Each tarball's share/licenses/silo-ffmpeg/SOURCE file lists the exact commit of every upstream component, and that directory holds their license texts."
+          Corresponding source: this repository at commit ${GITHUB_SHA}, built on jellyfin-ffmpeg ${JELLYFIN_FFMPEG_TAG} by [docker/Dockerfile.release-trixie](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/docker/Dockerfile.release-trixie) and [scripts/build-macos.sh](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/scripts/build-macos.sh). Each tarball's share/licenses/silo-ffmpeg/SOURCE file lists the exact commit of every upstream component, and that directory holds their license texts."
           # --target pins the tag to the commit these tarballs were built from.
           gh release create "$TAG" dist/* \
             --target "$GITHUB_SHA" \
