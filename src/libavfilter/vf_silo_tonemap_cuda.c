@@ -1085,7 +1085,6 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
         int is_u8res = slot->is_u8res;
 
         if (s->use_mitchell_scaled) {
-            const int silo_dev_skip = getenv("SILO_CU_SKIP") ? atoi(getenv("SILO_CU_SKIP")) : 0; /* DEV ONLY */
             int iw = s->in_w, ih = s->in_h, ow = s->out_w, oh = s->out_h;
             int in_cw = (iw + 1) >> 1, in_ch = (ih + 1) >> 1;
             int out_cw = (ow + 1) >> 1, out_ch = (oh + 1) >> 1;
@@ -1122,7 +1121,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                     &iw, &ih, &in_fid, &inv_max,
                     &chroma_shift_x, &chroma_shift_y, &d_params, &gamut_tex
                 };
-                if (!(silo_dev_skip & 1)) ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_dovi_linearize_4k,
+                ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_dovi_linearize_4k,
                                                   DIV_UP(iw, 32), DIV_UP(ih, 8), 1,
                                                   32, 8, 1,
                                                   0, s->hwctx->stream, lin_args, NULL));
@@ -1133,7 +1132,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                     &d_hr, &d_hg, &d_hb,
                     &iw, &ih, &ow
                 };
-                if (!(silo_dev_skip & 2)) ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_h_rgb,
+                ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_h_rgb,
                                                   DIV_UP(ow, 32), DIV_UP(ih, 8), 1,
                                                   32, 8, 1,
                                                   0, s->hwctx->stream, hrgb_args, NULL));
@@ -1144,7 +1143,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                     &dst_y, &dst_y_stride, &s->d_tm_uv,
                     &ih, &ow, &oh, &dither, &d_params, &gamut_tex
                 };
-                if (!(silo_dev_skip & 4)) ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_v_tonemap_rgb,
+                ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_v_tonemap_rgb,
                                                   DIV_UP(ow, 32), DIV_UP(oh, 8), 1,
                                                   32, 8, 1,
                                                   0, s->hwctx->stream, vrgb_args, NULL));
@@ -1154,7 +1153,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                     &src_y, &src_y_stride, &s->d_horiz_y,
                     &iw, &ih, &ow, &in_fid, &inv_max
                 };
-                if (!(silo_dev_skip & 8)) ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_h_y,
+                ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_h_y,
                                                   DIV_UP(ow, 32), DIV_UP(ih, 8), 1,
                                                   32, 8, 1,
                                                   0, s->hwctx->stream, hy_args, NULL));
@@ -1164,7 +1163,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                     &src_u, &src_v, &src_u_stride, &src_v_stride, &s->d_horiz_uv,
                     &in_cw, &in_ch, &ow, &in_fid, &inv_max, &chroma_shift_x
                 };
-                if (!(silo_dev_skip & 16)) ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_h_uv,
+                ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_h_uv,
                                                   DIV_UP(ow, 32), DIV_UP(in_ch, 8), 1,
                                                   32, 8, 1,
                                                   0, s->hwctx->stream, huv_args, NULL));
@@ -1175,7 +1174,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                     &dst_y, &dst_y_stride, &s->d_tm_uv,
                     &ih, &in_ch, &ow, &oh, &dither, &chroma_shift_y, &d_params, &gamut_tex
                 };
-                if (!(silo_dev_skip & 32)) ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_v_tonemap_444,
+                ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_v_tonemap_444,
                                                   DIV_UP(ow, 32), DIV_UP(oh, 8), 1,
                                                   32, 8, 1,
                                                   0, s->hwctx->stream, vtm_args, NULL));
@@ -1187,7 +1186,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                 &s->d_tm_uv, &s->d_horiz_uv,
                 &ow, &oh, &out_cw
             };
-            if (!(silo_dev_skip & 64)) ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_chroma_h_mitchell_420,
+            ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_chroma_h_mitchell_420,
                                               DIV_UP(out_cw, 32), DIV_UP(oh, 8), 1,
                                               32, 8, 1,
                                               0, s->hwctx->stream, ch_args, NULL));
@@ -1198,7 +1197,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                 &dst_u_stride, &dst_v_stride,
                 &out_cw, &oh, &out_ch, &out_fid, &dither
             };
-            if (!(silo_dev_skip & 128)) ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_chroma_v_mitchell_420,
+            ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_chroma_v_mitchell_420,
                                               DIV_UP(out_cw, 32), DIV_UP(out_ch, 8), 1,
                                               32, 8, 1,
                                               0, s->hwctx->stream, cv_args, NULL));
