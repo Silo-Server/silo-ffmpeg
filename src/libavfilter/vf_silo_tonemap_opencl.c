@@ -77,6 +77,7 @@ typedef struct SiloTonemapOpenCLContext {
     int out_w, out_h;
     int is_scaled;
     int use_mitchell_scaled;
+    int balanced;   /* quality=balanced: triangle resize tables, every source kind resized before the 3D LUT */
     int lut_size;
     float norm_scale;
 
@@ -452,7 +453,8 @@ static int build_bilinear_table_cl(AVFilterContext *avctx,
     const float scale  = (float)in_dim / (float)out_dim;
     const float fs     = fmaxf(scale, 1.0f);
     const float inv_fs = 1.0f / fs;
-    const float rad    = 2.0f * fs;
+    const int triangle = ctx->balanced;
+    const float rad    = (triangle ? 1.0f : 2.0f) * fs;
     const int max_raw  = (int)ceilf(2.0f * rad) + 4;
     cl_int2   *spans   = NULL;
     cl_float2 *taps    = NULL;
@@ -480,7 +482,8 @@ static int build_bilinear_table_cl(AVFilterContext *avctx,
         float wsum = 0.0f;
 
         for (int ix = i0; ix <= i1; ix++) {
-            float w = ocl_mitchell_w((c - (float)ix) * inv_fs);
+            float wx = (c - (float)ix) * inv_fs;
+            float w = triangle ? fmaxf(1.0f - fabsf(wx), 0.0f) : ocl_mitchell_w(wx);
             int sx = av_clip(ix, 0, in_dim - 1);
             wsum += w;
             if (m > 0 && raw_idx[m - 1] == sx) {
@@ -912,6 +915,7 @@ static int silo_tonemap_opencl_config_output(AVFilterLink *outlink)
     }
     ctx->is_scaled = (ctx->out_w != ctx->in_w || ctx->out_h != ctx->in_h);
     ctx->use_mitchell_scaled = (ctx->is_scaled && ctx->opt.quality != SILO_QUALITY_FAST);
+    ctx->balanced = (ctx->use_mitchell_scaled && ctx->opt.quality == SILO_QUALITY_BALANCED);
     ctx->last_desc_valid = 0;
 
     if (ctx->initialised)
@@ -1285,7 +1289,7 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
         const float grid_scale = (n_f - 1.0f) / n_f;
         const float half_texel = 0.5f / n_f;
 
-        if (resolved.src_is_dovi_ipt) {
+        if (resolved.src_is_dovi_ipt && !ctx->balanced) {
             cl_mem dovi_pq_lut3d = NULL;
             int dv_n = 0;
             cl_float4 dv_tex_scale, dv_tex_offset;
@@ -1460,7 +1464,6 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
                                          2, NULL, global_work, local_work, 0, NULL, NULL);
             CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_mitchell_v_tonemap_444_cl: %d.\n", cle);
         }
-
         /* Single-pass 7x8 Mitchell 4:2:0 chroma downsampling via 5x4 bilinear folding */
         idx_arg = 0;
         CL_SET_KERNEL_ARG(ctx->kernel_chroma_420, idx_arg++, cl_mem, &ctx->tm_uv_img);
