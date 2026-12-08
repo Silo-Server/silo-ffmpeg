@@ -3619,8 +3619,6 @@ static SILO_TARGET_AVX2 void mitchell_vrows_avx2(const int16_t *const *restrict 
 #endif
 
 #if defined(SILO_HAVE_NEON_SIMD)
-/* All callers pass samples of at most 14 significant bits, so two rows can be summed in 16 bits
- * when the tap weights are mirror-symmetric (integer-centred phases such as 3:1 and 2:1). */
 static inline int16x8_t mitchell_trunc_half_neon(int16x8_t r)
 {
     int16x8_t low = vandq_s16(vreinterpretq_s16_u16(vcgtq_s16(r, vdupq_n_s16(2047))), vdupq_n_s16(1));
@@ -3630,8 +3628,12 @@ static inline int16x8_t mitchell_trunc_half_neon(int16x8_t r)
     return vbicq_s16(r, low);
 }
 
+/* Mirror-symmetric tap weights (integer-centred phases such as 3:1 and 2:1) let two rows share one
+ * multiply. pair16 says the sum of any two input samples fits in int16 (source samples of at most
+ * 12 bits, Q12 intermediates); without it the pair sums are widened to 32 bits first, because Q14
+ * samples reach 16384 and beyond. */
 static void mitchell_vrows_neon(const int16_t *const *restrict rows, const int16_t *restrict w, int n,
-                                int width, int shift, int lo, int hi, int16_t *restrict dst, int trunc)
+                                int width, int shift, int lo, int hi, int16_t *restrict dst, int trunc, int pair16)
 {
     const int32x4_t v_rnd = vdupq_n_s32(trunc ? 0 : (1 << (shift - 1)));
     const int32x4_t v_nsh = vdupq_n_s32(-shift);
@@ -3646,7 +3648,31 @@ static void mitchell_vrows_neon(const int16_t *const *restrict rows, const int16
     }
 
     int x = 0;
-    if (sym) {
+    if (sym && !pair16) {
+        const int h = n >> 1;
+        for (; x + 16 <= width; x += 16) {
+            int32x4_t a0 = v_rnd, a1 = v_rnd, a2 = v_rnd, a3 = v_rnd;
+            for (int k = 0; k < h; k++) {
+                const int32x4_t wk = vdupq_n_s32(w[k]);
+                const int16x8_t p0 = vld1q_s16(rows[k] + x),     q0 = vld1q_s16(rows[n - 1 - k] + x);
+                const int16x8_t p1 = vld1q_s16(rows[k] + x + 8), q1 = vld1q_s16(rows[n - 1 - k] + x + 8);
+                a0 = vmlaq_s32(a0, vaddl_s16(vget_low_s16(p0), vget_low_s16(q0)), wk);
+                a1 = vmlaq_s32(a1, vaddl_high_s16(p0, q0), wk);
+                a2 = vmlaq_s32(a2, vaddl_s16(vget_low_s16(p1), vget_low_s16(q1)), wk);
+                a3 = vmlaq_s32(a3, vaddl_high_s16(p1, q1), wk);
+            }
+            int16x8_t r0 = vcombine_s16(vqmovn_s32(vshlq_s32(a0, v_nsh)), vqmovn_s32(vshlq_s32(a1, v_nsh)));
+            int16x8_t r1 = vcombine_s16(vqmovn_s32(vshlq_s32(a2, v_nsh)), vqmovn_s32(vshlq_s32(a3, v_nsh)));
+            r0 = vminq_s16(vmaxq_s16(r0, v_lo), v_hi);
+            r1 = vminq_s16(vmaxq_s16(r1, v_lo), v_hi);
+            if (trunc) {
+                r0 = mitchell_trunc_half_neon(r0);
+                r1 = mitchell_trunc_half_neon(r1);
+            }
+            vst1q_s16(dst + x,     r0);
+            vst1q_s16(dst + x + 8, r1);
+        }
+    } else if (sym) {
         const int h = n >> 1;
         for (; x + 16 <= width; x += 16) {
             int32x4_t a0 = v_rnd, a1 = v_rnd, a2 = v_rnd, a3 = v_rnd;
@@ -3720,7 +3746,7 @@ static inline void mitchell_vplane_row(enum SiloSimdBackend simd, const SiloMitc
     }
 #elif defined(SILO_HAVE_NEON_SIMD)
     if (simd == SILO_SIMD_NEON) {
-        mitchell_vrows_neon(rows, w, n, width, shift, lo, hi, dst, trunc);
+        mitchell_vrows_neon(rows, w, n, width, shift, lo, hi, dst, trunc, 1);
         return;
     }
 #endif
@@ -3862,7 +3888,7 @@ static inline void mitchell_vrows_dispatch(enum SiloSimdBackend simd,
     }
 #elif defined(SILO_HAVE_NEON_SIMD)
     if (simd == SILO_SIMD_NEON) {
-        mitchell_vrows_neon(rows, w, n, width, shift, lo, hi, dst, 0);
+        mitchell_vrows_neon(rows, w, n, width, shift, lo, hi, dst, 0, 0);
         return;
     }
 #endif
