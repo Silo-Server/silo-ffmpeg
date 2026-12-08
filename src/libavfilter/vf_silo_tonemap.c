@@ -54,11 +54,19 @@
 #define SILO_PROF 1
 #ifdef SILO_PROF
 #include <stdatomic.h>
+#if defined(__x86_64__)
 #include <x86intrin.h>
+#define PROF_NOW() ((int64_t)__rdtsc())
+#define PROF_HZ 4.3e9
+#else
+#include <time.h>
+#define PROF_NOW() ((int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
+#define PROF_HZ 1e9
+#endif
 static _Atomic int64_t silo_prof_tsc[20];
 static _Atomic int64_t silo_prof_frames;
-#define PROF_T0 int64_t _pl[20] = { 0 }; int64_t _pt = (int64_t)__rdtsc()
-#define PROF_ADD(i) do { int64_t _n = (int64_t)__rdtsc(); _pl[i] += _n - _pt; _pt = _n; } while (0)
+#define PROF_T0 int64_t _pl[20] = { 0 }; int64_t _pt = PROF_NOW()
+#define PROF_ADD(i) do { int64_t _n = PROF_NOW(); _pl[i] += _n - _pt; _pt = _n; } while (0)
 #define PROF_FLUSH do { for (int _i = 0; _i < 20; _i++) if (_pl[_i]) atomic_fetch_add(&silo_prof_tsc[_i], _pl[_i]); } while (0)
 #else
 #define PROF_T0
@@ -3067,7 +3075,7 @@ static inline void mitchell_h_edge_scalar(const SiloMitchell1D *restrict p,
         int32_t acc = h_round;
         for (int k = 0; k < cnt; k++)
             acc += (int32_t)src[idx[k]] * (int32_t)w[k];
-        dst[o] = (int16_t)(acc >> h_shift);
+        dst[o] = (int16_t)av_clip_int16(acc >> h_shift);
     }
 }
 
@@ -3644,20 +3652,24 @@ static SILO_TARGET_AVX512 void mitchell_h_blocks_avx512(const SiloMitchell1D *re
 }
 #endif
 
+/* max_q12 < 0 leaves the result as signed 16-bit (saturated); otherwise it is clamped to [0, max_q12]. */
 static inline void mitchell_h_row_clamped(enum SiloSimdBackend simd, const SiloMitchell1D *restrict p,
                                           const int16_t *restrict src, int16_t *restrict dst,
                                           int shift, int round, int max_q12)
 {
 #if defined(SILO_HAVE_X86_SIMD)
     if (simd == SILO_SIMD_AVX512 && p->blk_n > 0) {
-        mitchell_h_range_clamped_scalar(p, src, dst, 0, p->blk_o[0], shift, round, 0, max_q12);
-        mitchell_h_blocks_avx512(p, src, dst, shift, round, 0, max_q12);
-        mitchell_h_range_clamped_scalar(p, src, dst, p->blk_end, p->out_len, shift, round, 0, max_q12);
+        const int lo = (max_q12 < 0) ? -32768 : 0;
+        const int hi = (max_q12 < 0) ?  32767 : max_q12;
+        mitchell_h_range_clamped_scalar(p, src, dst, 0, p->blk_o[0], shift, round, lo, hi);
+        mitchell_h_blocks_avx512(p, src, dst, shift, round, lo, hi);
+        mitchell_h_range_clamped_scalar(p, src, dst, p->blk_end, p->out_len, shift, round, lo, hi);
         return;
     }
 #endif
     mitchell_h_row_dispatch(simd, p, src, dst, shift, round);
-    clamp_q12_row(simd, dst, p->out_len, max_q12);
+    if (max_q12 >= 0)
+        clamp_q12_row(simd, dst, p->out_len, max_q12);
 }
 
 /* ---- SIMD 4:4:4 Tetrahedral 3D LUT row evaluation (Q12 -> dst_y u8 + tm_u/tm_v Q7) ---- */
@@ -4879,9 +4891,146 @@ static int mitchell_pass3b_chroma_v_slice(AVFilterContext *ctx, void *arg, int j
     return 0;
 }
 
+/* ---- 2x chroma upsampling of one plane row for the Dolby Vision reshaping pass ----
+ * c[i] is the vertically interpolated chroma sample: mode 0 = s0[i], 1 = (s0[i] + s1[i] + 1) >> 1,
+ * 2 = (3 * s0[i] + s1[i] + 2) >> 2. Output: dst[2i] = c[i], dst[2i + 1] = (c[i] + c[i + 1] + 1) >> 1,
+ * with the last sample replicated. */
+
+static inline unsigned upsample_c_scalar(const uint16_t *restrict s0, const uint16_t *restrict s1, int i, int mode)
+{
+    if (mode == 0)
+        return s0[i];
+    if (mode == 1)
+        return (unsigned)(s0[i] + s1[i] + 1) >> 1;
+    return (3u * s0[i] + s1[i] + 2u) >> 2;
+}
+
+#if defined(SILO_HAVE_X86_SIMD)
+static SILO_TARGET_AVX512 int upsample_chroma_row_avx512(const uint16_t *restrict s0, const uint16_t *restrict s1,
+                                                        int mode, int in_cw, uint16_t *restrict dst)
+{
+    const __m512i two = _mm512_set1_epi16(2);
+    const __m512i ia  = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+    const __m512i ib  = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+    int cx = 0;
+    for (; cx + 33 <= in_cw; cx += 32) {
+        __m512i a0 = _mm512_loadu_si512((const void *)(s0 + cx));
+        __m512i a1 = _mm512_loadu_si512((const void *)(s0 + cx + 1));
+        __m512i c0, c1;
+        if (mode == 0) {
+            c0 = a0;
+            c1 = a1;
+        } else {
+            __m512i b0 = _mm512_loadu_si512((const void *)(s1 + cx));
+            __m512i b1 = _mm512_loadu_si512((const void *)(s1 + cx + 1));
+            if (mode == 1) {
+                c0 = _mm512_avg_epu16(a0, b0);
+                c1 = _mm512_avg_epu16(a1, b1);
+            } else {
+                c0 = _mm512_srli_epi16(_mm512_add_epi16(_mm512_add_epi16(_mm512_add_epi16(a0, _mm512_slli_epi16(a0, 1)), b0), two), 2);
+                c1 = _mm512_srli_epi16(_mm512_add_epi16(_mm512_add_epi16(_mm512_add_epi16(a1, _mm512_slli_epi16(a1, 1)), b1), two), 2);
+            }
+        }
+        const __m512i av = _mm512_avg_epu16(c0, c1);
+        const __m512i lo = _mm512_unpacklo_epi16(c0, av);
+        const __m512i hi = _mm512_unpackhi_epi16(c0, av);
+        _mm512_storeu_si512((void *)(dst + 2 * cx),      _mm512_permutex2var_epi64(lo, ia, hi));
+        _mm512_storeu_si512((void *)(dst + 2 * cx + 32), _mm512_permutex2var_epi64(lo, ib, hi));
+    }
+    return cx;
+}
+
+static SILO_TARGET_AVX2 int upsample_chroma_row_avx2(const uint16_t *restrict s0, const uint16_t *restrict s1,
+                                                    int mode, int in_cw, uint16_t *restrict dst)
+{
+    const __m256i two = _mm256_set1_epi16(2);
+    int cx = 0;
+    for (; cx + 17 <= in_cw; cx += 16) {
+        __m256i a0 = _mm256_loadu_si256((const __m256i *)(s0 + cx));
+        __m256i a1 = _mm256_loadu_si256((const __m256i *)(s0 + cx + 1));
+        __m256i c0, c1;
+        if (mode == 0) {
+            c0 = a0;
+            c1 = a1;
+        } else {
+            __m256i b0 = _mm256_loadu_si256((const __m256i *)(s1 + cx));
+            __m256i b1 = _mm256_loadu_si256((const __m256i *)(s1 + cx + 1));
+            if (mode == 1) {
+                c0 = _mm256_avg_epu16(a0, b0);
+                c1 = _mm256_avg_epu16(a1, b1);
+            } else {
+                c0 = _mm256_srli_epi16(_mm256_add_epi16(_mm256_add_epi16(_mm256_add_epi16(a0, _mm256_slli_epi16(a0, 1)), b0), two), 2);
+                c1 = _mm256_srli_epi16(_mm256_add_epi16(_mm256_add_epi16(_mm256_add_epi16(a1, _mm256_slli_epi16(a1, 1)), b1), two), 2);
+            }
+        }
+        const __m256i av = _mm256_avg_epu16(c0, c1);
+        const __m256i lo = _mm256_unpacklo_epi16(c0, av);
+        const __m256i hi = _mm256_unpackhi_epi16(c0, av);
+        _mm256_storeu_si256((__m256i *)(dst + 2 * cx),      _mm256_permute2x128_si256(lo, hi, 0x20));
+        _mm256_storeu_si256((__m256i *)(dst + 2 * cx + 16), _mm256_permute2x128_si256(lo, hi, 0x31));
+    }
+    return cx;
+}
+#endif
+
+#if defined(SILO_HAVE_NEON_SIMD)
+static int upsample_chroma_row_neon(const uint16_t *restrict s0, const uint16_t *restrict s1,
+                                    int mode, int in_cw, uint16_t *restrict dst)
+{
+    int cx = 0;
+    for (; cx + 9 <= in_cw; cx += 8) {
+        uint16x8_t a0 = vld1q_u16(s0 + cx), a1 = vld1q_u16(s0 + cx + 1);
+        uint16x8_t c0, c1;
+        if (mode == 0) {
+            c0 = a0;
+            c1 = a1;
+        } else {
+            uint16x8_t b0 = vld1q_u16(s1 + cx), b1 = vld1q_u16(s1 + cx + 1);
+            if (mode == 1) {
+                c0 = vrhaddq_u16(a0, b0);
+                c1 = vrhaddq_u16(a1, b1);
+            } else {
+                c0 = vrshrq_n_u16(vaddq_u16(vaddq_u16(a0, vshlq_n_u16(a0, 1)), b0), 2);
+                c1 = vrshrq_n_u16(vaddq_u16(vaddq_u16(a1, vshlq_n_u16(a1, 1)), b1), 2);
+            }
+        }
+        uint16x8x2_t o;
+        o.val[0] = c0;
+        o.val[1] = vrhaddq_u16(c0, c1);
+        vst2q_u16(dst + 2 * cx, o);
+    }
+    return cx;
+}
+#endif
+
+static inline void upsample_chroma_plane_row(enum SiloSimdBackend simd,
+                                             const uint16_t *restrict s0, const uint16_t *restrict s1,
+                                             int mode, int in_cw, int in_w, uint16_t *restrict dst)
+{
+    int cx = 0;
+#if defined(SILO_HAVE_X86_SIMD)
+    if (simd == SILO_SIMD_AVX512)
+        cx = upsample_chroma_row_avx512(s0, s1, mode, in_cw, dst);
+    else if (simd == SILO_SIMD_AVX2)
+        cx = upsample_chroma_row_avx2(s0, s1, mode, in_cw, dst);
+#elif defined(SILO_HAVE_NEON_SIMD)
+    if (simd == SILO_SIMD_NEON)
+        cx = upsample_chroma_row_neon(s0, s1, mode, in_cw, dst);
+#endif
+    unsigned prev = upsample_c_scalar(s0, s1, cx, mode);
+    for (; cx < in_cw - 1; cx++) {
+        unsigned next = upsample_c_scalar(s0, s1, cx + 1, mode);
+        dst[cx * 2 + 0] = (uint16_t)prev;
+        dst[cx * 2 + 1] = (uint16_t)((prev + next + 1) >> 1);
+        prev = next;
+    }
+    dst[in_w - 2] = dst[in_w - 1] = (uint16_t)prev;
+}
+
 /* ---- Fast L1-resident SIMD CPU Dolby Vision P5 PQ-domain Mitchell scaling ---- */
 
-static inline void upsample_chroma_row_fast(const AVFrame *in, enum AVPixelFormat fmt,
+static inline void upsample_chroma_row_fast(enum SiloSimdBackend simd,
+                                            const AVFrame *in, enum AVPixelFormat fmt,
                                             enum AVChromaLocation loc,
                                             int in_w, int in_cw, int in_ch, int y,
                                             float shift_x, float shift_y,
@@ -4889,65 +5038,26 @@ static inline void upsample_chroma_row_fast(const AVFrame *in, enum AVPixelForma
 {
     int is_left_or_tl = (loc == AVCHROMA_LOC_LEFT || loc == AVCHROMA_LOC_UNSPECIFIED ||
                          loc == AVCHROMA_LOC_TOPLEFT);
-    if (is_left_or_tl && (in_w & 1) == 0 && in_cw == (in_w >> 1) &&
+    if (is_left_or_tl && (in_w & 1) == 0 && in_cw == (in_w >> 1) && in_cw >= 2 &&
         (fmt == AV_PIX_FMT_YUV420P10LE || fmt == AV_PIX_FMT_YUV420P12LE)) {
         int cy = y >> 1;
         int is_odd_y = y & 1;
+        int cy_n, mode;
         if (loc == AVCHROMA_LOC_TOPLEFT) {
-            if (!is_odd_y) {
-                const uint16_t *su = (const uint16_t *)(in->data[1] + (size_t)cy * (size_t)in->linesize[1]);
-                const uint16_t *sv = (const uint16_t *)(in->data[2] + (size_t)cy * (size_t)in->linesize[2]);
-                for (int cx = 0; cx < in_cw - 1; cx++) {
-                    uint16_t u0 = su[cx], u1 = su[cx + 1];
-                    uint16_t v0 = sv[cx], v1 = sv[cx + 1];
-                    dst_u[cx * 2 + 0] = u0;
-                    dst_u[cx * 2 + 1] = (uint16_t)((u0 + u1 + 1) >> 1);
-                    dst_v[cx * 2 + 0] = v0;
-                    dst_v[cx * 2 + 1] = (uint16_t)((v0 + v1 + 1) >> 1);
-                }
-                dst_u[in_w - 2] = dst_u[in_w - 1] = su[in_cw - 1];
-                dst_v[in_w - 2] = dst_v[in_w - 1] = sv[in_cw - 1];
-            } else {
-                int cy1 = (cy + 1 < in_ch) ? (cy + 1) : cy;
-                const uint16_t *su0 = (const uint16_t *)(in->data[1] + (size_t)cy  * (size_t)in->linesize[1]);
-                const uint16_t *su1 = (const uint16_t *)(in->data[1] + (size_t)cy1 * (size_t)in->linesize[1]);
-                const uint16_t *sv0 = (const uint16_t *)(in->data[2] + (size_t)cy  * (size_t)in->linesize[2]);
-                const uint16_t *sv1 = (const uint16_t *)(in->data[2] + (size_t)cy1 * (size_t)in->linesize[2]);
-                uint16_t u_prev = (uint16_t)((su0[0] + su1[0] + 1) >> 1);
-                uint16_t v_prev = (uint16_t)((sv0[0] + sv1[0] + 1) >> 1);
-                for (int cx = 0; cx < in_cw - 1; cx++) {
-                    uint16_t u_next = (uint16_t)((su0[cx + 1] + su1[cx + 1] + 1) >> 1);
-                    uint16_t v_next = (uint16_t)((sv0[cx + 1] + sv1[cx + 1] + 1) >> 1);
-                    dst_u[cx * 2 + 0] = u_prev;
-                    dst_u[cx * 2 + 1] = (uint16_t)((u_prev + u_next + 1) >> 1);
-                    dst_v[cx * 2 + 0] = v_prev;
-                    dst_v[cx * 2 + 1] = (uint16_t)((v_prev + v_next + 1) >> 1);
-                    u_prev = u_next; v_prev = v_next;
-                }
-                dst_u[in_w - 2] = dst_u[in_w - 1] = u_prev;
-                dst_v[in_w - 2] = dst_v[in_w - 1] = v_prev;
-            }
+            /* even rows are co-sited; odd rows sit halfway to the next chroma row */
+            mode = is_odd_y ? 1 : 0;
+            cy_n = (cy + 1 < in_ch) ? (cy + 1) : cy;
         } else {
             /* AVCHROMA_LOC_LEFT: vertical 3/4 current + 1/4 neighbor */
-            int cy_n = is_odd_y ? ((cy + 1 < in_ch) ? (cy + 1) : cy) : ((cy > 0) ? (cy - 1) : 0);
-            const uint16_t *su0 = (const uint16_t *)(in->data[1] + (size_t)cy   * (size_t)in->linesize[1]);
-            const uint16_t *su1 = (const uint16_t *)(in->data[1] + (size_t)cy_n * (size_t)in->linesize[1]);
-            const uint16_t *sv0 = (const uint16_t *)(in->data[2] + (size_t)cy   * (size_t)in->linesize[2]);
-            const uint16_t *sv1 = (const uint16_t *)(in->data[2] + (size_t)cy_n * (size_t)in->linesize[2]);
-            uint16_t u_prev = (uint16_t)((3u * su0[0] + su1[0] + 2u) >> 2);
-            uint16_t v_prev = (uint16_t)((3u * sv0[0] + sv1[0] + 2u) >> 2);
-            for (int cx = 0; cx < in_cw - 1; cx++) {
-                uint16_t u_next = (uint16_t)((3u * su0[cx + 1] + su1[cx + 1] + 2u) >> 2);
-                uint16_t v_next = (uint16_t)((3u * sv0[cx + 1] + sv1[cx + 1] + 2u) >> 2);
-                dst_u[cx * 2 + 0] = u_prev;
-                dst_u[cx * 2 + 1] = (uint16_t)((u_prev + u_next + 1) >> 1);
-                dst_v[cx * 2 + 0] = v_prev;
-                dst_v[cx * 2 + 1] = (uint16_t)((v_prev + v_next + 1) >> 1);
-                u_prev = u_next; v_prev = v_next;
-            }
-            dst_u[in_w - 2] = dst_u[in_w - 1] = u_prev;
-            dst_v[in_w - 2] = dst_v[in_w - 1] = v_prev;
+            mode = 2;
+            cy_n = is_odd_y ? ((cy + 1 < in_ch) ? (cy + 1) : cy) : ((cy > 0) ? (cy - 1) : 0);
         }
+        const uint16_t *su0 = (const uint16_t *)(in->data[1] + (size_t)cy   * (size_t)in->linesize[1]);
+        const uint16_t *su1 = (const uint16_t *)(in->data[1] + (size_t)cy_n * (size_t)in->linesize[1]);
+        const uint16_t *sv0 = (const uint16_t *)(in->data[2] + (size_t)cy   * (size_t)in->linesize[2]);
+        const uint16_t *sv1 = (const uint16_t *)(in->data[2] + (size_t)cy_n * (size_t)in->linesize[2]);
+        upsample_chroma_plane_row(simd, su0, su1, mode, in_cw, in_w, dst_u);
+        upsample_chroma_plane_row(simd, sv0, sv1, mode, in_cw, in_w, dst_v);
         return;
     }
 
@@ -5018,7 +5128,7 @@ static int mitchell_dovi_pass1_lut_h_slice(AVFilterContext *ctx, void *arg, int 
             for (int x = 0; x < in_w; x++)
                 y_tmp[x] = (uint16_t)read_y_sample(src_y_bytes, x, t->in_fmt);
         }
-        upsample_chroma_row_fast(in, t->in_fmt, t->chroma_loc,
+        upsample_chroma_row_fast(s->simd, in, t->in_fmt, t->chroma_loc,
                                  in_w, in_cw, in_ch, y,
                                  t->chroma_shift_x, t->chroma_shift_y,
                                  u_row, v_row);
@@ -5027,9 +5137,9 @@ static int mitchell_dovi_pass1_lut_h_slice(AVFilterContext *ctx, void *arg, int 
         PROF_ADD(12);
         eval_444_q12_row_dispatch(s->simd, &rp, y_row, u_row, v_row, r_row, g_row, b_row, in_w);
         PROF_ADD(15);
-        mitchell_h_row_dispatch(s->simd, s->m_hy, r_row, s->m_horiz_y  + (size_t)y * (size_t)out_w, 14, 8192);
-        mitchell_h_row_dispatch(s->simd, s->m_hy, g_row, s->m_dovi_h_g + (size_t)y * (size_t)out_w, 14, 8192);
-        mitchell_h_row_dispatch(s->simd, s->m_hy, b_row, s->m_dovi_h_b + (size_t)y * (size_t)out_w, 14, 8192);
+        mitchell_h_row_clamped(s->simd, s->m_hy, r_row, s->m_horiz_y  + (size_t)y * (size_t)out_w, 14, 8192, -1);
+        mitchell_h_row_clamped(s->simd, s->m_hy, g_row, s->m_dovi_h_g + (size_t)y * (size_t)out_w, 14, 8192, -1);
+        mitchell_h_row_clamped(s->simd, s->m_hy, b_row, s->m_dovi_h_b + (size_t)y * (size_t)out_w, 14, 8192, -1);
         PROF_ADD(16);
     }
     PROF_FLUSH;
@@ -5070,9 +5180,16 @@ static int mitchell_dovi_pass2_v_tm_slice(AVFilterContext *ctx, void *arg, int j
 
     PROF_T0;
     for (int oy = oy0; oy < oy1; oy++) {
-        mitchell_v_row_dispatch(s->simd, s->m_vy, s->m_horiz_y,  out_w, oy, 4095, rq);
-        mitchell_v_row_dispatch(s->simd, s->m_vy, s->m_dovi_h_g, out_w, oy, 4095, gq);
-        mitchell_v_row_dispatch(s->simd, s->m_vy, s->m_dovi_h_b, out_w, oy, 4095, bq);
+        if (s->m_vy->max_taps <= SILO_MITCHELL_MAX_VTAPS) {
+            const ptrdiff_t hstride = (ptrdiff_t)out_w * (ptrdiff_t)sizeof(int16_t);
+            mitchell_vplane_row(s->simd, s->m_vy, (const uint8_t *)s->m_horiz_y,  hstride, out_w, oy, 14, 0, 4095, (int16_t *)rq);
+            mitchell_vplane_row(s->simd, s->m_vy, (const uint8_t *)s->m_dovi_h_g, hstride, out_w, oy, 14, 0, 4095, (int16_t *)gq);
+            mitchell_vplane_row(s->simd, s->m_vy, (const uint8_t *)s->m_dovi_h_b, hstride, out_w, oy, 14, 0, 4095, (int16_t *)bq);
+        } else {
+            mitchell_v_row_dispatch(s->simd, s->m_vy, s->m_horiz_y,  out_w, oy, 4095, rq);
+            mitchell_v_row_dispatch(s->simd, s->m_vy, s->m_dovi_h_g, out_w, oy, 4095, gq);
+            mitchell_v_row_dispatch(s->simd, s->m_vy, s->m_dovi_h_b, out_w, oy, 4095, bq);
+        }
         PROF_ADD(17);
 
         eval_444_row_dispatch(s->simd, &rp_tm, rq, gq, bq,
@@ -5420,7 +5537,7 @@ static av_cold void uninit(AVFilterContext *ctx)
             static const char *nm[20] = { "", "p1 Y-H (cpu)", "p1 UV-H (cpu)", "p2 V-Y (cpu)", "p2 V-UV (cpu)", "p2 eval444 (cpu)",
                 "p2 chromaH (cpu)", "p3 chromaV (cpu)", "p1 wall", "p2 wall", "p3 wall", "frame wall", "dv p1 chroma upsample (cpu)", "dv p1 wall", "dv p2 wall",
                 "dv p1 lut444 4K (cpu)", "dv p1 H (cpu)", "dv p2 V (cpu)", "dv p2 eval (cpu)", "dv p2 chromaH (cpu)" };
-            const double hz = getenv("SILO_TSC_HZ") ? atof(getenv("SILO_TSC_HZ")) : 4.3e9;
+            const double hz = getenv("SILO_TSC_HZ") ? atof(getenv("SILO_TSC_HZ")) : PROF_HZ;
             for (int i = 0; i < 20; i++) {
                 int64_t v = atomic_load(&silo_prof_tsc[i]);
                 if (v)
