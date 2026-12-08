@@ -140,6 +140,7 @@ typedef struct SiloTonemapContext {
     int out_w, out_h;
     int scaled;
     int use_mitchell_scaled;
+    int balanced;   /* quality=balanced: triangle resize, every source kind resized before the 3D LUT */
 
     /* Precomputed separable Mitchell-Netravali 1D tap tables */
     struct SiloMitchell1D *m_hy;
@@ -894,7 +895,7 @@ static int get_or_build_lut(AVFilterContext *ctx, const SiloFrameColorDesc *desc
     int ny, nc;
     resolve_lut_dims(&s->opt, s->use_mitchell_scaled, desc, &ny, &nc);
 
-    const int want_dovi_pq_in = (s->use_mitchell_scaled && desc->dovi.active && desc->dovi.profile == 5);
+    const int want_dovi_pq_in = (s->use_mitchell_scaled && !s->balanced && desc->dovi.active && desc->dovi.profile == 5);
 
     for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++) {
         SiloLutCacheEntry *e = &s->cache[i];
@@ -933,7 +934,7 @@ static int get_or_build_lut(AVFilterContext *ctx, const SiloFrameColorDesc *desc
         silo_color_rehash(&resolved);
     }
 
-    int is_dovi_pq_rgb_in = (s->use_mitchell_scaled && resolved.src_is_dovi_ipt);
+    int is_dovi_pq_rgb_in = (s->use_mitchell_scaled && !s->balanced && resolved.src_is_dovi_ipt);
 
     for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++) {
         SiloLutCacheEntry *e = &s->cache[i];
@@ -2636,7 +2637,8 @@ static void mitchell_1d_free(SiloMitchell1D **pp)
     av_freep(pp);
 }
 
-static SiloMitchell1D *mitchell_1d_create(int in_len, int out_len, float shift)
+/* triangle != 0 builds the anti-aliased bilinear (triangle, radius 1) filter of quality=balanced. */
+static SiloMitchell1D *mitchell_1d_create(int in_len, int out_len, float shift, int triangle)
 {
     SiloMitchell1D *p = av_mallocz(sizeof(*p));
     if (!p)
@@ -2649,7 +2651,7 @@ static SiloMitchell1D *mitchell_1d_create(int in_len, int out_len, float shift)
     float scale  = (float)in_len / (float)out_len;
     float fs     = fmaxf(scale, 1.0f);
     float inv_fs = 1.0f / fs;
-    float rad    = 2.0f * fs;
+    float rad    = (triangle ? 1.0f : 2.0f) * fs;
 
     int raw_max = 1;
     for (int o = 0; o < out_len; o++) {
@@ -2696,7 +2698,8 @@ static SiloMitchell1D *mitchell_1d_create(int in_len, int out_len, float shift)
 
         double wsum = 0.0;
         for (int k = 0; k < cnt; k++) {
-            float w = silo_mitchell_weight((c - (float)(x0 + k)) * inv_fs);
+            float wx = (c - (float)(x0 + k)) * inv_fs;
+            float w = triangle ? FFMAX(1.0f - fabsf(wx), 0.0f) : silo_mitchell_weight(wx);
             wf[k] = w;
             wsum += (double)w;
             idx[k] = av_clip(x0 + k, 0, in_len - 1);
@@ -2903,8 +2906,8 @@ static int ensure_mitchell_chroma_plans(SiloTonemapContext *s, enum AVChromaLoca
     int in_ch = (s->in_h + 1) >> 1;
     mitchell_1d_free(&s->m_hc);
     mitchell_1d_free(&s->m_vc);
-    s->m_hc = mitchell_1d_create(in_cw, s->out_w, sx);
-    s->m_vc = mitchell_1d_create(in_ch, s->out_h, sy);
+    s->m_hc = mitchell_1d_create(in_cw, s->out_w, sx, s->balanced);
+    s->m_vc = mitchell_1d_create(in_ch, s->out_h, sy, s->balanced);
     if (!s->m_hc || !s->m_vc) {
         mitchell_1d_free(&s->m_hc);
         mitchell_1d_free(&s->m_vc);
@@ -5899,6 +5902,7 @@ static int config_props(AVFilterLink *outlink)
     }
     s->scaled = (s->out_w != s->in_w || s->out_h != s->in_h);
     s->use_mitchell_scaled = (s->scaled && s->opt.quality != SILO_QUALITY_FAST);
+    s->balanced = (s->use_mitchell_scaled && s->opt.quality == SILO_QUALITY_BALANCED);
 
     outlink->w = s->out_w;
     outlink->h = s->out_h;
@@ -5923,8 +5927,8 @@ static int config_props(AVFilterLink *outlink)
 
         int out_cw = s->out_w >> 1;
 
-        s->m_hy = mitchell_1d_create(s->in_w, s->out_w, 0.0f);
-        s->m_vy = mitchell_1d_create(s->in_h, s->out_h, 0.0f);
+        s->m_hy = mitchell_1d_create(s->in_w, s->out_w, 0.0f, s->balanced);
+        s->m_vy = mitchell_1d_create(s->in_h, s->out_h, 0.0f, s->balanced);
         if (!s->m_hy || !s->m_vy) {
             free_mitchell_state(s);
             return AVERROR(ENOMEM);
@@ -6040,7 +6044,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
         int nj_cap = FFMIN(nb_threads, s->max_threads);
         if (nj_cap < 1) nj_cap = 1;
 
-        if (lut->resolved.src_is_dovi_ipt) {
+        if (lut->resolved.src_is_dovi_ipt && !s->balanced) {
             ret = ensure_cpu_gamut_lut(ctx, &lut->resolved);
             if (ret < 0) {
                 av_frame_free(&in);

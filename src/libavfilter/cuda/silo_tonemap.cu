@@ -2076,8 +2076,8 @@ extern "C" __global__ void silo_tab_h_uv_8(
     }
 }
 
-#define SILO_DEF_TAB_V_TM(TP)                                                                  \
-extern "C" __global__ void silo_tab_v_tonemap_444_##TP(                                        \
+#define SILO_DEF_TAB_V_TM(NAME, TP, EVAL_LUT)                                                               \
+extern "C" __global__ void NAME(                                                            \
     const float * __restrict__ src_hy,                                                         \
     const float2 * __restrict__ src_huv,                                                       \
     unsigned char * __restrict__ dst_y, int dst_y_stride,                                      \
@@ -2085,7 +2085,9 @@ extern "C" __global__ void silo_tab_v_tonemap_444_##TP(                         
     const float * __restrict__ tab_y, const float * __restrict__ tab_c,                        \
     int in_h, int in_ch, int out_w, int out_h, int enable_dither,                              \
     const SiloColorResolved * __restrict__ params,                                             \
-    cudaTextureObject_t gamut_tex)                                                             \
+    cudaTextureObject_t gamut_tex,                                                             \
+    cudaTextureObject_t lut_tex,                                                               \
+    float lsy, float loy, float lsu, float lou, float lsv, float lov)                          \
 {                                                                                              \
     int ox = blockIdx.x * blockDim.x + threadIdx.x;                                            \
     int oy = blockIdx.y * blockDim.y + threadIdx.y;                                            \
@@ -2109,12 +2111,21 @@ extern "C" __global__ void silo_tab_v_tonemap_444_##TP(                         
         cr_val = silo_fmaf(tc[1 + k], c.y, cr_val);                                            \
     }                                                                                          \
     float out_y, out_cb, out_cr;                                                               \
-    dev_eval_ycbcr(params, gamut_tex, y_val, cb_val, cr_val, &out_y, &out_cb, &out_cr);        \
+    if (EVAL_LUT) {                                                                            \
+        const float4 p = silo_tex3d_f4(lut_tex, silo_fmaf(cb_val, lsu, lou),                   \
+                                       silo_fmaf(cr_val, lsv, lov), silo_fmaf(y_val, lsy, loy)); \
+        out_y = p.x * (1.0f / 255.0f); out_cb = p.y * (1.0f / 255.0f); out_cr = p.z * (1.0f / 255.0f); \
+    } else {                                                                                   \
+        dev_eval_ycbcr(params, gamut_tex, y_val, cb_val, cr_val, &out_y, &out_cb, &out_cr);    \
+    }                                                                                          \
     float dy = enable_dither ? silo_bayer8x8(ox, oy) : 0.0f;                                   \
     dst_y[(size_t)oy * dst_y_stride + ox] = (unsigned char)silo_f2u8_255(out_y * 255.0f + dy); \
     dst_tm_uv[(size_t)oy * out_w + ox]    = make_float2(out_cb * 255.0f, out_cr * 255.0f);     \
 }
 
-SILO_DEF_TAB_V_TM(8)
-SILO_DEF_TAB_V_TM(12)
-SILO_DEF_TAB_V_TM(16)
+SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_8,  8,  0)
+SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_12, 12, 0)
+SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_16, 16, 0)
+SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_lut_8,  8,  1)
+SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_lut_12, 12, 1)
+SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_lut_16, 16, 1)
