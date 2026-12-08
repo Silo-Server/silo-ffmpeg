@@ -140,6 +140,10 @@ typedef struct SiloTonemapOpenCLContext {
         cl_program program;
         cl_kernel  k_vy, k_vuv, k_final, k_c420_v, k_c420_h;
         cl_mem     img[6];
+        /* Dolby Vision: reshape each source pixel once in the vertical pass, then filter PQ R'G'B' */
+        int        dv_ok, dv_rows;
+        cl_kernel  k_vdv, k_final_dv;
+        cl_mem     img_dv[3];
     } bio;
 } SiloTonemapOpenCLContext;
 
@@ -895,8 +899,133 @@ static const char silo_bio_c420[] =
     "    intel_sub_group_media_block_write_ui((int2)(g0 * 4, cy), 8, 1, p, duv);\n"
     "}\n";
 
+
+/* Bilinear chroma position of luma sample parity `par` (0/1) for siting shift `shift`:
+ * offsets relative to the co-located chroma index and their weights. Same positions as the sampler path. */
+static int bio_chroma_terms(int par, float shift, int *d, float *w)
+{
+    const float f  = ((float)par + 0.5f) * 0.5f + shift - 0.5f;
+    const int   i0 = (int)floorf(f);
+    const float fr = f - (float)i0;
+    int n = 0;
+    if (1.0f - fr > 1e-6f) { d[n] = i0;     w[n++] = 1.0f - fr; }
+    if (fr > 1e-6f)        { d[n] = i0 + 1; w[n++] = fr; }
+    return n;
+}
+
+/* Dolby Vision vertical pass. Lane = one chroma column = two luma columns (32-bit block reads, 8 lanes).
+ * Every source pixel goes through the reshaping LUT once; the PQ R'G'B' result is filtered vertically. */
+static int bio_gen_vdv(AVBPrint *bp, int in_h, int out_h, int in_cw, int R, float shift_x, float shift_y)
+{
+    SiloBioTaps t[8];
+    int base = INT_MAX, top = INT_MIN, span, ny, nc, cbase, ctop;
+    int vd[2][2], hd[2][2], vn[2], hn[2];
+    float vw[2][2], hw[2][2];
+    int dcmin = 0, dcmax = 0, drmin = 0, drmax = 0;
+    const int adv = (int)((int64_t)in_h * R / out_h);
+
+    if (((int64_t)in_h * R) % out_h || (adv & 1) || !bio_periodic(in_h, out_h, 0.0f, R, adv))
+        return AVERROR(EINVAL);
+    for (int j = 0; j < R; j++) {
+        if (bio_taps(in_h, out_h, 0.0f, j, &t[j]) < 0)
+            return AVERROR(EINVAL);
+        base = FFMIN(base, t[j].start);
+        top  = FFMAX(top, t[j].start + t[j].n);
+    }
+    span = top - base;
+    ny   = (span + 7) / 8;
+    for (int q = 0; q < 2; q++) {
+        vn[q] = bio_chroma_terms(q, shift_y, vd[q], vw[q]);
+        hn[q] = bio_chroma_terms(q, shift_x, hd[q], hw[q]);
+        for (int k = 0; k < vn[q]; k++) { drmin = FFMIN(drmin, vd[q][k]); drmax = FFMAX(drmax, vd[q][k]); }
+        for (int k = 0; k < hn[q]; k++) { dcmin = FFMIN(dcmin, hd[q][k]); dcmax = FFMAX(dcmax, hd[q][k]); }
+    }
+    if (dcmin < -1 || dcmax > 1 || drmin < -1 || drmax > 1)
+        return AVERROR(EINVAL);
+    cbase = bio_floor_div(base, 2) + drmin;
+    ctop  = bio_floor_div(base + span - 1, 2) + drmax;
+    nc    = (ctop - cbase + 1 + 7) / 8;
+    if (ny > 4 || nc > 3)
+        return AVERROR(EINVAL);
+
+    av_bprintf(bp,
+        "__attribute__((intel_reqd_sub_group_size(8)))\n"
+        "__kernel void silo_bio_vdv(__read_only image2d_t sy, __read_only image2d_t suv, __read_only image3d_t dlut,\n"
+        "                           __write_only image2d_t dr, __write_only image2d_t dg, __write_only image2d_t db,\n"
+        "                           float4 ds, float4 dof)\n{\n"
+        "    const int c  = get_global_id(0);\n"
+        "    const int xb = (c - (int)get_sub_group_local_id()) * 4;\n"
+        "    const int g1 = get_global_id(1);\n"
+        "    const int r0 = g1 * %d + (%d);\n"
+        "    const int c0 = g1 * %d + (%d);\n", adv, base, adv / 2, cbase);
+    for (int i = 0; i < ny; i++)
+        av_bprintf(bp, "    const uint8 yb%d = intel_sub_group_media_block_read_ui8((int2)(xb, r0 + %d), 8, 8, sy);\n", i, 8 * i);
+    for (int dc = dcmin; dc <= dcmax; dc++) {
+        const char *nm = dc < 0 ? "m" : dc > 0 ? "p" : "z";
+        for (int i = 0; i < nc; i++) {
+            av_bprintf(bp, "    %suint8 c%s%d = intel_sub_group_media_block_read_ui8((int2)(xb + (%d), c0 + %d), 8, 8, suv);\n",
+                       dc ? "" : "const ", nm, i, 4 * dc, 8 * i);
+        }
+    }
+    /* outside the picture the neighbouring chroma column is the edge column itself */
+    for (int i = 0; i < nc; i++) {
+        if (dcmin < 0)
+            av_bprintf(bp, "    cm%d = (c == 0) ? cz%d : cm%d;\n", i, i, i);
+        if (dcmax > 0)
+            av_bprintf(bp, "    cp%d = (c == %d) ? cz%d : cp%d;\n", i, in_cw - 1, i, i);
+    }
+    for (int j = 0; j < R; j++)
+        av_bprintf(bp, "    float4 a%d_0 = (float4)(0.0f), a%d_1 = (float4)(0.0f);\n", j, j);
+    av_bprintf(bp, "    const float k16 = 1.0f / 65535.0f;\n");
+
+    for (int n = 0; n < span; n++) {
+        const int rr  = base + n;
+        const int par = ((rr % 2) + 2) % 2;
+        av_bprintf(bp, "    {\n");
+        for (int q = 0; q < 2; q++) {
+            av_bprintf(bp, "        const float y%d = (float)((yb%d.s%d >> %d) & 0xFFFFu) * k16;\n", q, n / 8, n % 8, 16 * q);
+            av_bprintf(bp, "        const float2 uv%d = k16 * (", q);
+            for (int a = 0; a < vn[par]; a++) {
+                for (int b = 0; b < hn[q]; b++) {
+                    const int ee = bio_floor_div(rr, 2) + vd[par][a] - cbase;   /* chroma row within the blocks */
+                    const char *nm = hd[q][b] < 0 ? "m" : hd[q][b] > 0 ? "p" : "z";
+                    av_bprintf(bp, "%s%.9ef * (float2)((float)(c%s%d.s%d & 0xFFFFu), (float)(c%s%d.s%d >> 16))",
+                               (a || b) ? " + " : "", (double)(vw[par][a] * hw[q][b]), nm, ee / 8, ee % 8, nm, ee / 8, ee % 8);
+                }
+            }
+            av_bprintf(bp, ");\n");
+            av_bprintf(bp, "        const float4 p%d = read_imagef(dlut, bio_lin, (float4)(fma(uv%d.x, ds.y, dof.y), fma(uv%d.y, ds.z, dof.z), fma(y%d, ds.x, dof.x), 0.0f));\n",
+                       q, q, q, q);
+        }
+        for (int j = 0; j < R; j++) {
+            const int k = rr - t[j].start;
+            if (k < 0 || k >= t[j].n || fabsf(t[j].w[k]) < 1e-12f)
+                continue;
+            av_bprintf(bp, "        a%d_0 = fma((float4)(%.9ef), p0, a%d_0); a%d_1 = fma((float4)(%.9ef), p1, a%d_1);\n",
+                       j, (double)t[j].w[k], j, j, (double)t[j].w[k], j);
+        }
+        av_bprintf(bp, "    }\n");
+    }
+    for (int ch = 0; ch < 3; ch++) {
+        const char comp = "xyz"[ch];
+        const char *img = ch == 0 ? "dr" : ch == 1 ? "dg" : "db";
+        if (R == 1) {
+            av_bprintf(bp, "    intel_sub_group_media_block_write_ui((int2)(xb, g1), 8, 1, "
+                           "(uint)as_ushort(BIO_HALF(a0_0.%c)) | ((uint)as_ushort(BIO_HALF(a0_1.%c)) << 16), %s);\n", comp, comp, img);
+        } else {
+            av_bprintf(bp, "    intel_sub_group_media_block_write_ui%d((int2)(xb, g1 * %d), 8, %d, (uint%d)(", R, R, R, R);
+            for (int j = 0; j < R; j++)
+                av_bprintf(bp, "%s(uint)as_ushort(BIO_HALF(a%d_0.%c)) | ((uint)as_ushort(BIO_HALF(a%d_1.%c)) << 16)",
+                           j ? ", " : "", j, comp, j, comp);
+            av_bprintf(bp, "), %s);\n", img);
+        }
+    }
+    av_bprintf(bp, "}\n\n");
+    return 0;
+}
+
 /* Horizontal pass + 3D LUT: lane = SILO_BIO_G adjacent output pixels. */
-static int bio_gen_final(AVBPrint *bp, int in_w, int in_cw, int out_w, float shift_x)
+static int bio_gen_final(AVBPrint *bp, int in_w, int in_cw, int out_w, float shift_x, int dv)
 {
     SiloBioTaps ly[SILO_BIO_G], lc[SILO_BIO_G];
     const int adv_l = (int)((int64_t)in_w  * SILO_BIO_G / out_w);   /* luma samples per lane */
@@ -915,6 +1044,31 @@ static int bio_gen_final(AVBPrint *bp, int in_w, int in_cw, int out_w, float shi
     if (ln > 12 || cn > 12)
         return AVERROR(EINVAL);
 
+    if (dv) {
+        av_bprintf(bp,
+            "__attribute__((intel_reqd_sub_group_size(8)))\n"
+            "__kernel void silo_bio_final_dv(__read_only image2d_t ir, __read_only image2d_t ig, __read_only image2d_t ib,\n"
+            "                                __read_only image3d_t lut, __write_only image2d_t dy,\n"
+            "                                __write_only image2d_t tmu, __write_only image2d_t tmv, float4 ts, float4 to)\n{\n"
+            "    const int g = get_global_id(0), oy = get_global_id(1);\n"
+            "    const int g0 = g - (int)get_sub_group_local_id();\n");
+        for (int ch = 0; ch < 3; ch++) {
+            const char cn = "rgb"[ch];
+            for (int i = 0; i < ln; i++)
+                av_bprintf(bp, "    const float4 t%c%d = bio_ld4(i%c, g * %d + (%d), oy, %d);\n", cn, i, cn, adv_l / 4, lbase + i, in_w / 4 - 1);
+            for (int j = 0; j < SILO_BIO_G; j++) {
+                av_bprintf(bp, "    const float v%c%d = ", cn, j);
+                for (int k = 0; k < ly[j].n; k++) {
+                    const int e = ly[j].start - 4 * lbase + k;
+                    av_bprintf(bp, "%s%.9ef * t%c%d.s%d", k ? " + " : "", (double)ly[j].w[k], cn, e / 4, e % 4);
+                }
+                av_bprintf(bp, ";\n");
+            }
+        }
+        for (int j = 0; j < SILO_BIO_G; j++)
+            av_bprintf(bp, "    const float4 o%d = read_imagef(lut, bio_lin, (float4)(fma(vg%d, ts.y, to.y), fma(vb%d, ts.z, to.z), fma(vr%d, ts.x, to.x), 0.0f));\n",
+                       j, j, j, j);
+    } else {
     av_bprintf(bp,
         "__attribute__((intel_reqd_sub_group_size(8)))\n"
         "__kernel void silo_bio_final(__read_only image2d_t iy, __read_only image2d_t iuv, __read_only image3d_t lut,\n"
@@ -945,6 +1099,7 @@ static int bio_gen_final(AVBPrint *bp, int in_w, int in_cw, int out_w, float shi
     for (int j = 0; j < SILO_BIO_G; j++)
         av_bprintf(bp, "    const float4 o%d = read_imagef(lut, bio_lin, (float4)(fma(uv%d.x, ts.y, to.y), fma(uv%d.y, ts.z, to.z), fma(y%d, ts.x, to.x), 0.0f));\n",
                    j, j, j, j);
+    }
     av_bprintf(bp, "    const uint yy = ");
     for (int j = 0; j < SILO_BIO_G; j++)
         av_bprintf(bp, "%s((uint)convert_uchar_sat_rte(clamp(o%d.x, 0.0f, 1.0f) * 255.0f) << %d)", j ? " | " : "", j, 8 * j);
@@ -968,6 +1123,13 @@ static void bio_free(AVFilterContext *avctx)
     CL_RELEASE_KERNEL(ctx->bio.k_final);  ctx->bio.k_final = NULL;
     CL_RELEASE_KERNEL(ctx->bio.k_c420_v); ctx->bio.k_c420_v = NULL;
     CL_RELEASE_KERNEL(ctx->bio.k_c420_h); ctx->bio.k_c420_h = NULL;
+    CL_RELEASE_KERNEL(ctx->bio.k_vdv);      ctx->bio.k_vdv = NULL;
+    CL_RELEASE_KERNEL(ctx->bio.k_final_dv); ctx->bio.k_final_dv = NULL;
+    for (int i = 0; i < 3; i++) {
+        CL_RELEASE_MEMORY(ctx->bio.img_dv[i]);
+        ctx->bio.img_dv[i] = NULL;
+    }
+    ctx->bio.dv_ok = ctx->bio.dv_rows = 0;
     for (int i = 0; i < 6; i++) {
         CL_RELEASE_MEMORY(ctx->bio.img[i]);
         ctx->bio.img[i] = NULL;
@@ -1051,7 +1213,19 @@ static void bio_setup(AVFilterContext *avctx, enum AVChromaLocation loc, float s
     if (err >= 0)
         err = bio_gen_vpass(&bp, "silo_bio_vuv", ich, oh, shift_y, R, code_scale);
     if (err >= 0)
-        err = bio_gen_final(&bp, iw, icw, ow, shift_x);
+        err = bio_gen_final(&bp, iw, icw, ow, shift_x, 0);
+    {
+        /* Dolby Vision kernels are optional: without them that source kind keeps the generic kernels */
+        AVBPrint dvbp;
+        const int rdv = FFMIN(R, 4);
+        av_bprint_init(&dvbp, 0, AV_BPRINT_SIZE_UNLIMITED);
+        if (err >= 0 && bio_gen_vdv(&dvbp, ih, oh, icw, rdv, shift_x, shift_y) >= 0 &&
+            bio_gen_final(&dvbp, iw, icw, ow, shift_x, 1) >= 0 && av_bprint_is_complete(&dvbp)) {
+            av_bprintf(&bp, "%s", dvbp.str);
+            ctx->bio.dv_rows = rdv;
+        }
+        av_bprint_finalize(&dvbp, NULL);
+    }
     av_bprintf(&bp, "%s", silo_bio_c420);
     if (err < 0 || !av_bprint_is_complete(&bp)) {
         av_bprint_finalize(&bp, NULL);
@@ -1081,6 +1255,11 @@ static void bio_setup(AVFilterContext *avctx, enum AVChromaLocation loc, float s
     BIO_KERNEL(k_c420_v, "silo_bio_c420_v");
     BIO_KERNEL(k_c420_h, "silo_bio_c420_h");
 #undef BIO_KERNEL
+    if (ctx->bio.dv_rows) {
+        ctx->bio.k_vdv      = clCreateKernel(ctx->bio.program, "silo_bio_vdv", &cle);
+        ctx->bio.k_final_dv = (cle == CL_SUCCESS) ? clCreateKernel(ctx->bio.program, "silo_bio_final_dv", &cle) : NULL;
+        ctx->bio.dv_ok      = (ctx->bio.k_vdv && ctx->bio.k_final_dv && cle == CL_SUCCESS);
+    }
 
     {
         /* 0: vertical luma, 1: vertical chroma (4 words per texel); 2,3: tone-mapped U,V; 4,5: after the vertical 4:2:0 pass */
@@ -1104,15 +1283,99 @@ unavailable:
     ctx->bio.state = -1;
 }
 
+static int bio_run_c420(AVFilterContext *avctx, AVFrame *output)
+{
+    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    cl_mem dst_uv = (cl_mem)output->data[1];
+    cl_int gmax = ctx->out_w / 4 - 1;
+    cl_int lmax = ctx->out_h - 1;
+    size_t gw[2], lw[2];
+    cl_int cle;
+    int err = 0, a;
+
+    /* 4:2:0 chroma */
+    lw[0] = 16; lw[1] = 1;
+    gw[0] = (size_t)(ctx->out_w / 4); gw[1] = (size_t)(ctx->out_h / 2);
+    a = 0;
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_mem, &ctx->bio.img[2]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_mem, &ctx->bio.img[3]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_mem, &ctx->bio.img[4]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_mem, &ctx->bio.img[5]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_int, &lmax);
+    cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_c420_v, 2, NULL, gw, lw, 0, NULL, NULL);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_c420_v: %d.\n", cle);
+    lw[0] = 8;
+    a = 0;
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_h, a++, cl_mem, &ctx->bio.img[4]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_h, a++, cl_mem, &ctx->bio.img[5]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_h, a++, cl_mem, &dst_uv);
+    CL_SET_KERNEL_ARG(ctx->bio.k_c420_h, a++, cl_int, &gmax);
+    cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_c420_h, 2, NULL, gw, lw, 0, NULL, NULL);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_c420_h: %d.\n", cle);
+    return 0;
+fail:
+    return err;
+}
+
+static int bio_run_dv(AVFilterContext *avctx, AVFrame *input, AVFrame *output, cl_mem dovi_lut, cl_mem lut3d,
+                      cl_float4 dv_scale, cl_float4 dv_offset, cl_float4 tm_scale, cl_float4 tm_offset)
+{
+    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    const cl_image_format fmt_rgba16f = { .image_channel_order = CL_RGBA, .image_channel_data_type = CL_HALF_FLOAT };
+    cl_mem src_y = (cl_mem)input->data[0], src_uv = (cl_mem)input->data[1];
+    cl_mem dst_y = (cl_mem)output->data[0];
+    size_t gw[2], lw[2];
+    cl_int cle;
+    int err = 0, a;
+
+    for (int i = 0; i < 3; i++) {
+        cl_image_desc desc = { .image_type = CL_MEM_OBJECT_IMAGE2D, .image_width = (size_t)(ctx->in_w / 4),
+                               .image_height = (size_t)ctx->out_h };
+        if (ctx->bio.img_dv[i])
+            continue;
+        ctx->bio.img_dv[i] = clCreateImage(ctx->ocf.hwctx->context, CL_MEM_READ_WRITE, &fmt_rgba16f, &desc, NULL, &cle);
+        CL_FAIL_ON_ERROR(AVERROR(ENOMEM), "Failed to create the Dolby Vision intermediate image: %d.\n", cle);
+    }
+
+    lw[0] = 8; lw[1] = 1;
+    gw[0] = (size_t)(ctx->in_w / 2); gw[1] = (size_t)(ctx->out_h / ctx->bio.dv_rows);
+    a = 0;
+    CL_SET_KERNEL_ARG(ctx->bio.k_vdv, a++, cl_mem,    &src_y);
+    CL_SET_KERNEL_ARG(ctx->bio.k_vdv, a++, cl_mem,    &src_uv);
+    CL_SET_KERNEL_ARG(ctx->bio.k_vdv, a++, cl_mem,    &dovi_lut);
+    CL_SET_KERNEL_ARG(ctx->bio.k_vdv, a++, cl_mem,    &ctx->bio.img_dv[0]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_vdv, a++, cl_mem,    &ctx->bio.img_dv[1]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_vdv, a++, cl_mem,    &ctx->bio.img_dv[2]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_vdv, a++, cl_float4, &dv_scale);
+    CL_SET_KERNEL_ARG(ctx->bio.k_vdv, a++, cl_float4, &dv_offset);
+    cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_vdv, 2, NULL, gw, lw, 0, NULL, NULL);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_vdv: %d.\n", cle);
+
+    gw[0] = (size_t)(ctx->out_w / 4); gw[1] = (size_t)ctx->out_h;
+    a = 0;
+    CL_SET_KERNEL_ARG(ctx->bio.k_final_dv, a++, cl_mem,    &ctx->bio.img_dv[0]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_final_dv, a++, cl_mem,    &ctx->bio.img_dv[1]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_final_dv, a++, cl_mem,    &ctx->bio.img_dv[2]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_final_dv, a++, cl_mem,    &lut3d);
+    CL_SET_KERNEL_ARG(ctx->bio.k_final_dv, a++, cl_mem,    &dst_y);
+    CL_SET_KERNEL_ARG(ctx->bio.k_final_dv, a++, cl_mem,    &ctx->bio.img[2]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_final_dv, a++, cl_mem,    &ctx->bio.img[3]);
+    CL_SET_KERNEL_ARG(ctx->bio.k_final_dv, a++, cl_float4, &tm_scale);
+    CL_SET_KERNEL_ARG(ctx->bio.k_final_dv, a++, cl_float4, &tm_offset);
+    cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_final_dv, 2, NULL, gw, lw, 0, NULL, NULL);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_final_dv: %d.\n", cle);
+    return bio_run_c420(avctx, output);
+fail:
+    return err;
+}
+
 static int bio_run(AVFilterContext *avctx, AVFrame *input, AVFrame *output, cl_mem lut3d,
                    cl_float4 tex_scale, cl_float4 tex_offset)
 {
     SiloTonemapOpenCLContext *ctx = avctx->priv;
     const int R = ctx->bio.rows;
     cl_mem src_y = (cl_mem)input->data[0], src_uv = (cl_mem)input->data[1];
-    cl_mem dst_y = (cl_mem)output->data[0], dst_uv = (cl_mem)output->data[1];
-    cl_int gmax = ctx->out_w / 4 - 1;
-    cl_int lmax = ctx->out_h - 1;
+    cl_mem dst_y = (cl_mem)output->data[0];
     size_t gw[2], lw[2];
     cl_int cle;
     int err = 0, a;
@@ -1144,26 +1407,7 @@ static int bio_run(AVFilterContext *avctx, AVFrame *input, AVFrame *output, cl_m
     cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_final, 2, NULL, gw, lw, 0, NULL, NULL);
     CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_final: %d.\n", cle);
 
-    /* 4:2:0 chroma */
-    lw[0] = 16; lw[1] = 1;
-    gw[0] = (size_t)(ctx->out_w / 4); gw[1] = (size_t)(ctx->out_h / 2);
-    a = 0;
-    CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_mem, &ctx->bio.img[2]);
-    CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_mem, &ctx->bio.img[3]);
-    CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_mem, &ctx->bio.img[4]);
-    CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_mem, &ctx->bio.img[5]);
-    CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_int, &lmax);
-    cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_c420_v, 2, NULL, gw, lw, 0, NULL, NULL);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_c420_v: %d.\n", cle);
-    lw[0] = 8;
-    a = 0;
-    CL_SET_KERNEL_ARG(ctx->bio.k_c420_h, a++, cl_mem, &ctx->bio.img[4]);
-    CL_SET_KERNEL_ARG(ctx->bio.k_c420_h, a++, cl_mem, &ctx->bio.img[5]);
-    CL_SET_KERNEL_ARG(ctx->bio.k_c420_h, a++, cl_mem, &dst_uv);
-    CL_SET_KERNEL_ARG(ctx->bio.k_c420_h, a++, cl_int, &gmax);
-    cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_c420_h, 2, NULL, gw, lw, 0, NULL, NULL);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_c420_h: %d.\n", cle);
-    return 0;
+    return bio_run_c420(avctx, output);
 fail:
     return err;
 }
@@ -1808,6 +2052,16 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
             tm_tex_offset.s[0] = tm_tex_offset.s[1] = tm_tex_offset.s[2] = half_texel;
             tm_tex_offset.s[3] = 0.0f;
 
+            if (!ctx->bio.state || ctx->bio.chroma_loc != input->chroma_location)
+                bio_setup(avctx, input->chroma_location, shift_x_cl, shift_y_cl);
+            if (ctx->bio.state > 0 && ctx->bio.dv_ok) {
+                err = bio_run_dv(avctx, input, output, dovi_pq_lut3d, lut3d,
+                                 dv_tex_scale, dv_tex_offset, tm_tex_scale, tm_tex_offset);
+                if (err < 0)
+                    goto fail;
+                bio_done = 1;
+            }
+            if (!bio_done) {
             /* SLM-tiled L2-resident 41^3 DV P5 3D-LUT + precomputed H-Mitchell (32x4) */
             idx_arg = 0;
             CL_SET_KERNEL_ARG(ctx->kernel_dovi_h, idx_arg++, cl_mem, &input->data[0]);
@@ -1855,6 +2109,7 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
             cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_mitchell_v_tm_rgb,
                                          2, NULL, global_work, local_work, 0, NULL, NULL);
             CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_mitchell_v_tonemap_rgb_cl: %d.\n", cle);
+            }
         } else {
             if (!ctx->uv_tables_valid || ctx->uv_tables_chroma_loc != input->chroma_location) {
                 err = build_bilinear_table_cl(avctx, in_cw_cl, ctx->out_w,
