@@ -1386,7 +1386,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                                                       32, 8, 1,
                                                       0, s->hwctx->stream, hy_args, NULL));
                     if (ret < 0) goto fail;
-    
+
                     void *huv_args[] = {
                         &src_u, &src_v, &src_u_stride, &src_v_stride, &s->d_horiz_uv,
                         &in_cw, &in_ch, &ow, &in_fid, &inv_max, &chroma_shift_x
@@ -1396,7 +1396,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                                                       32, 8, 1,
                                                       0, s->hwctx->stream, huv_args, NULL));
                     if (ret < 0) goto fail;
-    
+
                     void *vtm_args[] = {
                         &s->d_horiz_y, &s->d_horiz_uv,
                         &dst_y, &dst_y_stride, &s->d_tm_uv,
