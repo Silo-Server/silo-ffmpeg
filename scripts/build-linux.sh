@@ -8,6 +8,13 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$REPO_ROOT/UPSTREAM.env"
 
 ARCH="${TARGETARCH:-amd64}"
+# Commit recorded in the tarball's share/licenses/silo-ffmpeg/SOURCE manifest.
+if [[ -z "${SILO_FFMPEG_COMMIT:-}" ]]; then
+    SILO_FFMPEG_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
+    if [[ -n "$SILO_FFMPEG_COMMIT" && -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" ]]; then
+        SILO_FFMPEG_COMMIT="${SILO_FFMPEG_COMMIT}-dirty"
+    fi
+fi
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/dist}"
 mkdir -p "$OUT_DIR"
 
@@ -17,6 +24,7 @@ DOCKER_BUILDKIT=1 docker build \
     --build-arg "TARGETARCH=${ARCH}" \
     --build-arg "JELLYFIN_FFMPEG_TAG=${JELLYFIN_FFMPEG_TAG}" \
     --build-arg "SILO_FFMPEG_VERSION=${SILO_FFMPEG_VERSION}" \
+    --build-arg "SILO_FFMPEG_COMMIT=${SILO_FFMPEG_COMMIT}" \
     --target artifact \
     --output "type=local,dest=${OUT_DIR}/stage-${ARCH}" \
     "$REPO_ROOT"

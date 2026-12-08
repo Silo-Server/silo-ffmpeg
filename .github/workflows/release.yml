@@ -25,6 +25,9 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    env:
+      # Same value in both docker builds so the packaging step reuses the verified build cache.
+      SILO_FFMPEG_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
       - name: Verify runtime-test stage on Debian Trixie
@@ -36,6 +39,7 @@ jobs:
             --build-arg "TARGETARCH=${{ matrix.arch }}" \
             --build-arg "JELLYFIN_FFMPEG_TAG=${JELLYFIN_FFMPEG_TAG}" \
             --build-arg "SILO_FFMPEG_VERSION=${SILO_FFMPEG_VERSION}" \
+            --build-arg "SILO_FFMPEG_COMMIT=${SILO_FFMPEG_COMMIT}" \
             --target runtime-test \
             .
       - name: Package release tarball and SHA-256
@@ -68,6 +72,14 @@ jobs:
           fi
           (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
+          source UPSTREAM.env
+          NOTES="Prebuilt Debian Trixie Linux amd64/arm64 binaries for Silo FFmpeg (${TAG}).
+
+          The binaries are licensed under GPL-3.0-or-later; the silo-ffmpeg source files are LGPL-2.1-or-later. See [LICENSE.md](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/LICENSE.md) and [NOTICE](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/NOTICE).
+
+          Corresponding source: this repository at commit ${GITHUB_SHA}, built on jellyfin-ffmpeg ${JELLYFIN_FFMPEG_TAG} by [docker/Dockerfile.release-trixie](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/docker/Dockerfile.release-trixie). Each tarball's share/licenses/silo-ffmpeg/SOURCE file lists the exact commit of every upstream component, and that directory holds their license texts."
+          # --target pins the tag to the commit these tarballs were built from.
           gh release create "$TAG" dist/* \
+            --target "$GITHUB_SHA" \
             --title "silo-ffmpeg ${TAG}" \
-            --notes "Prebuilt Debian Trixie Linux amd64/arm64 binaries for Silo FFmpeg (${TAG})."
+            --notes "$NOTES"

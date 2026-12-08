@@ -54,7 +54,10 @@ All PSNR / SSIM metrics are measured against `libplacebo` (`v7.360.1`) reference
 ./scripts/build-linux.sh
 
 # Verify clean Debian Trixie runtime dependencies, filter registration, and FFmpeg-linked unit tests
-docker build --file docker/Dockerfile.release-trixie --target runtime-test .
+source UPSTREAM.env
+docker build --file docker/Dockerfile.release-trixie --target runtime-test \
+  --build-arg JELLYFIN_FFMPEG_TAG="$JELLYFIN_FFMPEG_TAG" \
+  --build-arg SILO_FFMPEG_VERSION="$SILO_FFMPEG_VERSION" .
 
 # macOS (Apple Silicon arm64 + Metal, requires Xcode + Homebrew deps)
 ./scripts/build-macos.sh
@@ -62,4 +65,9 @@ docker build --file docker/Dockerfile.release-trixie --target runtime-test .
 
 ## License
 
-GPL-3.0-or-later (matching FFmpeg `--enable-gpl --enable-version3` and `jellyfin-ffmpeg`, with redistributable `--enable-cuda-llvm` PTX compilation).
+silo-ffmpeg is licensed the same way as FFmpeg and `jellyfin-ffmpeg`:
+
+- **Source files** in this repository are LGPL-2.1-or-later ([`COPYING.LGPLv2.1`](COPYING.LGPLv2.1)). The HDR color and tone-mapping code is adapted from [libplacebo](https://code.videolan.org/videolan/libplacebo) and the subtitle loading from FFmpeg's `vf_subtitles.c`, both LGPL-2.1-or-later; [`NOTICE`](NOTICE) credits them.
+- **Release binaries** are GPL-3.0-or-later ([`COPYING.GPLv3`](COPYING.GPLv3)), because they are built with `--enable-gpl --enable-version3` and link GPL libraries such as libx264 and libx265. Each release tarball includes the license texts of all bundled components and a `SOURCE` file with the exact upstream commits under `share/licenses/silo-ffmpeg/`.
+
+See [`LICENSE.md`](LICENSE.md) for details.

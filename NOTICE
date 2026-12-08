@@ -1,0 +1,61 @@
+silo-ffmpeg
+https://github.com/Silo-Server/silo-ffmpeg
+
+silo-ffmpeg is a modified version of FFmpeg (https://ffmpeg.org). It is built
+from jellyfin-ffmpeg (https://github.com/jellyfin/jellyfin-ffmpeg), which is
+FFmpeg with the Jellyfin patch series applied, and adds the Silo filters in
+src/libavfilter. Silo Contributors modified it in 2026. The file UPSTREAM.env
+names the jellyfin-ffmpeg tag each release is built on.
+
+Source files are licensed under LGPL-2.1-or-later. Release binaries are
+licensed under GPL-3.0-or-later. See LICENSE.md.
+
+
+Code adapted from other projects
+--------------------------------
+
+libplacebo (LGPL-2.1-or-later)
+  https://code.videolan.org/videolan/libplacebo
+  The tone-mapping curves, gamut mapping, IPT and LMS color matrices, and
+  Dolby Vision reshaping in src/libavfilter/silo_color.c and silo_color.h,
+  and their ports in vf_silo_tonemap.c, cuda/silo_tonemap.cu,
+  metal/vf_silo_tonemap_vt.metal, and opencl/silo_tonemap.cl, are adapted
+  from libplacebo v7.351 src/tone_mapping.c, src/gamut_mapping.c, and
+  src/colorspace.c. libplacebo's files carry this notice:
+
+    This file is part of libplacebo.
+
+    libplacebo is free software; you can redistribute it and/or
+    modify it under the terms of the GNU Lesser General Public
+    License as published by the Free Software Foundation; either
+    version 2.1 of the License, or (at your option) any later version.
+
+FFmpeg libavfilter/vf_subtitles.c (LGPL-2.1-or-later)
+  https://ffmpeg.org
+  The libass setup, font attachment loading, and subtitle decoding in
+  src/libavfilter/silo_sub_lavf.h, vf_silo_subtitles_cuda.c, and
+  vf_silo_subtitles_vt.m are adapted from vf_subtitles.c:
+
+    Copyright (c) 2011 Baptiste Coudurier
+    Copyright (c) 2011 Stefano Sabatini
+    Copyright (c) 2012 Clément Bœsch
+
+
+Third-party components in release binaries
+------------------------------------------
+
+The release tarballs include these components besides FFmpeg. Their license
+texts are in share/licenses/silo-ffmpeg/ inside each tarball.
+
+- FFmpeg with the jellyfin-ffmpeg patches: GPL-3.0-or-later as configured
+  (LGPL-2.1-or-later source). Copyright holders are listed in
+  jellyfin-ffmpeg.copyright.
+- libplacebo, statically linked: LGPL-2.1-or-later.
+  - fast_float, compiled into libplacebo: MIT, Apache-2.0, or BSL-1.0.
+- nv-codec-headers (FFmpeg/nv-codec-headers), compiled in: MIT.
+- Vulkan-Headers (KhronosGroup/Vulkan-Headers), compiled in: Apache-2.0
+  and MIT.
+- Intel Media SDK runtime (libmfxhw64 and plugins), amd64 only: MIT.
+
+The binaries also link at run time against Debian system libraries, which
+are not included in the tarballs.

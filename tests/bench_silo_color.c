@@ -2,6 +2,9 @@
  * Standalone accuracy & LUT-size validation harness for silo_color.
  * Reads raw 4K yuv420p10le frame(s), applies exact eval or 3D LUT (trilinear / tetrahedral),
  * writes raw 8-bit yuv420p for exact PSNR/SSIM scoring against libplacebo.
+ *
+ * Copyright (c) 2026 Silo Contributors
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 #define _POSIX_C_SOURCE 200809L
 #include "../src/libavfilter/silo_color.h"
