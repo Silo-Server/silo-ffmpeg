@@ -958,65 +958,85 @@ static int bio_gen_vdv(AVBPrint *bp, int in_h, int out_h, int in_cw, int R, floa
         "    const int g1 = get_global_id(1);\n"
         "    const int r0 = g1 * %d + (%d);\n"
         "    const int c0 = g1 * %d + (%d);\n", adv, base, adv / 2, cbase);
-    for (int i = 0; i < ny; i++)
-        av_bprintf(bp, "    const uint8 yb%d = intel_sub_group_media_block_read_ui8((int2)(xb, r0 + %d), 8, 8, sy);\n", i, 8 * i);
-    for (int dc = dcmin; dc <= dcmax; dc++) {
-        const char *nm = dc < 0 ? "m" : dc > 0 ? "p" : "z";
-        for (int i = 0; i < nc; i++) {
-            av_bprintf(bp, "    %suint8 c%s%d = intel_sub_group_media_block_read_ui8((int2)(xb + (%d), c0 + %d), 8, 8, suv);\n",
-                       dc ? "" : "const ", nm, i, 4 * dc, 8 * i);
-        }
-    }
-    /* outside the picture the neighbouring chroma column is the edge column itself */
-    for (int i = 0; i < nc; i++) {
-        if (dcmin < 0)
-            av_bprintf(bp, "    cm%d = (c == 0) ? cz%d : cm%d;\n", i, i, i);
-        if (dcmax > 0)
-            av_bprintf(bp, "    cp%d = (c == %d) ? cz%d : cp%d;\n", i, in_cw - 1, i, i);
-    }
     for (int j = 0; j < R; j++)
-        av_bprintf(bp, "    float4 a%d_0 = (float4)(0.0f), a%d_1 = (float4)(0.0f);\n", j, j);
+        av_bprintf(bp, "    float3 a%d_0 = (float3)(0.0f), a%d_1 = (float3)(0.0f);\n", j, j);
     av_bprintf(bp, "    const float k16 = 1.0f / 65535.0f;\n");
 
-    for (int n = 0; n < span; n++) {
-        const int rr  = base + n;
-        const int par = ((rr % 2) + 2) % 2;
-        av_bprintf(bp, "    {\n");
-        for (int q = 0; q < 2; q++) {
-            av_bprintf(bp, "        const float y%d = (float)((yb%d.s%d >> %d) & 0xFFFFu) * k16;\n", q, n / 8, n % 8, 16 * q);
-            av_bprintf(bp, "        const float2 uv%d = k16 * (", q);
-            for (int a = 0; a < vn[par]; a++) {
-                for (int b = 0; b < hn[q]; b++) {
-                    const int ee = bio_floor_div(rr, 2) + vd[par][a] - cbase;   /* chroma row within the blocks */
-                    const char *nm = hd[q][b] < 0 ? "m" : hd[q][b] > 0 ? "p" : "z";
-                    av_bprintf(bp, "%s%.9ef * (float2)((float)(c%s%d.s%d & 0xFFFFu), (float)(c%s%d.s%d >> 16))",
-                               (a || b) ? " + " : "", (double)(vw[par][a] * hw[q][b]), nm, ee / 8, ee % 8, nm, ee / 8, ee % 8);
+    /* Blocks are read where they are first used, each chroma row is converted and interpolated
+     * horizontally once, and outputs are packed as soon as they are complete, so the live set stays
+     * small enough for the register file. */
+    {
+        int y_done = 0, c_done = 0, h_done = 0;
+        for (int n = 0; n < span; n++) {
+            const int rr  = base + n;
+            const int par = ((rr % 2) + 2) % 2;
+            int need_e = 0;
+            for (int a2 = 0; a2 < vn[par]; a2++)
+                need_e = FFMAX(need_e, bio_floor_div(rr, 2) + vd[par][a2] - cbase);
+            for (; y_done <= n / 8; y_done++)
+                av_bprintf(bp, "    const uint8 yb%d = intel_sub_group_media_block_read_ui8((int2)(xb, r0 + %d), 8, 8, sy);\n",
+                           y_done, 8 * y_done);
+            for (; c_done <= need_e / 8; c_done++) {
+                for (int dc = dcmin; dc <= dcmax; dc++) {
+                    const char *nm = dc < 0 ? "m" : dc > 0 ? "p" : "z";
+                    av_bprintf(bp, "    %suint8 c%s%d = intel_sub_group_media_block_read_ui8((int2)(xb + (%d), c0 + %d), 8, 8, suv);\n",
+                               dc ? "" : "const ", nm, c_done, 4 * dc, 8 * c_done);
+                }
+                /* outside the picture the neighbouring chroma column is the edge column itself */
+                if (dcmin < 0)
+                    av_bprintf(bp, "    cm%d = (c == 0) ? cz%d : cm%d;\n", c_done, c_done, c_done);
+                if (dcmax > 0)
+                    av_bprintf(bp, "    cp%d = (c == %d) ? cz%d : cp%d;\n", c_done, in_cw - 1, c_done, c_done);
+            }
+            /* chroma row e, interpolated horizontally for the two luma columns of the lane */
+            for (; h_done <= need_e; h_done++) {
+                for (int q = 0; q < 2; q++) {
+                    av_bprintf(bp, "    const float2 h%d_%d = ", h_done, q);
+                    for (int b2 = 0; b2 < hn[q]; b2++) {
+                        const char *nm = hd[q][b2] < 0 ? "m" : hd[q][b2] > 0 ? "p" : "z";
+                        av_bprintf(bp, "%s%.9ef * (float2)((float)(c%s%d.s%d & 0xFFFFu), (float)(c%s%d.s%d >> 16))",
+                                   b2 ? " + " : "", (double)(hw[q][b2] / 65535.0f), nm, h_done / 8, h_done % 8, nm, h_done / 8, h_done % 8);
+                    }
+                    av_bprintf(bp, ";\n");
                 }
             }
-            av_bprintf(bp, ");\n");
-            av_bprintf(bp, "        const float4 p%d = read_imagef(dlut, bio_lin, (float4)(fma(uv%d.x, ds.y, dof.y), fma(uv%d.y, ds.z, dof.z), fma(y%d, ds.x, dof.x), 0.0f));\n",
-                       q, q, q, q);
+            av_bprintf(bp, "    {\n");
+            for (int q = 0; q < 2; q++) {
+                av_bprintf(bp, "        const float y%d = (float)((yb%d.s%d >> %d) & 0xFFFFu) * k16;\n", q, n / 8, n % 8, 16 * q);
+                av_bprintf(bp, "        const float2 uv%d = ", q);
+                for (int a2 = 0; a2 < vn[par]; a2++)
+                    av_bprintf(bp, "%s%.9ef * h%d_%d", a2 ? " + " : "", (double)vw[par][a2],
+                               bio_floor_div(rr, 2) + vd[par][a2] - cbase, q);
+                av_bprintf(bp, ";\n");
+                av_bprintf(bp, "        const float3 p%d = read_imagef(dlut, bio_lin, (float4)(fma(uv%d.x, ds.y, dof.y), fma(uv%d.y, ds.z, dof.z), fma(y%d, ds.x, dof.x), 0.0f)).xyz;\n",
+                           q, q, q, q);
+            }
+            for (int j = 0; j < R; j++) {
+                const int k = rr - t[j].start;
+                if (k < 0 || k >= t[j].n || fabsf(t[j].w[k]) < 1e-12f)
+                    continue;
+                av_bprintf(bp, "        a%d_0 = fma((float3)(%.9ef), p0, a%d_0); a%d_1 = fma((float3)(%.9ef), p1, a%d_1);\n",
+                           j, (double)t[j].w[k], j, j, (double)t[j].w[k], j);
+            }
+            av_bprintf(bp, "    }\n");
+            for (int j = 0; j < R; j++) {
+                if (rr != t[j].start + t[j].n - 1)
+                    continue;
+                for (int ch = 0; ch < 3; ch++)
+                    av_bprintf(bp, "    const uint f%d_%c = (uint)as_ushort(BIO_HALF(a%d_0.%c)) | ((uint)as_ushort(BIO_HALF(a%d_1.%c)) << 16);\n",
+                               j, "xyz"[ch], j, "xyz"[ch], j, "xyz"[ch]);
+            }
         }
-        for (int j = 0; j < R; j++) {
-            const int k = rr - t[j].start;
-            if (k < 0 || k >= t[j].n || fabsf(t[j].w[k]) < 1e-12f)
-                continue;
-            av_bprintf(bp, "        a%d_0 = fma((float4)(%.9ef), p0, a%d_0); a%d_1 = fma((float4)(%.9ef), p1, a%d_1);\n",
-                       j, (double)t[j].w[k], j, j, (double)t[j].w[k], j);
-        }
-        av_bprintf(bp, "    }\n");
     }
     for (int ch = 0; ch < 3; ch++) {
         const char comp = "xyz"[ch];
         const char *img = ch == 0 ? "dr" : ch == 1 ? "dg" : "db";
         if (R == 1) {
-            av_bprintf(bp, "    intel_sub_group_media_block_write_ui((int2)(xb, g1), 8, 1, "
-                           "(uint)as_ushort(BIO_HALF(a0_0.%c)) | ((uint)as_ushort(BIO_HALF(a0_1.%c)) << 16), %s);\n", comp, comp, img);
+            av_bprintf(bp, "    intel_sub_group_media_block_write_ui((int2)(xb, g1), 8, 1, f0_%c, %s);\n", comp, img);
         } else {
             av_bprintf(bp, "    intel_sub_group_media_block_write_ui%d((int2)(xb, g1 * %d), 8, %d, (uint%d)(", R, R, R, R);
             for (int j = 0; j < R; j++)
-                av_bprintf(bp, "%s(uint)as_ushort(BIO_HALF(a%d_0.%c)) | ((uint)as_ushort(BIO_HALF(a%d_1.%c)) << 16)",
-                           j ? ", " : "", j, comp, j, comp);
+                av_bprintf(bp, "%sf%d_%c", j ? ", " : "", j, comp);
             av_bprintf(bp, "), %s);\n", img);
         }
     }
@@ -1217,7 +1237,7 @@ static void bio_setup(AVFilterContext *avctx, enum AVChromaLocation loc, float s
     {
         /* Dolby Vision kernels are optional: without them that source kind keeps the generic kernels */
         AVBPrint dvbp;
-        const int rdv = FFMIN(R, 4);
+        const int rdv = R;
         av_bprint_init(&dvbp, 0, AV_BPRINT_SIZE_UNLIMITED);
         if (err >= 0 && bio_gen_vdv(&dvbp, ih, oh, icw, rdv, shift_x, shift_y) >= 0 &&
             bio_gen_final(&dvbp, iw, icw, ow, shift_x, 1) >= 0 && av_bprint_is_complete(&dvbp)) {
