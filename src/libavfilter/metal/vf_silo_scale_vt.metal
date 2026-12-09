@@ -31,6 +31,7 @@ struct SiloScalePassParams {
     float dither_scale; /* 0.0 = disabled, 1/255.0 for 8-bit NV12 output */
     float out_scale;    /* 1.0 for NV12, 65280/65535 for P010 output (legal 4x shift) */
     uint  is_p010_out;  /* 1 for P010 R16Unorm/RG16Unorm output, 0 for 8-bit NV12 */
+    uint  src_y_off;    /* source row offset for H-pass active crop rectangle */
 };
 
 struct SiloCopyParams {
@@ -91,15 +92,16 @@ kernel void silo_scale_h_y(texture2d<float, access::read>  in_y    [[texture(0)]
     int sx = row.start;
     uint n = row.count;
 
+    uint sy = gid.y + p.src_y_off;
     float acc = 0.0f;
     for (uint k = 0; k < n; k++) {
-        float s = in_y.read(uint2(uint(sx + int(k)), gid.y)).x;
+        float s = in_y.read(uint2(uint(sx + int(k)), sy)).x;
         acc = fma(s, w[k], acc);
     }
 
     if (p.antiring > 0.0f) {
-        float n0 = in_y.read(uint2(uint(row.near0), gid.y)).x * p.out_scale;
-        float n1 = in_y.read(uint2(uint(row.near1), gid.y)).x * p.out_scale;
+        float n0 = in_y.read(uint2(uint(row.near0), sy)).x * p.out_scale;
+        float n1 = in_y.read(uint2(uint(row.near1), sy)).x * p.out_scale;
         float lo = min(n0, n1);
         float hi = max(n0, n1);
         acc = mix(acc, clamp(acc, lo, hi), p.antiring);
@@ -168,15 +170,16 @@ kernel void silo_scale_h_uv(texture2d<float, access::read>  in_uv   [[texture(0)
     int sx = row.start;
     uint n = row.count;
 
+    uint sy = gid.y + p.src_y_off;
     float2 acc = float2(0.0f);
     for (uint k = 0; k < n; k++) {
-        float2 s = in_uv.read(uint2(uint(sx + int(k)), gid.y)).xy;
+        float2 s = in_uv.read(uint2(uint(sx + int(k)), sy)).xy;
         acc = fma(s, float2(w[k]), acc);
     }
 
     if (p.antiring > 0.0f) {
-        float2 n0 = in_uv.read(uint2(uint(row.near0), gid.y)).xy * p.out_scale;
-        float2 n1 = in_uv.read(uint2(uint(row.near1), gid.y)).xy * p.out_scale;
+        float2 n0 = in_uv.read(uint2(uint(row.near0), sy)).xy * p.out_scale;
+        float2 n1 = in_uv.read(uint2(uint(row.near1), sy)).xy * p.out_scale;
         float2 lo = min(n0, n1);
         float2 hi = max(n0, n1);
         acc = mix(acc, clamp(acc, lo, hi), p.antiring);

@@ -1483,10 +1483,6 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     AVFrame *out;
     int ret;
 
-    /* Zero-copy passthrough when 1:1 and identical pixel format */
-    if (!s->is_scaled && s->passthrough && s->in_fmt == s->out_fmt)
-        return ff_filter_frame(outlink, in);
-
     /* Active source rectangle when input carries AVFrame crop_* metadata.
      * Luma uses the exact (even or odd) crop_left/crop_top origin so excluded
      * border pixels are never read; 4:2:0 chroma spans the enclosing chroma
@@ -1516,8 +1512,13 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     int src_cw  = FFMAX(1, end_cx - crop_cx);
     int src_ch  = FFMAX(1, end_cy - crop_cy);
     int has_crop = (crop_x != 0 || crop_y != 0 || src_w != s->in_w || src_h != s->in_h);
+    int frame_scaled = (s->is_scaled || has_crop);
 
-    if (s->is_scaled) {
+    /* Zero-copy passthrough when uncropped 1:1 and identical pixel format */
+    if (!frame_scaled && s->passthrough && s->in_fmt == s->out_fmt)
+        return ff_filter_frame(outlink, in);
+
+    if (frame_scaled) {
         ret = ensure_scale_plans(s, src_w, src_h, src_cw, src_ch,
                                  crop_x & 1, crop_y & 1, in->chroma_location);
         if (ret < 0) {
@@ -1541,7 +1542,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
 
     out->width  = s->out_w;
     out->height = s->out_h;
-    if (s->is_scaled) {
+    if (frame_scaled) {
         AVRational in_sar = in->sample_aspect_ratio.num ? in->sample_aspect_ratio : inlink->sample_aspect_ratio;
         if (has_crop && in_sar.num > 0 && in_sar.den > 0) {
             av_reduce(&out->sample_aspect_ratio.num,
@@ -1553,6 +1554,8 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
             out->sample_aspect_ratio = outlink->sample_aspect_ratio;
         }
         out->crop_top = out->crop_bottom = out->crop_left = out->crop_right = 0;
+        av_frame_side_data_remove_by_props(&out->side_data, &out->nb_side_data,
+                                           AV_SIDE_DATA_PROP_SIZE_DEPENDENT);
     }
 
     SiloScaleTask task = {
@@ -1575,7 +1578,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     if (nb_jobs < 1)
         nb_jobs = 1;
 
-    if (!s->is_scaled)
+    if (!frame_scaled)
         ff_filter_execute(ctx, scale_1to1_slice, &task, s->job_rets, nb_jobs);
     else
         ff_filter_execute(ctx, scale_ring_slice, &task, s->job_rets, nb_jobs);

@@ -483,9 +483,10 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     int crop_y_odd = crop_y & 1;
     int has_crop = (crop_x != 0 || crop_y != 0 || src_w != in->width || src_h != in->height);
 
+    int frame_scaled = (s->is_scaled || has_crop);
     out->width  = s->out_w;
     out->height = s->out_h;
-    if (s->is_scaled || has_crop) {
+    if (frame_scaled) {
         AVRational in_sar = in->sample_aspect_ratio.num ? in->sample_aspect_ratio : inlink->sample_aspect_ratio;
         if (has_crop && in_sar.num > 0 && in_sar.den > 0) {
             av_reduce(&out->sample_aspect_ratio.num,
@@ -497,6 +498,8 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
             out->sample_aspect_ratio = outlink->sample_aspect_ratio;
         }
         out->crop_top = out->crop_bottom = out->crop_left = out->crop_right = 0;
+        av_frame_side_data_remove_by_props(&out->side_data, &out->nb_side_data,
+                                           AV_SIDE_DATA_PROP_SIZE_DEPENDENT);
     }
 
     cu = s->hwctx->internal->cuda_dl;
@@ -520,7 +523,21 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     CUdeviceptr dst_v = (CUdeviceptr)out->data[2];
 
     int is_downscale = (src_w > s->out_w || src_h > s->out_h);
-    if (!s->is_scaled && !has_crop) {
+    int need_sep = frame_scaled && (s->algo != SILO_SCALE_BILINEAR || is_downscale);
+    if (need_sep && (!s->d_hy || !s->d_huv)) {
+        size_t hy_bytes  = (size_t)s->out_w  * (size_t)s->in_h  * sizeof(uint16_t);
+        size_t huv_bytes = (size_t)s->out_cw * (size_t)s->in_ch * 2 * sizeof(uint16_t);
+        if (!s->d_hy) {
+            ret = CHECK_CU(cu->cuMemAlloc(&s->d_hy, hy_bytes));
+            if (ret < 0) goto fail;
+        }
+        if (!s->d_huv) {
+            ret = CHECK_CU(cu->cuMemAlloc(&s->d_huv, huv_bytes));
+            if (ret < 0) goto fail;
+        }
+        s->tables_valid = 0;
+    }
+    if (!frame_scaled) {
         if (s->in_fmt == AV_PIX_FMT_P010 && s->out_fmt == AV_PIX_FMT_NV12) {
             int w = s->out_w, h = s->out_h, dith = s->effective_dither;
             void *args[] = {
@@ -545,7 +562,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
             ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_1to1_generic, gx, gy, 1, 32, 8, 1,
                                               0, s->hwctx->stream, args, NULL));
         }
-    } else if ((s->algo == SILO_SCALE_BILINEAR && !is_downscale) || !s->d_hy) {
+    } else if (!need_sep) {
         double scale_x = (double)src_w / (double)s->out_w;
         double scale_y = (double)src_h / (double)s->out_h;
         double csx, csy;

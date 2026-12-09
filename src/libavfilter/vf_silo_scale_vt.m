@@ -61,6 +61,7 @@ typedef struct SiloScalePassParams {
     float    dither_scale;
     float    out_scale;
     uint32_t is_p010_out;
+    uint32_t src_y_off;
 } SiloScalePassParams;
 
 typedef struct SiloCopyParams {
@@ -98,7 +99,10 @@ typedef struct SiloScaleVTContext {
     enum AVPixelFormat in_sw_fmt;
     enum AVPixelFormat out_sw_fmt;
     enum AVChromaLocation chroma_loc;
-    int chroma_tables_built;
+    int cur_crop_x, cur_crop_y;
+    int cur_src_w, cur_src_h;
+    int cur_src_cw, cur_src_ch;
+    int tables_valid;
 
     /* Metal & CoreVideo state */
     int metal_initialized;
@@ -212,13 +216,14 @@ static int build_axis_table(AVFilterContext *avctx,
                             id<MTLDevice> dev,
                             int in_dim,
                             int out_dim,
+                            double ratio,
+                            int src_origin,
                             int kernel_id,
                             double shift_in,
                             double shift_out,
                             double bit_scale,
                             SiloAxisTable *tbl)
 {
-    double ratio = (double)in_dim / (double)out_dim;
     double filter_scale = (ratio > 1.0) ? ratio : 1.0;
     double rad = kernel_radius(kernel_id);
     double support = rad * filter_scale;
@@ -282,10 +287,10 @@ static int build_axis_table(AVFilterContext *avctx,
         if ((uint32_t)final_count > stride)
             final_count = (int)stride;
 
-        rows[o].start = c_first + trim_l;
+        rows[o].start = src_origin + c_first + trim_l;
         rows[o].count = (uint32_t)final_count;
-        rows[o].near0 = av_clip((int)floor(center), 0, in_dim - 1);
-        rows[o].near1 = av_clip((int)floor(center) + 1, 0, in_dim - 1);
+        rows[o].near0 = src_origin + av_clip((int)floor(center), 0, in_dim - 1);
+        rows[o].near1 = src_origin + av_clip((int)floor(center) + 1, 0, in_dim - 1);
 
         float *dst_w = weights + (size_t)o * stride;
         for (int k = 0; k < final_count; k++)
@@ -344,34 +349,70 @@ static void chroma_shifts_for_loc(enum AVChromaLocation loc, double *sx, double 
     }
 }
 
-static int build_chroma_tables(AVFilterContext *avctx, enum AVChromaLocation loc)
+static int ensure_scale_tables(AVFilterContext *avctx,
+                               enum AVChromaLocation loc,
+                               int crop_x, int crop_y,
+                               int src_w, int src_h,
+                               int src_cw, int src_ch)
 {
     SiloScaleVTContext *ctx = avctx->priv;
+    if (ctx->tables_valid && ctx->chroma_loc == loc &&
+        ctx->cur_crop_x == crop_x && ctx->cur_crop_y == crop_y &&
+        ctx->cur_src_w == src_w && ctx->cur_src_h == src_h &&
+        ctx->cur_src_cw == src_cw && ctx->cur_src_ch == src_ch) {
+        return 0;
+    }
+
     int ck = (ctx->c_kernel >= 0) ? ctx->c_kernel : ctx->kernel;
     double sx = 0.0, sy = 0.0;
     /* Legal-code-preserving P010<->NV12 ratio: R16Unorm reads (v10 << 6) / 65535;
      * mapping v8 = v10 / 4 requires (v10 << 6) / (4 * 64 * 255) = (v10 << 6) / 65280. */
     double in_bit_scale  = (ctx->in_sw_fmt  == AV_PIX_FMT_P010) ? (65535.0 / 65280.0) : 1.0;
     double out_bit_scale = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? (65280.0 / 65535.0) : 1.0;
+    double scale_x = (double)src_w / (double)ctx->out_w;
+    double scale_y = (double)src_h / (double)ctx->out_h;
+    int crop_cx = crop_x >> 1;
+    int crop_x_odd = crop_x & 1;
+    int crop_y_odd = crop_y & 1;
     int ret;
 
-    ctx->chroma_tables_built = 0;
+    ctx->tables_valid = 0;
     chroma_shifts_for_loc(loc, &sx, &sy);
 
     ret = build_axis_table(avctx, ctx->mtl_device,
-                           ctx->in_w >> 1, ctx->out_w >> 1,
-                           ck, sx, sx, in_bit_scale, &ctx->uv_h);
+                           src_w, ctx->out_w, scale_x, crop_x,
+                           ctx->kernel, 0.0, 0.0, in_bit_scale, &ctx->y_h);
     if (ret < 0)
         return ret;
 
     ret = build_axis_table(avctx, ctx->mtl_device,
-                           ctx->in_h >> 1, ctx->out_h >> 1,
-                           ck, sy, sy, out_bit_scale, &ctx->uv_v);
+                           src_h, ctx->out_h, scale_y, 0,
+                           ctx->kernel, 0.0, 0.0, out_bit_scale, &ctx->y_v);
     if (ret < 0)
         return ret;
 
-    ctx->chroma_loc = loc;
-    ctx->chroma_tables_built = 1;
+    /* Odd luma crop origins lie +0.5 chroma pixels inside the enclosing
+     * chroma plane; subtracting 0.5 from shift_in adds +0.5 to center. */
+    ret = build_axis_table(avctx, ctx->mtl_device,
+                           src_cw, ctx->out_w >> 1, scale_x, crop_cx,
+                           ck, sx - 0.5 * (double)crop_x_odd, sx, in_bit_scale, &ctx->uv_h);
+    if (ret < 0)
+        return ret;
+
+    ret = build_axis_table(avctx, ctx->mtl_device,
+                           src_ch, ctx->out_h >> 1, scale_y, 0,
+                           ck, sy - 0.5 * (double)crop_y_odd, sy, out_bit_scale, &ctx->uv_v);
+    if (ret < 0)
+        return ret;
+
+    ctx->chroma_loc   = loc;
+    ctx->cur_crop_x   = crop_x;
+    ctx->cur_crop_y   = crop_y;
+    ctx->cur_src_w    = src_w;
+    ctx->cur_src_h    = src_h;
+    ctx->cur_src_cw   = src_cw;
+    ctx->cur_src_ch   = src_ch;
+    ctx->tables_valid = 1;
     return 0;
 }
 
@@ -464,10 +505,10 @@ static int init_metal(AVFilterContext *avctx)
     return 0;
 }
 
-static int alloc_intermediates(AVFilterContext *avctx)
+static int ensure_intermediates(AVFilterContext *avctx)
 {
     SiloScaleVTContext *ctx = avctx->priv;
-    if (ctx->in_w == ctx->out_w && ctx->in_h == ctx->out_h)
+    if (ctx->tmp_y && ctx->tmp_uv)
         return 0;
 
     MTLPixelFormat y_fmt  = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? MTLPixelFormatR32Float  : MTLPixelFormatR16Float;
@@ -482,7 +523,7 @@ static int alloc_intermediates(AVFilterContext *avctx)
 
     MTLTextureDescriptor *uvd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:uv_fmt
                                                                                    width:(NSUInteger)(ctx->out_w >> 1)
-                                                                                  height:(NSUInteger)(ctx->in_h >> 1)
+                                                                                  height:(NSUInteger)((ctx->in_h + 1) >> 1)
                                                                                mipmapped:NO];
     uvd.storageMode = MTLStorageModePrivate;
     uvd.usage       = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
@@ -502,7 +543,7 @@ static av_cold int silo_scale_vt_init(AVFilterContext *avctx)
 {
     SiloScaleVTContext *ctx = avctx->priv;
     ctx->chroma_loc = AVCHROMA_LOC_LEFT;
-    ctx->chroma_tables_built = 0;
+    ctx->tables_valid = 0;
     return 0;
 }
 
@@ -641,26 +682,13 @@ static int silo_scale_vt_config_output(AVFilterLink *outlink)
             return err;
 
         if (ctx->in_w != ctx->out_w || ctx->in_h != ctx->out_h) {
-            double in_bit_scale  = (ctx->in_sw_fmt  == AV_PIX_FMT_P010) ? (65535.0 / 65280.0) : 1.0;
-            double out_bit_scale = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? (65280.0 / 65535.0) : 1.0;
-
-            err = build_axis_table(avctx, ctx->mtl_device,
-                                   ctx->in_w, ctx->out_w,
-                                   ctx->kernel, 0.0, 0.0, in_bit_scale, &ctx->y_h);
+            err = ensure_scale_tables(avctx, AVCHROMA_LOC_LEFT, 0, 0,
+                                      ctx->in_w, ctx->in_h,
+                                      (ctx->in_w + 1) >> 1, (ctx->in_h + 1) >> 1);
             if (err < 0)
                 return err;
 
-            err = build_axis_table(avctx, ctx->mtl_device,
-                                   ctx->in_h, ctx->out_h,
-                                   ctx->kernel, 0.0, 0.0, out_bit_scale, &ctx->y_v);
-            if (err < 0)
-                return err;
-
-            err = build_chroma_tables(avctx, AVCHROMA_LOC_LEFT);
-            if (err < 0)
-                return err;
-
-            err = alloc_intermediates(avctx);
+            err = ensure_intermediates(avctx);
             if (err < 0)
                 return err;
         }
@@ -723,9 +751,49 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
         return AVERROR(EINVAL);
     }
 
-    /* Zero-cost passthrough */
-    if (ctx->in_w == ctx->out_w && ctx->in_h == ctx->out_h && ctx->in_sw_fmt == ctx->out_sw_fmt)
+    /* Extract active source rectangle from AVFrame crop_* before scaling. */
+    size_t cl = input->crop_left;
+    size_t cr = input->crop_right;
+    size_t ct = input->crop_top;
+    size_t cb = input->crop_bottom;
+    int crop_x = 0, crop_y = 0, src_w = ctx->in_w, src_h = ctx->in_h;
+    if (cl < (size_t)input->width && cr < (size_t)input->width - cl &&
+        ct < (size_t)input->height && cb < (size_t)input->height - ct) {
+        int cand_x = (int)cl;
+        int cand_y = (int)ct;
+        int cand_w = (int)((size_t)input->width  - cl - cr);
+        int cand_h = (int)((size_t)input->height - ct - cb);
+        if (cand_w > 0 && cand_h > 0 && cand_x + cand_w <= ctx->in_w && cand_y + cand_h <= ctx->in_h) {
+            crop_x = cand_x;
+            crop_y = cand_y;
+            src_w  = cand_w;
+            src_h  = cand_h;
+        }
+    }
+    int in_cw    = (ctx->in_w + 1) >> 1;
+    int in_ch    = (ctx->in_h + 1) >> 1;
+    int crop_cx  = crop_x >> 1;
+    int crop_cy  = crop_y >> 1;
+    int end_cx   = FFMIN(in_cw, (crop_x + src_w + 1) >> 1);
+    int end_cy   = FFMIN(in_ch, (crop_y + src_h + 1) >> 1);
+    int src_cw   = FFMAX(1, end_cx - crop_cx);
+    int src_ch   = FFMAX(1, end_cy - crop_cy);
+    int has_crop = (crop_x != 0 || crop_y != 0 || src_w != ctx->in_w || src_h != ctx->in_h);
+    int needs_scale = (src_w != ctx->out_w || src_h != ctx->out_h || has_crop);
+
+    /* Zero-cost passthrough when uncropped 1:1 and format matches */
+    if (!needs_scale && ctx->in_sw_fmt == ctx->out_sw_fmt)
         return ff_filter_frame(outlink, input);
+
+    if (!ctx->metal_initialized) {
+        @autoreleasepool {
+            err = init_metal(avctx);
+        }
+        if (err < 0) {
+            av_frame_free(&input);
+            return err;
+        }
+    }
 
     output = ff_get_video_buffer(outlink, outlink->w, outlink->h);
     if (!output) {
@@ -739,24 +807,22 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
 
     output->width  = outlink->w;
     output->height = outlink->h;
-    output->sample_aspect_ratio = outlink->sample_aspect_ratio;
-    if (ctx->out_w != ctx->in_w || ctx->out_h != ctx->in_h) {
-        size_t cl = (size_t)av_rescale((int64_t)FFMIN(output->crop_left,   (size_t)ctx->in_w), ctx->out_w, ctx->in_w);
-        size_t cr = (size_t)av_rescale((int64_t)FFMIN(output->crop_right,  (size_t)ctx->in_w), ctx->out_w, ctx->in_w);
-        size_t ct = (size_t)av_rescale((int64_t)FFMIN(output->crop_top,    (size_t)ctx->in_h), ctx->out_h, ctx->in_h);
-        size_t cb = (size_t)av_rescale((int64_t)FFMIN(output->crop_bottom, (size_t)ctx->in_h), ctx->out_h, ctx->in_h);
-        if (cl + cr >= (size_t)ctx->out_w) {
-            cl = FFMIN(cl, (size_t)ctx->out_w - 1);
-            cr = FFMIN(cr, (size_t)ctx->out_w - 1 - cl);
+    if (needs_scale) {
+        AVRational in_sar = input->sample_aspect_ratio.num ? input->sample_aspect_ratio : inlink->sample_aspect_ratio;
+        if (has_crop && in_sar.num > 0 && in_sar.den > 0) {
+            av_reduce(&output->sample_aspect_ratio.num,
+                      &output->sample_aspect_ratio.den,
+                      (int64_t)in_sar.num * src_w * ctx->out_h,
+                      (int64_t)in_sar.den * ctx->out_w * src_h,
+                      INT_MAX);
+        } else {
+            output->sample_aspect_ratio = outlink->sample_aspect_ratio;
         }
-        if (ct + cb >= (size_t)ctx->out_h) {
-            ct = FFMIN(ct, (size_t)ctx->out_h - 1);
-            cb = FFMIN(cb, (size_t)ctx->out_h - 1 - ct);
-        }
-        output->crop_left   = cl;
-        output->crop_right  = cr;
-        output->crop_top    = ct;
-        output->crop_bottom = cb;
+        output->crop_left = output->crop_right = output->crop_top = output->crop_bottom = 0;
+        av_frame_side_data_remove_by_props(&output->side_data, &output->nb_side_data,
+                                           AV_SIDE_DATA_PROP_SIZE_DEPENDENT);
+    } else {
+        output->sample_aspect_ratio = outlink->sample_aspect_ratio;
     }
 
     {
@@ -789,15 +855,16 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
         float dither_scale = (use_dither && ctx->out_sw_fmt == AV_PIX_FMT_NV12) ? (1.0f / 255.0f) : 0.0f;
 
         @autoreleasepool {
-            if (ctx->in_w != ctx->out_w || ctx->in_h != ctx->out_h) {
+            if (needs_scale) {
                 enum AVChromaLocation fl = (input->chroma_location != AVCHROMA_LOC_UNSPECIFIED)
                                                ? input->chroma_location
                                                : AVCHROMA_LOC_LEFT;
-                if (!ctx->chroma_tables_built || fl != ctx->chroma_loc) {
-                    err = build_chroma_tables(avctx, fl);
-                    if (err < 0)
-                        goto fail;
-                }
+                err = ensure_intermediates(avctx);
+                if (err < 0)
+                    goto fail;
+                err = ensure_scale_tables(avctx, fl, crop_x, crop_y, src_w, src_h, src_cw, src_ch);
+                if (err < 0)
+                    goto fail;
             }
 
             id<MTLCommandBuffer> cmd = [ctx->mtl_queue commandBufferWithUnretainedReferences];
@@ -814,8 +881,8 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
             MTLSize tg = MTLSizeMake(16, 8, 1);
 
             uint32_t is_p010_out = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? 1u : 0u;
-            if (ctx->in_w == ctx->out_w && ctx->in_h == ctx->out_h) {
-                /* 1:1 format convert (P010 <-> NV12) */
+            if (!needs_scale) {
+                /* 1:1 uncropped format convert (P010 <-> NV12) */
                 float in_sc  = (ctx->in_sw_fmt  == AV_PIX_FMT_P010) ? (65535.0f / 65280.0f) : 1.0f;
                 float out_sc = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? (65280.0f / 65535.0f) : 1.0f;
                 SiloCopyParams cp = {
@@ -841,12 +908,13 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                 /* Pass 1A: Horizontal Y */
                 SiloScalePassParams p_hy = {
                     .out_w        = (uint32_t)ctx->out_w,
-                    .out_h        = (uint32_t)ctx->in_h,
+                    .out_h        = (uint32_t)src_h,
                     .stride       = ctx->y_h.stride,
                     .antiring     = ar,
                     .dither_scale = 0.0f,
                     .out_scale    = in_bit_sc,
                     .is_p010_out  = 0u,
+                    .src_y_off    = (uint32_t)crop_y,
                 };
                 [enc setComputePipelineState:ctx->pso_h_y];
                 [enc setTexture:in_y_tex   atIndex:0];
@@ -854,18 +922,19 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                 [enc setBuffer:ctx->y_h.rows_buf    offset:0 atIndex:0];
                 [enc setBuffer:ctx->y_h.weights_buf offset:0 atIndex:1];
                 [enc setBytes:&p_hy length:sizeof(p_hy) atIndex:2];
-                [enc dispatchThreads:MTLSizeMake(ctx->out_w, ctx->in_h, 1)
+                [enc dispatchThreads:MTLSizeMake(ctx->out_w, src_h, 1)
                     threadsPerThreadgroup:tg];
 
                 /* Pass 1B: Horizontal UV */
                 SiloScalePassParams p_huv = {
                     .out_w        = (uint32_t)(ctx->out_w >> 1),
-                    .out_h        = (uint32_t)(ctx->in_h  >> 1),
+                    .out_h        = (uint32_t)src_ch,
                     .stride       = ctx->uv_h.stride,
                     .antiring     = ar,
                     .dither_scale = 0.0f,
                     .out_scale    = in_bit_sc,
                     .is_p010_out  = 0u,
+                    .src_y_off    = (uint32_t)crop_cy,
                 };
                 [enc setComputePipelineState:ctx->pso_h_uv];
                 [enc setTexture:in_uv_tex   atIndex:0];
@@ -873,7 +942,7 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                 [enc setBuffer:ctx->uv_h.rows_buf    offset:0 atIndex:0];
                 [enc setBuffer:ctx->uv_h.weights_buf offset:0 atIndex:1];
                 [enc setBytes:&p_huv length:sizeof(p_huv) atIndex:2];
-                [enc dispatchThreads:MTLSizeMake(ctx->out_w >> 1, ctx->in_h >> 1, 1)
+                [enc dispatchThreads:MTLSizeMake(ctx->out_w >> 1, src_ch, 1)
                     threadsPerThreadgroup:tg];
 
                 /* Pass 2A: Vertical Y */
@@ -885,6 +954,7 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     .dither_scale = dither_scale,
                     .out_scale    = out_bit_sc,
                     .is_p010_out  = is_p010_out,
+                    .src_y_off    = 0u,
                 };
                 [enc setComputePipelineState:ctx->pso_v_y];
                 [enc setTexture:ctx->tmp_y atIndex:0];
@@ -904,6 +974,7 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     .dither_scale = dither_scale,
                     .out_scale    = out_bit_sc,
                     .is_p010_out  = is_p010_out,
+                    .src_y_off    = 0u,
                 };
                 [enc setComputePipelineState:ctx->pso_v_uv];
                 [enc setTexture:ctx->tmp_uv atIndex:0];

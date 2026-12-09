@@ -340,6 +340,71 @@ static cl_mem create_intermediate_image_cl(AVFilterContext *avctx,
     return NULL;
 }
 
+static int ensure_opencl_separable(AVFilterContext *avctx)
+{
+    SiloScaleOpenCLContext *ctx = avctx->priv;
+    cl_int cle;
+    int err;
+
+    if (ctx->kernel_h_y && ctx->kernel_h_uv && ctx->kernel_v_y && ctx->kernel_v_uv &&
+        ctx->horiz_y_img && ctx->horiz_uv_img)
+        return 0;
+
+    const char *huv_name = (ctx->in_planes == 2) ? "silo_scale_h_uv_sp_cl" : "silo_scale_h_uv_p_cl";
+    const char *vuv_name = (ctx->out_planes == 2) ? "silo_scale_v_uv_sp_cl" : "silo_scale_v_uv_p_cl";
+
+    if (!ctx->kernel_h_y) {
+        ctx->kernel_h_y = clCreateKernel(ctx->ocf.program, "silo_scale_h_y_cl", &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create kernel_h_y failed: %d\n", cle);
+    }
+    if (!ctx->kernel_h_uv) {
+        ctx->kernel_h_uv = clCreateKernel(ctx->ocf.program, huv_name, &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create %s failed: %d\n", huv_name, cle);
+    }
+    if (!ctx->kernel_v_y) {
+        ctx->kernel_v_y = clCreateKernel(ctx->ocf.program, "silo_scale_v_y_cl", &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create kernel_v_y failed: %d\n", cle);
+    }
+    if (!ctx->kernel_v_uv) {
+        ctx->kernel_v_uv = clCreateKernel(ctx->ocf.program, vuv_name, &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create %s failed: %d\n", vuv_name, cle);
+    }
+
+    if (!ctx->horiz_y_img) {
+        cl_image_desc desc_hy = { .image_type = CL_MEM_OBJECT_IMAGE2D, .image_width = (size_t)ctx->out_w, .image_height = (size_t)ctx->in_h };
+        ctx->horiz_y_img = create_intermediate_image_cl(avctx, ctx->ocf.hwctx->context,
+                                                        CL_R, &desc_hy, &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: alloc horiz_y_img failed: %d\n", cle);
+    }
+    if (!ctx->horiz_uv_img) {
+        cl_image_desc desc_huv = { .image_type = CL_MEM_OBJECT_IMAGE2D, .image_width = (size_t)ctx->out_cw, .image_height = (size_t)ctx->in_ch };
+        ctx->horiz_uv_img = create_intermediate_image_cl(avctx, ctx->ocf.hwctx->context,
+                                                         CL_RG, &desc_huv, &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: alloc horiz_uv_img failed: %d\n", cle);
+    }
+
+    ctx->tables_valid = 0;
+    return 0;
+fail:
+    return err;
+}
+
+static int ensure_opencl_fast(AVFilterContext *avctx)
+{
+    SiloScaleOpenCLContext *ctx = avctx->priv;
+    cl_int cle;
+    int err;
+
+    if (ctx->kernel_fast)
+        return 0;
+
+    ctx->kernel_fast = clCreateKernel(ctx->ocf.program, "silo_scale_fast_sp_to_sp_cl", &cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create kernel_fast failed: %d\n", cle);
+    return 0;
+fail:
+    return err;
+}
+
 static int init_cl(AVFilterContext *avctx)
 {
     SiloScaleOpenCLContext *ctx = avctx->priv;
@@ -355,33 +420,13 @@ static int init_cl(AVFilterContext *avctx)
     CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: clCreateCommandQueue failed: %d\n", cle);
 
     if (ctx->use_separable) {
-        const char *huv_name = (ctx->in_planes == 2) ? "silo_scale_h_uv_sp_cl" : "silo_scale_h_uv_p_cl";
-        const char *vuv_name = (ctx->out_planes == 2) ? "silo_scale_v_uv_sp_cl" : "silo_scale_v_uv_p_cl";
-
-        ctx->kernel_h_y  = clCreateKernel(ctx->ocf.program, "silo_scale_h_y_cl", &cle);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create kernel_h_y failed: %d\n", cle);
-        ctx->kernel_h_uv = clCreateKernel(ctx->ocf.program, huv_name, &cle);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create %s failed: %d\n", huv_name, cle);
-        ctx->kernel_v_y  = clCreateKernel(ctx->ocf.program, "silo_scale_v_y_cl", &cle);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create kernel_v_y failed: %d\n", cle);
-        ctx->kernel_v_uv = clCreateKernel(ctx->ocf.program, vuv_name, &cle);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create %s failed: %d\n", vuv_name, cle);
-
-        cl_image_desc desc_hy  = { .image_type = CL_MEM_OBJECT_IMAGE2D, .image_width = (size_t)ctx->out_w,  .image_height = (size_t)ctx->in_h  };
-        cl_image_desc desc_huv = { .image_type = CL_MEM_OBJECT_IMAGE2D, .image_width = (size_t)ctx->out_cw, .image_height = (size_t)ctx->in_ch };
-
-        ctx->horiz_y_img = create_intermediate_image_cl(avctx, ctx->ocf.hwctx->context,
-                                                        CL_R, &desc_hy, &cle);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: alloc horiz_y_img failed: %d\n", cle);
-
-        ctx->horiz_uv_img = create_intermediate_image_cl(avctx, ctx->ocf.hwctx->context,
-                                                         CL_RG, &desc_huv, &cle);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: alloc horiz_uv_img failed: %d\n", cle);
-
-        ctx->tables_valid = 0;
+        err = ensure_opencl_separable(avctx);
+        if (err < 0)
+            goto fail;
     } else {
-        ctx->kernel_fast = clCreateKernel(ctx->ocf.program, "silo_scale_fast_sp_to_sp_cl", &cle);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create kernel_fast failed: %d\n", cle);
+        err = ensure_opencl_fast(avctx);
+        if (err < 0)
+            goto fail;
     }
 
     ctx->initialised = 1;
@@ -557,7 +602,11 @@ static int silo_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
     int crop_x_odd = crop_x & 1;
     int crop_y_odd = crop_y & 1;
     int has_crop = (crop_x != 0 || crop_y != 0 || src_w != input->width || src_h != input->height);
-    if (ctx->is_scaled || has_crop) {
+    int frame_scaled = (src_w != ctx->out_w || src_h != ctx->out_h || has_crop);
+    int frame_downscale = (src_w > ctx->out_w || src_h > ctx->out_h);
+    int frame_use_sep = (ctx->in_planes != 2 || ctx->out_planes != 2 ||
+                         (frame_scaled && (ctx->algo != SILO_SCALE_BILINEAR || frame_downscale)));
+    if (frame_scaled) {
         AVRational in_sar = input->sample_aspect_ratio.num ? input->sample_aspect_ratio : inlink->sample_aspect_ratio;
         if (has_crop && in_sar.num > 0 && in_sar.den > 0) {
             av_reduce(&output->sample_aspect_ratio.num,
@@ -569,9 +618,21 @@ static int silo_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
             output->sample_aspect_ratio = outlink->sample_aspect_ratio;
         }
         output->crop_top = output->crop_bottom = output->crop_left = output->crop_right = 0;
+        av_frame_side_data_remove_by_props(&output->side_data, &output->nb_side_data,
+                                           AV_SIDE_DATA_PROP_SIZE_DEPENDENT);
     }
 
-    if (ctx->use_separable) {
+    if (frame_use_sep) {
+        err = ensure_opencl_separable(avctx);
+        if (err < 0)
+            goto fail;
+    } else {
+        err = ensure_opencl_fast(avctx);
+        if (err < 0)
+            goto fail;
+    }
+
+    if (frame_use_sep) {
         enum AVChromaLocation loc = input->chroma_location;
         if (loc == AVCHROMA_LOC_UNSPECIFIED)
             loc = AVCHROMA_LOC_LEFT;
