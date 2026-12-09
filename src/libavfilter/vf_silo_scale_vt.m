@@ -60,6 +60,7 @@ typedef struct SiloScalePassParams {
     float    antiring;
     float    dither_scale;
     float    out_scale;
+    uint32_t is_p010_out;
 } SiloScalePassParams;
 
 typedef struct SiloCopyParams {
@@ -67,6 +68,7 @@ typedef struct SiloCopyParams {
     uint32_t h;
     float    scale;
     float    dither_scale;
+    uint32_t is_p010_out;
 } SiloCopyParams;
 
 typedef struct SiloAxisTable {
@@ -467,14 +469,17 @@ static int alloc_intermediates(AVFilterContext *avctx)
     if (ctx->in_w == ctx->out_w && ctx->in_h == ctx->out_h)
         return 0;
 
-    MTLTextureDescriptor *yd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+    MTLPixelFormat y_fmt  = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? MTLPixelFormatR32Float  : MTLPixelFormatR16Float;
+    MTLPixelFormat uv_fmt = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? MTLPixelFormatRG32Float : MTLPixelFormatRG16Float;
+
+    MTLTextureDescriptor *yd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:y_fmt
                                                                                   width:(NSUInteger)ctx->out_w
                                                                                  height:(NSUInteger)ctx->in_h
                                                                               mipmapped:NO];
     yd.storageMode = MTLStorageModePrivate;
     yd.usage       = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
 
-    MTLTextureDescriptor *uvd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float
+    MTLTextureDescriptor *uvd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:uv_fmt
                                                                                    width:(NSUInteger)(ctx->out_w >> 1)
                                                                                   height:(NSUInteger)(ctx->in_h >> 1)
                                                                                mipmapped:NO];
@@ -807,6 +812,7 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
             }
             MTLSize tg = MTLSizeMake(16, 8, 1);
 
+            uint32_t is_p010_out = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? 1u : 0u;
             if (ctx->in_w == ctx->out_w && ctx->in_h == ctx->out_h) {
                 /* 1:1 format convert (P010 <-> NV12) */
                 float in_sc  = (ctx->in_sw_fmt  == AV_PIX_FMT_P010) ? (65535.0f / 65280.0f) : 1.0f;
@@ -816,6 +822,7 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     .h            = (uint32_t)ctx->out_h,
                     .scale        = in_sc * out_sc,
                     .dither_scale = dither_scale,
+                    .is_p010_out  = is_p010_out,
                 };
                 [enc setComputePipelineState:ctx->pso_copy_1to1];
                 [enc setTexture:in_y_tex   atIndex:0];
@@ -838,6 +845,7 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     .antiring     = ar,
                     .dither_scale = 0.0f,
                     .out_scale    = in_bit_sc,
+                    .is_p010_out  = 0u,
                 };
                 [enc setComputePipelineState:ctx->pso_h_y];
                 [enc setTexture:in_y_tex   atIndex:0];
@@ -856,6 +864,7 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     .antiring     = ar,
                     .dither_scale = 0.0f,
                     .out_scale    = in_bit_sc,
+                    .is_p010_out  = 0u,
                 };
                 [enc setComputePipelineState:ctx->pso_h_uv];
                 [enc setTexture:in_uv_tex   atIndex:0];
@@ -874,6 +883,7 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     .antiring     = ar,
                     .dither_scale = dither_scale,
                     .out_scale    = out_bit_sc,
+                    .is_p010_out  = is_p010_out,
                 };
                 [enc setComputePipelineState:ctx->pso_v_y];
                 [enc setTexture:ctx->tmp_y atIndex:0];
@@ -892,6 +902,7 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     .antiring     = ar,
                     .dither_scale = dither_scale,
                     .out_scale    = out_bit_sc,
+                    .is_p010_out  = is_p010_out,
                 };
                 [enc setComputePipelineState:ctx->pso_v_uv];
                 [enc setTexture:ctx->tmp_uv atIndex:0];

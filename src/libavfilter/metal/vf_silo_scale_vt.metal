@@ -30,6 +30,7 @@ struct SiloScalePassParams {
     float antiring;     /* 0.0 = disabled, 0..1 = anti-ringing blend strength */
     float dither_scale; /* 0.0 = disabled, 1/255.0 for 8-bit NV12 output */
     float out_scale;    /* 1.0 for NV12, 65280/65535 for P010 output (legal 4x shift) */
+    uint  is_p010_out;  /* 1 for P010 R16Unorm/RG16Unorm output, 0 for 8-bit NV12 */
 };
 
 struct SiloCopyParams {
@@ -37,7 +38,14 @@ struct SiloCopyParams {
     uint  h;
     float scale;        /* in_bit_scale * out_bit_scale */
     float dither_scale;
+    uint  is_p010_out;  /* 1 for P010 R16Unorm/RG16Unorm output, 0 for 8-bit NV12 */
 };
+
+static inline float quantize_p010(float v)
+{
+    float v10 = clamp(rint(v * (65535.0f / 64.0f)), 0.0f, 1023.0f);
+    return (v10 * 64.0f) / 65535.0f;
+}
 
 /* 8x8 Bayer ordered dithering matrix in [-0.5, +0.5) */
 constant float k_bayer8x8[64] = {
@@ -69,7 +77,7 @@ static inline float bayer_val(uint x, uint y)
  * Grid: (out_w, in_h)
  */
 kernel void silo_scale_h_y(texture2d<float, access::read>  in_y    [[texture(0)]],
-                           texture2d<half,  access::write> tmp_y   [[texture(1)]],
+                           texture2d<float, access::write> tmp_y   [[texture(1)]],
                            constant SiloAxisRow *rows              [[buffer(0)]],
                            constant float *weights                 [[buffer(1)]],
                            constant SiloScalePassParams &p         [[buffer(2)]],
@@ -97,7 +105,7 @@ kernel void silo_scale_h_y(texture2d<float, access::read>  in_y    [[texture(0)]
         acc = mix(acc, clamp(acc, lo, hi), p.antiring);
     }
 
-    tmp_y.write(half4(half(acc), 0.0h, 0.0h, 1.0h), gid);
+    tmp_y.write(float4(acc, 0.0f, 0.0f, 1.0f), gid);
 }
 
 /*
@@ -105,7 +113,7 @@ kernel void silo_scale_h_y(texture2d<float, access::read>  in_y    [[texture(0)]
  * Grid: (out_w, out_h)
  */
 kernel void silo_scale_v_y(texture2d<float, access::read>  tmp_y   [[texture(0)]],
-                           texture2d<half,  access::write> out_y   [[texture(1)]],
+                           texture2d<float, access::write> out_y   [[texture(1)]],
                            constant SiloAxisRow *rows              [[buffer(0)]],
                            constant float *weights                 [[buffer(1)]],
                            constant SiloScalePassParams &p         [[buffer(2)]],
@@ -137,15 +145,16 @@ kernel void silo_scale_v_y(texture2d<float, access::read>  tmp_y   [[texture(0)]
         acc += bayer_val(gid.x, gid.y) * p.dither_scale;
     }
 
-    out_y.write(half4(half(saturate(acc)), 0.0h, 0.0h, 1.0h), gid);
+    float oy = p.is_p010_out ? quantize_p010(acc) : saturate(acc);
+    out_y.write(float4(oy, 0.0f, 0.0f, 1.0f), gid);
 }
 
 /*
- * Pass 1B: Horizontal chroma resampling (in_uv -> tmp_uv RG16Float).
+ * Pass 1B: Horizontal chroma resampling (in_uv -> tmp_uv RG16Float/RG32Float).
  * Grid: (out_cw, in_ch)
  */
 kernel void silo_scale_h_uv(texture2d<float, access::read>  in_uv   [[texture(0)]],
-                            texture2d<half,  access::write> tmp_uv  [[texture(1)]],
+                            texture2d<float, access::write> tmp_uv  [[texture(1)]],
                             constant SiloAxisRow *rows              [[buffer(0)]],
                             constant float *weights                 [[buffer(1)]],
                             constant SiloScalePassParams &p         [[buffer(2)]],
@@ -173,7 +182,7 @@ kernel void silo_scale_h_uv(texture2d<float, access::read>  in_uv   [[texture(0)
         acc = mix(acc, clamp(acc, lo, hi), p.antiring);
     }
 
-    tmp_uv.write(half4(half(acc.x), half(acc.y), 0.0h, 1.0h), gid);
+    tmp_uv.write(float4(acc.x, acc.y, 0.0f, 1.0f), gid);
 }
 
 /*
@@ -181,7 +190,7 @@ kernel void silo_scale_h_uv(texture2d<float, access::read>  in_uv   [[texture(0)
  * Grid: (out_cw, out_ch)
  */
 kernel void silo_scale_v_uv(texture2d<float, access::read>  tmp_uv  [[texture(0)]],
-                            texture2d<half,  access::write> out_uv  [[texture(1)]],
+                            texture2d<float, access::write> out_uv  [[texture(1)]],
                             constant SiloAxisRow *rows              [[buffer(0)]],
                             constant float *weights                 [[buffer(1)]],
                             constant SiloScalePassParams &p         [[buffer(2)]],
@@ -214,18 +223,18 @@ kernel void silo_scale_v_uv(texture2d<float, access::read>  tmp_uv  [[texture(0)
         acc += float2(d, d);
     }
 
-    float2 o = saturate(acc);
-    out_uv.write(half4(half(o.x), half(o.y), 0.0h, 1.0h), gid);
+    float2 o = p.is_p010_out ? float2(quantize_p010(acc.x), quantize_p010(acc.y)) : saturate(acc);
+    out_uv.write(float4(o.x, o.y, 0.0f, 1.0f), gid);
 }
 
 /*
- * Single-pass 1:1 format convert (e.g. P010 -> NV12) without scaling.
+ * Single-pass 1:1 format convert (e.g. P010 <-> NV12) without scaling.
  * Grid: (w / 2, h / 2)
  */
 kernel void silo_scale_convert_1to1(texture2d<float, access::read>  in_y   [[texture(0)]],
                                     texture2d<float, access::read>  in_uv  [[texture(1)]],
-                                    texture2d<half,  access::write> out_y  [[texture(2)]],
-                                    texture2d<half,  access::write> out_uv [[texture(3)]],
+                                    texture2d<float, access::write> out_y  [[texture(2)]],
+                                    texture2d<float, access::write> out_uv [[texture(3)]],
                                     constant SiloCopyParams &p             [[buffer(0)]],
                                     uint2 gid [[thread_position_in_grid]])
 {
@@ -252,10 +261,23 @@ kernel void silo_scale_convert_1to1(texture2d<float, access::read>  in_y   [[tex
         uv += float2(dc, dc);
     }
 
-    out_y.write(half4(half(saturate(y00)), 0.0h, 0.0h, 1.0h), uint2(x,     y    ));
-    out_y.write(half4(half(saturate(y10)), 0.0h, 0.0h, 1.0h), uint2(x + 1, y    ));
-    out_y.write(half4(half(saturate(y01)), 0.0h, 0.0h, 1.0h), uint2(x,     y + 1));
-    out_y.write(half4(half(saturate(y11)), 0.0h, 0.0h, 1.0h), uint2(x + 1, y + 1));
-    float2 uvc = saturate(uv);
-    out_uv.write(half4(half(uvc.x), half(uvc.y), 0.0h, 1.0h), gid);
+    if (p.is_p010_out) {
+        y00 = quantize_p010(y00);
+        y10 = quantize_p010(y10);
+        y01 = quantize_p010(y01);
+        y11 = quantize_p010(y11);
+        uv  = float2(quantize_p010(uv.x), quantize_p010(uv.y));
+    } else {
+        y00 = saturate(y00);
+        y10 = saturate(y10);
+        y01 = saturate(y01);
+        y11 = saturate(y11);
+        uv  = saturate(uv);
+    }
+
+    out_y.write(float4(y00, 0.0f, 0.0f, 1.0f), uint2(x,     y    ));
+    out_y.write(float4(y10, 0.0f, 0.0f, 1.0f), uint2(x + 1, y    ));
+    out_y.write(float4(y01, 0.0f, 0.0f, 1.0f), uint2(x,     y + 1));
+    out_y.write(float4(y11, 0.0f, 0.0f, 1.0f), uint2(x + 1, y + 1));
+    out_uv.write(float4(uv.x, uv.y, 0.0f, 1.0f), gid);
 }
