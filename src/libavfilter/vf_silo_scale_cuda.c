@@ -572,6 +572,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
             s->cur_src_w != src_w || s->cur_src_h != src_h ||
             s->cur_src_cw != src_cw || s->cur_src_ch != src_ch ||
             s->cur_crop_x_odd != crop_x_odd || s->cur_crop_y_odd != crop_y_odd) {
+            s->tables_valid = 0;
             double scale_x = (double)src_w / (double)s->out_w;
             double scale_y = (double)src_h / (double)s->out_h;
             double csx, csy;

@@ -355,6 +355,7 @@ static int build_chroma_tables(AVFilterContext *avctx, enum AVChromaLocation loc
     double out_bit_scale = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? (65280.0 / 65535.0) : 1.0;
     int ret;
 
+    ctx->chroma_tables_built = 0;
     chroma_shifts_for_loc(loc, &sx, &sy);
 
     ret = build_axis_table(avctx, ctx->mtl_device,

@@ -579,6 +579,7 @@ static int silo_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
             ctx->cur_crop_x != crop_x || ctx->cur_crop_y != crop_y ||
             ctx->cur_src_w != src_w || ctx->cur_src_h != src_h ||
             ctx->cur_src_cw != src_cw || ctx->cur_src_ch != src_ch) {
+            ctx->tables_valid = 0;
             double scale_x = (double)src_w / (double)ctx->out_w;
             double scale_y = (double)src_h / (double)ctx->out_h;
             double csx, csy;
