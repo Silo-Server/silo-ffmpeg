@@ -407,7 +407,7 @@ static av_cold int config_props(AVFilterLink *outlink)
 
     free_gpu_buffers(ctx);
 
-    if (s->is_scaled && s->algo != SILO_SCALE_BILINEAR) {
+    if (s->is_scaled && (s->algo != SILO_SCALE_BILINEAR || s->out_w < s->in_w || s->out_h < s->in_h)) {
         size_t hy_bytes  = (size_t)s->out_w  * (size_t)s->in_h  * sizeof(uint16_t);
         size_t huv_bytes = (size_t)s->out_cw * (size_t)s->in_ch * 2 * sizeof(uint16_t);
         ret = CHECK_CU(cu->cuMemAlloc(&s->d_hy, hy_bytes));
@@ -492,6 +492,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     CUdeviceptr dst_u = (CUdeviceptr)out->data[1];
     CUdeviceptr dst_v = (CUdeviceptr)out->data[2];
 
+    int is_downscale = (src_w > s->out_w || src_h > s->out_h);
     if (!s->is_scaled && !has_crop) {
         if (s->in_fmt == AV_PIX_FMT_P010 && s->out_fmt == AV_PIX_FMT_NV12) {
             int w = s->out_w, h = s->out_h, dith = s->effective_dither;
@@ -517,7 +518,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
             ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_1to1_generic, gx, gy, 1, 32, 8, 1,
                                               0, s->hwctx->stream, args, NULL));
         }
-    } else if (s->algo == SILO_SCALE_BILINEAR || !s->d_hy) {
+    } else if ((s->algo == SILO_SCALE_BILINEAR && !is_downscale) || !s->d_hy) {
         double csx, csy;
         silo_scale_chroma_shifts_420(in->chroma_location,
                                      (double)src_cw / (double)s->out_cw,

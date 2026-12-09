@@ -4,13 +4,14 @@ Subject: [PATCH 1/2] avcodec/videotoolboxenc: expose VBR+VBV, lookahead, CQ, and
 Exposes Apple Silicon VideoToolbox rate-control and analysis properties on
 H.264 and HEVC encoders (-vbr, -vbv_buf_dur, -vbv_init_delay, -lookahead,
 -cq), passes ExpectedFrameRate, widens legacy DataRateLimits using bufsize,
-and skips DataRateLimits when LookAheadFrames is active in ABR fallback mode
-(preventing VTCompressionSessionPrepareToEncodeFrames error -17691 on macOS 15).
+and skips LookAheadFrames in legacy ABR mode when explicit -maxrate requires
+DataRateLimits (preventing VTCompressionSessionPrepareToEncodeFrames error
+-17691 without silently dropping the requested bitrate ceiling).
 
 SPDX-License-Identifier: LGPL-2.1-or-later
 ---
 diff --git a/libavcodec/videotoolboxenc.c b/libavcodec/videotoolboxenc.c
-index 473711f..12bb419 100644
+index 473711f..0b8ed9d 100644
 --- a/libavcodec/videotoolboxenc.c
 +++ b/libavcodec/videotoolboxenc.c
 @@ -128,6 +128,12 @@ static struct{
@@ -59,13 +60,12 @@ index 473711f..12bb419 100644
      void         *nums[2];
  
      int status = VTCompressionSessionCreate(kCFAllocatorDefault,
-@@ -1247,7 +1263,31 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
+@@ -1247,7 +1263,30 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
          return AVERROR_EXTERNAL;
      }
  
 -    if (avctx->flags & AV_CODEC_FLAG_QSCALE || avctx->global_quality > 0) {
 +    bool used_vbr_vbv = false;
-+    bool lookahead_active = false;
 +    bool is_avc_or_hevc = (vtctx->codec_id == AV_CODEC_ID_H264 || vtctx->codec_id == AV_CODEC_ID_HEVC);
 +
 +    if (vtctx->cq >= 0.0 && is_avc_or_hevc) {
@@ -92,7 +92,7 @@ index 473711f..12bb419 100644
          float factor = (avctx->flags & AV_CODEC_FLAG_QSCALE) ?
                         FF_QP2LAMBDA * 100.0f : 100.0f;
          Float32 quality = fminf(avctx->global_quality / factor, 1.0f);
-@@ -1260,27 +1300,49 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
+@@ -1260,27 +1299,49 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
                                        kVTCompressionPropertyKey_Quality,
                                        quality_num);
          CFRelease(quality_num);
@@ -159,7 +159,7 @@ index 473711f..12bb419 100644
      }
  
      if (status) {
-@@ -1288,6 +1350,51 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
+@@ -1288,6 +1349,51 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
          return AVERROR_EXTERNAL;
      }
  
@@ -211,127 +211,66 @@ index 473711f..12bb419 100644
      if (vtctx->prio_speed >= 0) {
          status = VTSessionSetProperty(vtctx->session,
                                        compat_keys.kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
-@@ -1297,50 +1404,80 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
+@@ -1297,19 +1403,52 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
          }
      }
  
 -    if ((vtctx->codec_id == AV_CODEC_ID_H264 || vtctx->codec_id == AV_CODEC_ID_HEVC)
 -            && max_rate > 0) {
 -        bytes_per_second_value = max_rate >> 3;
--        bytes_per_second = CFNumberCreate(kCFAllocatorDefault,
--                                          kCFNumberSInt64Type,
--                                          &bytes_per_second_value);
--        if (!bytes_per_second) {
--            return AVERROR(ENOMEM);
--        }
--        one_second_value = 1;
--        one_second = CFNumberCreate(kCFAllocatorDefault,
--                                    kCFNumberSInt64Type,
--                                    &one_second_value);
--        if (!one_second) {
--            CFRelease(bytes_per_second);
--            return AVERROR(ENOMEM);
++    bool need_legacy_drl = (!used_vbr_vbv && !constant_bit_rate && is_avc_or_hevc && max_rate > 0);
 +    if (vtctx->lookahead >= 0 && is_avc_or_hevc) {
-+        CFNumberRef la_num = CFNumberCreate(kCFAllocatorDefault,
-+                                            kCFNumberIntType,
-+                                            &vtctx->lookahead);
-+        if (!la_num) return AVERROR(ENOMEM);
-+        status = VTSessionSetProperty(vtctx->session,
-+                                      compat_keys.kVTCompressionPropertyKey_SuggestedLookAheadFrameCount,
-+                                      la_num);
-+        CFRelease(la_num);
-+        if (status == noErr) {
-+            lookahead_active = vtctx->lookahead > 0;
-+        } else if (status == kVTPropertyNotSupportedErr) {
-+            av_log(avctx, AV_LOG_INFO,
-+                   "This device does not support the lookahead option. Value ignored.\n");
-+            status = 0;
++        if (need_legacy_drl && vtctx->lookahead > 0) {
++            /* VideoToolbox rejects DataRateLimits combined with SuggestedLookAheadFrameCount
++             * (PrepareToEncodeFrames returns -17691). Preserve explicit -maxrate enforcement
++             * in legacy ABR mode by skipping LookAheadFrames. */
++            av_log(avctx, AV_LOG_WARNING,
++                   "Skipping lookahead (%d) because -maxrate uses DataRateLimits in ABR mode.\n",
++                   vtctx->lookahead);
 +        } else {
-+            av_log(avctx, AV_LOG_WARNING, "Error setting lookahead: %d. Ignoring.\n", status);
-+            status = 0;
-         }
--        nums[0] = (void *)bytes_per_second;
--        nums[1] = (void *)one_second;
--        data_rate_limits = CFArrayCreate(kCFAllocatorDefault,
--                                         (const void **)nums,
--                                         2,
--                                         &kCFTypeArrayCallBacks);
++            CFNumberRef la_num = CFNumberCreate(kCFAllocatorDefault,
++                                                kCFNumberIntType,
++                                                &vtctx->lookahead);
++            if (!la_num) return AVERROR(ENOMEM);
++            status = VTSessionSetProperty(vtctx->session,
++                                          compat_keys.kVTCompressionPropertyKey_SuggestedLookAheadFrameCount,
++                                          la_num);
++            CFRelease(la_num);
++            if (status == kVTPropertyNotSupportedErr) {
++                av_log(avctx, AV_LOG_INFO,
++                       "This device does not support the lookahead option. Value ignored.\n");
++                status = 0;
++            } else if (status != noErr) {
++                av_log(avctx, AV_LOG_WARNING, "Error setting lookahead: %d. Ignoring.\n", status);
++                status = 0;
++            }
++        }
 +    }
 +
-+    if (!used_vbr_vbv && !constant_bit_rate && is_avc_or_hevc && max_rate > 0) {
-+        if (lookahead_active) {
-+            /* VideoToolbox rejects DataRateLimits combined with SuggestedLookAheadFrameCount
-+             * (PrepareToEncodeFrames returns -17691). When -vbr falls back to ABR on macOS 15,
-+             * keep LookAhead active and omit legacy DataRateLimits. */
-+            av_log(avctx, AV_LOG_INFO,
-+                   "Skipping DataRateLimits because LookAheadFrames is active in ABR mode.\n");
-+        } else {
-+            double limit_dur = 1.0;
-+            if (avctx->rc_buffer_size > 0) {
-+                double buf_dur = (double)avctx->rc_buffer_size / (double)max_rate;
-+                if (buf_dur > 1.0)
-+                    limit_dur = buf_dur;
-+            }
-+            bytes_per_second_value = (int64_t)((double)(max_rate >> 3) * limit_dur);
-+            bytes_per_second = CFNumberCreate(kCFAllocatorDefault,
-+                                              kCFNumberSInt64Type,
-+                                              &bytes_per_second_value);
-+            if (!bytes_per_second) {
-+                return AVERROR(ENOMEM);
-+            }
-+            one_second = CFNumberCreate(kCFAllocatorDefault,
-+                                        kCFNumberFloat64Type,
-+                                        &limit_dur);
-+            if (!one_second) {
-+                CFRelease(bytes_per_second);
-+                return AVERROR(ENOMEM);
-+            }
-+            nums[0] = (void *)bytes_per_second;
-+            nums[1] = (void *)one_second;
-+            data_rate_limits = CFArrayCreate(kCFAllocatorDefault,
-+                                             (const void **)nums,
-+                                             2,
-+                                             &kCFTypeArrayCallBacks);
-+
-+            if (!data_rate_limits) {
-+                CFRelease(bytes_per_second);
-+                CFRelease(one_second);
-+                return AVERROR(ENOMEM);
-+            }
-+            status = VTSessionSetProperty(vtctx->session,
-+                                          kVTCompressionPropertyKey_DataRateLimits,
-+                                          data_rate_limits);
- 
--        if (!data_rate_limits) {
-             CFRelease(bytes_per_second);
-             CFRelease(one_second);
--            return AVERROR(ENOMEM);
--        }
--        status = VTSessionSetProperty(vtctx->session,
--                                      kVTCompressionPropertyKey_DataRateLimits,
--                                      data_rate_limits);
--
--        CFRelease(bytes_per_second);
--        CFRelease(one_second);
--        CFRelease(data_rate_limits);
-+            CFRelease(data_rate_limits);
- 
--        if (status) {
--            av_log(avctx, AV_LOG_ERROR, "Error setting max bitrate property: %d\n", status);
--            // kVTCompressionPropertyKey_DataRateLimits is available for HEVC
--            // now but not on old release. There is no document about since
--            // when. So ignore the error if it failed for hevc.
--            if (vtctx->codec_id != AV_CODEC_ID_HEVC)
--                return AVERROR_EXTERNAL;
-+            if (status) {
-+                av_log(avctx, AV_LOG_ERROR, "Error setting max bitrate property: %d\n", status);
-+                if (vtctx->codec_id != AV_CODEC_ID_HEVC)
-+                    return AVERROR_EXTERNAL;
-+            }
++    if (need_legacy_drl) {
++        double limit_dur = 1.0;
++        if (avctx->rc_buffer_size > 0) {
++            double buf_dur = (double)avctx->rc_buffer_size / (double)max_rate;
++            if (buf_dur > 1.0)
++                limit_dur = buf_dur;
++        }
++        bytes_per_second_value = (int64_t)((double)(max_rate >> 3) * limit_dur);
+         bytes_per_second = CFNumberCreate(kCFAllocatorDefault,
+                                           kCFNumberSInt64Type,
+                                           &bytes_per_second_value);
+         if (!bytes_per_second) {
+             return AVERROR(ENOMEM);
          }
-     }
- 
-@@ -1525,12 +1662,12 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
+-        one_second_value = 1;
+         one_second = CFNumberCreate(kCFAllocatorDefault,
+-                                    kCFNumberSInt64Type,
+-                                    &one_second_value);
++                                    kCFNumberFloat64Type,
++                                    &limit_dur);
+         if (!one_second) {
+             CFRelease(bytes_per_second);
+             return AVERROR(ENOMEM);
+@@ -1525,12 +1664,12 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
          }
      }
  
@@ -347,7 +286,7 @@ index 473711f..12bb419 100644
              av_log(avctx, AV_LOG_ERROR, "Error setting 'allow frame reordering' property: %d\n", status);
              return AVERROR_EXTERNAL;
          }
-@@ -1625,6 +1762,21 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
+@@ -1625,6 +1764,21 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
                                          vtctx->spatialaq ? kVTQPModulationLevel_Default : kVTQPModulationLevel_Disable);
      }
  
@@ -369,7 +308,7 @@ index 473711f..12bb419 100644
      status = VTCompressionSessionPrepareToEncodeFrames(vtctx->session);
      if (status) {
          av_log(avctx, AV_LOG_ERROR, "Cannot prepare encoder: %d\n", status);
-@@ -2746,6 +2898,11 @@ static const AVOption h264_options[] = {
+@@ -2746,6 +2900,11 @@ static const AVOption h264_options[] = {
      { "a53cc", "Use A53 Closed Captions (if available)", OFFSET(a53_cc), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, VE },
  
      { "constant_bit_rate", "Require constant bit rate (macOS 13 or newer)", OFFSET(constant_bit_rate), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VE },
@@ -381,7 +320,7 @@ index 473711f..12bb419 100644
      { "max_slice_bytes", "Set the maximum number of bytes in an H.264 slice.", OFFSET(max_slice_bytes), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, INT_MAX, VE },
      COMMON_OPTIONS
      { NULL },
-@@ -2792,6 +2949,11 @@ static const AVOption hevc_options[] = {
+@@ -2792,6 +2951,11 @@ static const AVOption hevc_options[] = {
      { "alpha_quality", "Compression quality for the alpha channel", OFFSET(alpha_quality), AV_OPT_TYPE_DOUBLE, { .dbl = 0.0 }, 0.0, 1.0, VE },
  
      { "constant_bit_rate", "Require constant bit rate (macOS 13 or newer)", OFFSET(constant_bit_rate), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VE },

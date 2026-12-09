@@ -310,6 +310,36 @@ done:
     return err;
 }
 
+static cl_mem create_intermediate_image_cl(AVFilterContext *avctx,
+                                           cl_context cl_ctx,
+                                           cl_channel_order preferred_order,
+                                           const cl_image_desc *desc,
+                                           cl_int *out_cle)
+{
+    const cl_image_format candidates[] = {
+        { .image_channel_order = preferred_order, .image_channel_data_type = CL_HALF_FLOAT },
+        { .image_channel_order = CL_RGBA,         .image_channel_data_type = CL_HALF_FLOAT },
+        { .image_channel_order = CL_RGBA,         .image_channel_data_type = CL_FLOAT },
+    };
+    cl_int cle = CL_SUCCESS;
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(candidates); i++) {
+        cl_mem img = clCreateImage(cl_ctx, CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS,
+                                   &candidates[i], desc, NULL, &cle);
+        if (img && cle == CL_SUCCESS) {
+            if (i > 0) {
+                av_log(avctx, AV_LOG_VERBOSE,
+                       "silo_scale_opencl: using fallback intermediate image format #%zu\n", i);
+            }
+            *out_cle = CL_SUCCESS;
+            return img;
+        }
+        if (img)
+            clReleaseMemObject(img);
+    }
+    *out_cle = (cle != CL_SUCCESS) ? cle : CL_INVALID_VALUE;
+    return NULL;
+}
+
 static int init_cl(AVFilterContext *avctx)
 {
     SiloScaleOpenCLContext *ctx = avctx->priv;
@@ -337,17 +367,15 @@ static int init_cl(AVFilterContext *avctx)
         ctx->kernel_v_uv = clCreateKernel(ctx->ocf.program, vuv_name, &cle);
         CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create %s failed: %d\n", vuv_name, cle);
 
-        cl_image_format fmt_r  = { .image_channel_order = CL_R,  .image_channel_data_type = CL_HALF_FLOAT };
-        cl_image_format fmt_rg = { .image_channel_order = CL_RG, .image_channel_data_type = CL_HALF_FLOAT };
         cl_image_desc desc_hy  = { .image_type = CL_MEM_OBJECT_IMAGE2D, .image_width = (size_t)ctx->out_w,  .image_height = (size_t)ctx->in_h  };
         cl_image_desc desc_huv = { .image_type = CL_MEM_OBJECT_IMAGE2D, .image_width = (size_t)ctx->out_cw, .image_height = (size_t)ctx->in_ch };
 
-        ctx->horiz_y_img = clCreateImage(ctx->ocf.hwctx->context, CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS,
-                                         &fmt_r, &desc_hy, NULL, &cle);
+        ctx->horiz_y_img = create_intermediate_image_cl(avctx, ctx->ocf.hwctx->context,
+                                                        CL_R, &desc_hy, &cle);
         CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: alloc horiz_y_img failed: %d\n", cle);
 
-        ctx->horiz_uv_img = clCreateImage(ctx->ocf.hwctx->context, CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS,
-                                          &fmt_rg, &desc_huv, NULL, &cle);
+        ctx->horiz_uv_img = create_intermediate_image_cl(avctx, ctx->ocf.hwctx->context,
+                                                         CL_RG, &desc_huv, &cle);
         CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: alloc horiz_uv_img failed: %d\n", cle);
 
         ctx->tables_valid = 0;
@@ -426,9 +454,12 @@ static int silo_scale_opencl_config_output(AVFilterLink *outlink)
     ctx->norm_scale = in_high_depth ? (65535.0f / 65280.0f) : 1.0f;
     ctx->effective_dither = (ctx->dither >= 0) ? ctx->dither : (in_high_depth ? 1 : 0);
 
-    /* Use separable path whenever scaling with high-quality algo or planar I/O */
+    /* Use separable path for planar I/O, high-quality scaling, or any downscale
+     * (so algo=bilinear also gets scale-widened anti-aliased support). Keep the
+     * fast 1-pass kernel for 1:1 semi-planar format conversion and magnification. */
+    int is_downscale = (ctx->out_w < ctx->in_w || ctx->out_h < ctx->in_h);
     ctx->use_separable = (ctx->in_planes != 2 || ctx->out_planes != 2 ||
-                          (ctx->is_scaled && ctx->algo != SILO_SCALE_BILINEAR));
+                          (ctx->is_scaled && (ctx->algo != SILO_SCALE_BILINEAR || is_downscale)));
 
     if (ctx->initialised)
         release_cl_resources(avctx);

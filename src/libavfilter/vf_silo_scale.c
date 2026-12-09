@@ -104,9 +104,10 @@ typedef struct SiloScaleContext {
     SiloScalePlan1D *plan_vy;
     SiloScalePlan1D *plan_hc;
     SiloScalePlan1D *plan_vc;
+    int cur_src_w, cur_src_h;
     enum AVChromaLocation chroma_loc;
 
-    /* Per-thread sliding ring buffer storage (allocated once in config_props) */
+    /* Per-thread sliding ring buffer & scratch storage (pre-allocated before workers run) */
     int max_threads;
     int y_ring_h;
     int c_ring_h;
@@ -115,6 +116,9 @@ typedef struct SiloScaleContext {
     size_t tmp_src_stride; /* padded int16_t elements per unpacked source row */
     size_t thread_buf_elems;
     int16_t *thread_buf;
+    size_t row_ptrs_per_thread;
+    const int16_t **row_ptrs_buf;
+    int *job_rets;
 } SiloScaleContext;
 
 /*
@@ -864,6 +868,10 @@ typedef struct SiloScaleTask {
     SiloScaleContext *s;
     const AVFrame *in;
     AVFrame *out;
+    int crop_x, crop_y;
+    int src_w, src_h;
+    int crop_cx, crop_cy;
+    int src_cw, src_ch;
 } SiloScaleTask;
 
 static int scale_1to1_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
@@ -980,71 +988,72 @@ static int scale_1to1_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_j
  * ========================================================================== */
 
 static inline void unpack_luma_row(const SiloScaleContext *s, const AVFrame *in,
-                                   int iy, int16_t *restrict dst_s16)
+                                   int src_y, int crop_x, int src_w, int16_t *restrict dst_s16)
 {
     if (!s->in_10bit) {
-        const uint8_t *src = in->data[0] + (ptrdiff_t)iy * (ptrdiff_t)in->linesize[0];
+        const uint8_t *src = in->data[0] + (ptrdiff_t)src_y * (ptrdiff_t)in->linesize[0] + crop_x;
 #if defined(SILO_SCALE_HAVE_X86)
         if (s->simd == SILO_SCALE_SIMD_AVX512) {
-            unpack_u8_to_s16_avx512(src, dst_s16, s->in_w);
+            unpack_u8_to_s16_avx512(src, dst_s16, src_w);
             return;
         }
         if (s->simd == SILO_SCALE_SIMD_AVX2) {
-            unpack_u8_to_s16_avx2(src, dst_s16, s->in_w);
+            unpack_u8_to_s16_avx2(src, dst_s16, src_w);
             return;
         }
 #endif
-        unpack_u8_to_s16_scalar(src, dst_s16, s->in_w);
+        unpack_u8_to_s16_scalar(src, dst_s16, src_w);
     } else if (s->in_p010) {
-        const uint16_t *src = (const uint16_t *)(in->data[0] + (ptrdiff_t)iy * (ptrdiff_t)in->linesize[0]);
+        const uint16_t *src = (const uint16_t *)(in->data[0] + (ptrdiff_t)src_y * (ptrdiff_t)in->linesize[0]) + crop_x;
 #if defined(SILO_SCALE_HAVE_X86)
         if (s->simd == SILO_SCALE_SIMD_AVX512) {
-            unpack_p010_to_s16_avx512(src, dst_s16, s->in_w);
+            unpack_p010_to_s16_avx512(src, dst_s16, src_w);
             return;
         }
 #endif
-        unpack_p010_to_s16_scalar(src, dst_s16, s->in_w);
+        unpack_p010_to_s16_scalar(src, dst_s16, src_w);
     }
 }
 
 static inline void unpack_chroma_row(const SiloScaleContext *s, const AVFrame *in,
-                                     int icy, int16_t *restrict dst_u, int16_t *restrict dst_v)
+                                     int src_cy, int crop_cx, int src_cw,
+                                     int16_t *restrict dst_u, int16_t *restrict dst_v)
 {
     if (!s->in_10bit) {
         if (s->in_semi) {
-            const uint8_t *suv = in->data[1] + (ptrdiff_t)icy * (ptrdiff_t)in->linesize[1];
+            const uint8_t *suv = in->data[1] + (ptrdiff_t)src_cy * (ptrdiff_t)in->linesize[1] + (ptrdiff_t)crop_cx * 2;
 #if defined(SILO_SCALE_HAVE_X86)
             if (s->simd == SILO_SCALE_SIMD_AVX512) {
-                deinterleave_nv12_to_s16_avx512(suv, dst_u, dst_v, s->in_cw);
+                deinterleave_nv12_to_s16_avx512(suv, dst_u, dst_v, src_cw);
                 return;
             }
             if (s->simd == SILO_SCALE_SIMD_AVX2) {
-                deinterleave_nv12_to_s16_avx2(suv, dst_u, dst_v, s->in_cw);
+                deinterleave_nv12_to_s16_avx2(suv, dst_u, dst_v, src_cw);
                 return;
             }
 #endif
-            deinterleave_nv12_to_s16_scalar(suv, dst_u, dst_v, s->in_cw);
+            deinterleave_nv12_to_s16_scalar(suv, dst_u, dst_v, src_cw);
         } else {
-            const uint8_t *su = in->data[1] + (ptrdiff_t)icy * (ptrdiff_t)in->linesize[1];
-            const uint8_t *sv = in->data[2] + (ptrdiff_t)icy * (ptrdiff_t)in->linesize[2];
+            const uint8_t *su = in->data[1] + (ptrdiff_t)src_cy * (ptrdiff_t)in->linesize[1] + crop_cx;
+            const uint8_t *sv = in->data[2] + (ptrdiff_t)src_cy * (ptrdiff_t)in->linesize[2] + crop_cx;
 #if defined(SILO_SCALE_HAVE_X86)
             if (s->simd == SILO_SCALE_SIMD_AVX512) {
-                unpack_u8_to_s16_avx512(su, dst_u, s->in_cw);
-                unpack_u8_to_s16_avx512(sv, dst_v, s->in_cw);
+                unpack_u8_to_s16_avx512(su, dst_u, src_cw);
+                unpack_u8_to_s16_avx512(sv, dst_v, src_cw);
                 return;
             }
             if (s->simd == SILO_SCALE_SIMD_AVX2) {
-                unpack_u8_to_s16_avx2(su, dst_u, s->in_cw);
-                unpack_u8_to_s16_avx2(sv, dst_v, s->in_cw);
+                unpack_u8_to_s16_avx2(su, dst_u, src_cw);
+                unpack_u8_to_s16_avx2(sv, dst_v, src_cw);
                 return;
             }
 #endif
-            unpack_u8_to_s16_scalar(su, dst_u, s->in_cw);
-            unpack_u8_to_s16_scalar(sv, dst_v, s->in_cw);
+            unpack_u8_to_s16_scalar(su, dst_u, src_cw);
+            unpack_u8_to_s16_scalar(sv, dst_v, src_cw);
         }
     } else if (s->in_p010) {
-        const uint16_t *suv = (const uint16_t *)(in->data[1] + (ptrdiff_t)icy * (ptrdiff_t)in->linesize[1]);
-        deinterleave_p010_uv_to_s16_scalar(suv, dst_u, dst_v, s->in_cw);
+        const uint16_t *suv = (const uint16_t *)(in->data[1] + (ptrdiff_t)src_cy * (ptrdiff_t)in->linesize[1]) + (ptrdiff_t)crop_cx * 2;
+        deinterleave_p010_uv_to_s16_scalar(suv, dst_u, dst_v, src_cw);
     }
 }
 
@@ -1071,6 +1080,7 @@ static int scale_ring_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_j
     int16_t *v_ring   = u_ring   + (size_t)s->c_ring_h * s->c_row_stride;
     uint8_t *nv12_tmp_u = (uint8_t *)(v_ring + (size_t)s->c_ring_h * s->c_row_stride);
     uint8_t *nv12_tmp_v = nv12_tmp_u + ((size_t)(s->out_cw + 63) & ~(size_t)63);
+    const int16_t **rptr_base = s->row_ptrs_buf + (size_t)jobnr * s->row_ptrs_per_thread;
 
     const int y_mask = s->y_ring_h - 1;
     const int c_mask = s->c_ring_h - 1;
@@ -1079,15 +1089,7 @@ static int scale_ring_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_j
     if (oy_start < oy_end) {
         const SiloScalePlan1D *hy = s->plan_hy;
         const SiloScalePlan1D *vy = s->plan_vy;
-        const int16_t *row_ptrs[64];
-        const int16_t **rptr = row_ptrs;
-        int16_t *heap_ptrs_mem = NULL;
-        if (vy->max_taps > 64) {
-            rptr = av_malloc((size_t)vy->max_taps * sizeof(const int16_t *));
-            heap_ptrs_mem = (int16_t *)rptr;
-            if (!rptr)
-                return AVERROR(ENOMEM);
-        }
+        const int16_t **rptr = rptr_base;
 
         int cached_max = -1;
         for (int oy = oy_start; oy < oy_end; oy++) {
@@ -1102,9 +1104,9 @@ static int scale_ring_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_j
                 int16_t *dst_h = y_ring + (size_t)(iy & y_mask) * s->y_row_stride;
                 const int16_t *src_row;
                 if (s->in_10bit && !s->in_p010) {
-                    src_row = (const int16_t *)(in->data[0] + (ptrdiff_t)iy * (ptrdiff_t)in->linesize[0]);
+                    src_row = (const int16_t *)(in->data[0] + (ptrdiff_t)(t->crop_y + iy) * (ptrdiff_t)in->linesize[0]) + t->crop_x;
                 } else {
-                    unpack_luma_row(s, in, iy, tmp_src0);
+                    unpack_luma_row(s, in, t->crop_y + iy, t->crop_x, t->src_w, tmp_src0);
                     src_row = tmp_src0;
                 }
                 scale_h_dispatch(s->simd, hy, src_row, dst_h, h_shift, h_round);
@@ -1118,25 +1120,14 @@ static int scale_ring_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_j
             uint8_t *dst_y = out->data[0] + (ptrdiff_t)oy * (ptrdiff_t)out->linesize[0];
             scale_v_dispatch(s->simd, rptr, w, cnt, s->out_w, oy, s->effective_dither, dst_y);
         }
-        av_free(heap_ptrs_mem);
     }
 
     /* ---- 2. Chroma planes (sliding ring buffer) ---- */
     if (cy_start < cy_end) {
         const SiloScalePlan1D *hc = s->plan_hc;
         const SiloScalePlan1D *vc = s->plan_vc;
-        const int16_t *u_ptrs[64];
-        const int16_t *v_ptrs[64];
-        const int16_t **up = u_ptrs;
-        const int16_t **vp = v_ptrs;
-        void *heap_c = NULL;
-        if (vc->max_taps > 64) {
-            heap_c = av_malloc((size_t)vc->max_taps * 2 * sizeof(const int16_t *));
-            if (!heap_c)
-                return AVERROR(ENOMEM);
-            up = (const int16_t **)heap_c;
-            vp = up + vc->max_taps;
-        }
+        const int16_t **up = rptr_base;
+        const int16_t **vp = up + vc->max_taps;
 
         int cached_max = -1;
         for (int cy = cy_start; cy < cy_end; cy++) {
@@ -1152,10 +1143,10 @@ static int scale_ring_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_j
                 int16_t *dst_hv = v_ring + (size_t)(icy & c_mask) * s->c_row_stride;
                 const int16_t *src_u, *src_v;
                 if (s->in_10bit && !s->in_p010) {
-                    src_u = (const int16_t *)(in->data[1] + (ptrdiff_t)icy * (ptrdiff_t)in->linesize[1]);
-                    src_v = (const int16_t *)(in->data[2] + (ptrdiff_t)icy * (ptrdiff_t)in->linesize[2]);
+                    src_u = (const int16_t *)(in->data[1] + (ptrdiff_t)(t->crop_cy + icy) * (ptrdiff_t)in->linesize[1]) + t->crop_cx;
+                    src_v = (const int16_t *)(in->data[2] + (ptrdiff_t)(t->crop_cy + icy) * (ptrdiff_t)in->linesize[2]) + t->crop_cx;
                 } else {
-                    unpack_chroma_row(s, in, icy, tmp_src0, tmp_src1);
+                    unpack_chroma_row(s, in, t->crop_cy + icy, t->crop_cx, t->src_cw, tmp_src0, tmp_src1);
                     src_u = tmp_src0;
                     src_v = tmp_src1;
                 }
@@ -1183,7 +1174,6 @@ static int scale_ring_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_j
                                  out->data[2] + (ptrdiff_t)cy * (ptrdiff_t)out->linesize[2]);
             }
         }
-        av_free(heap_c);
     }
 
     return 0;
@@ -1262,6 +1252,8 @@ static av_cold void uninit(AVFilterContext *ctx)
     plan1d_free(&s->plan_hc);
     plan1d_free(&s->plan_vc);
     av_freep(&s->thread_buf);
+    av_freep(&s->row_ptrs_buf);
+    av_freep(&s->job_rets);
 }
 
 static int query_formats(AVFilterContext *ctx)
@@ -1284,27 +1276,104 @@ static int query_formats(AVFilterContext *ctx)
     return 0;
 }
 
-static int ensure_chroma_plans(SiloScaleContext *s, enum AVChromaLocation loc)
+static int ensure_scale_plans(SiloScaleContext *s, int src_w, int src_h, enum AVChromaLocation loc)
 {
     if (loc == AVCHROMA_LOC_UNSPECIFIED)
         loc = AVCHROMA_LOC_LEFT;
-    if (s->plan_hc && s->plan_vc && s->chroma_loc == loc)
+    if (s->plan_hy && s->plan_vy && s->plan_hc && s->plan_vc &&
+        s->cur_src_w == src_w && s->cur_src_h == src_h && s->chroma_loc == loc)
         return 0;
+
+    int src_cw = (src_w + 1) >> 1;
+    int src_ch = (src_h + 1) >> 1;
+
+    SiloScalePlan1D *new_hy = NULL, *new_vy = NULL, *new_hc = NULL, *new_vc = NULL;
+    int rebuild_luma = (!s->plan_hy || !s->plan_vy || s->cur_src_w != src_w || s->cur_src_h != src_h);
+    if (rebuild_luma) {
+        new_hy = plan1d_create(src_w, s->out_w, (enum SiloScaleAlgo)s->algo, 0.0);
+        new_vy = plan1d_create(src_h, s->out_h, (enum SiloScaleAlgo)s->algo, 0.0);
+        if (!new_hy || !new_vy) {
+            plan1d_free(&new_hy);
+            plan1d_free(&new_vy);
+            return AVERROR(ENOMEM);
+        }
+    }
 
     double sx, sy;
     silo_scale_chroma_shifts_420(loc,
-                                 (double)s->in_cw / (double)s->out_cw,
-                                 (double)s->in_ch / (double)s->out_ch,
+                                 (double)src_cw / (double)s->out_cw,
+                                 (double)src_ch / (double)s->out_ch,
                                  &sx, &sy);
-    plan1d_free(&s->plan_hc);
-    plan1d_free(&s->plan_vc);
-    s->plan_hc = plan1d_create(s->in_cw, s->out_cw, (enum SiloScaleAlgo)s->algo, sx);
-    s->plan_vc = plan1d_create(s->in_ch, s->out_ch, (enum SiloScaleAlgo)s->algo, sy);
-    if (!s->plan_hc || !s->plan_vc) {
-        plan1d_free(&s->plan_hc);
-        plan1d_free(&s->plan_vc);
+    new_hc = plan1d_create(src_cw, s->out_cw, (enum SiloScaleAlgo)s->algo, sx);
+    new_vc = plan1d_create(src_ch, s->out_ch, (enum SiloScaleAlgo)s->algo, sy);
+    if (!new_hc || !new_vc) {
+        plan1d_free(&new_hy);
+        plan1d_free(&new_vy);
+        plan1d_free(&new_hc);
+        plan1d_free(&new_vc);
         return AVERROR(ENOMEM);
     }
+
+    const SiloScalePlan1D *vy_eff = rebuild_luma ? new_vy : s->plan_vy;
+    int req_y_ring_h = next_pow2(vy_eff->max_taps);
+    int req_c_ring_h = next_pow2(new_vc->max_taps + 8);
+    size_t req_row_ptrs = (size_t)FFMAX(vy_eff->max_taps, 2 * new_vc->max_taps);
+    size_t nv12_extra_s16 = (size_t)((s->out_cw + 63) & ~63);
+    size_t req_thread_elems = 2 * s->tmp_src_stride +
+                              (size_t)req_y_ring_h * s->y_row_stride +
+                              2 * (size_t)req_c_ring_h * s->c_row_stride +
+                              nv12_extra_s16;
+
+    int16_t *new_tbuf = NULL;
+    if (!s->thread_buf || req_thread_elems > s->thread_buf_elems) {
+        new_tbuf = av_malloc_array((size_t)s->max_threads * req_thread_elems, sizeof(int16_t));
+        if (!new_tbuf) {
+            plan1d_free(&new_hy);
+            plan1d_free(&new_vy);
+            plan1d_free(&new_hc);
+            plan1d_free(&new_vc);
+            return AVERROR(ENOMEM);
+        }
+    }
+
+    const int16_t **new_rptr = NULL;
+    if (!s->row_ptrs_buf || req_row_ptrs > s->row_ptrs_per_thread) {
+        new_rptr = av_malloc_array((size_t)s->max_threads * req_row_ptrs, sizeof(const int16_t *));
+        if (!new_rptr) {
+            av_free(new_tbuf);
+            plan1d_free(&new_hy);
+            plan1d_free(&new_vy);
+            plan1d_free(&new_hc);
+            plan1d_free(&new_vc);
+            return AVERROR(ENOMEM);
+        }
+    }
+
+    if (rebuild_luma) {
+        plan1d_free(&s->plan_hy);
+        plan1d_free(&s->plan_vy);
+        s->plan_hy = new_hy;
+        s->plan_vy = new_vy;
+    }
+    plan1d_free(&s->plan_hc);
+    plan1d_free(&s->plan_vc);
+    s->plan_hc = new_hc;
+    s->plan_vc = new_vc;
+
+    if (new_tbuf) {
+        av_free(s->thread_buf);
+        s->thread_buf = new_tbuf;
+        s->thread_buf_elems = req_thread_elems;
+    }
+    if (new_rptr) {
+        av_free(s->row_ptrs_buf);
+        s->row_ptrs_buf = new_rptr;
+        s->row_ptrs_per_thread = req_row_ptrs;
+    }
+    s->y_ring_h  = req_y_ring_h;
+    s->c_ring_h  = req_c_ring_h;
+    s->cur_src_w = src_w;
+    s->cur_src_h = src_h;
     s->chroma_loc = loc;
     return 0;
 }
@@ -1357,37 +1426,30 @@ static int config_props(AVFilterLink *outlink)
     plan1d_free(&s->plan_hc);
     plan1d_free(&s->plan_vc);
     av_freep(&s->thread_buf);
-    s->chroma_loc = AVCHROMA_LOC_UNSPECIFIED;
+    av_freep(&s->row_ptrs_buf);
+    av_freep(&s->job_rets);
+    s->thread_buf_elems    = 0;
+    s->row_ptrs_per_thread = 0;
+    s->cur_src_w           = 0;
+    s->cur_src_h           = 0;
+    s->chroma_loc          = AVCHROMA_LOC_UNSPECIFIED;
+
+    int nb_threads = ff_filter_get_nb_threads(ctx);
+    if (nb_threads < 1)
+        nb_threads = 1;
+    s->max_threads = nb_threads;
+    s->job_rets = av_calloc((size_t)s->max_threads, sizeof(*s->job_rets));
+    if (!s->job_rets)
+        return AVERROR(ENOMEM);
+
+    s->y_row_stride   = (size_t)((s->out_w + 31) & ~31);
+    s->c_row_stride   = (size_t)((s->out_cw + 31) & ~31);
+    s->tmp_src_stride = (size_t)((FFMAX(s->in_w, s->in_cw) + 63) & ~63);
 
     if (s->is_scaled) {
-        s->plan_hy = plan1d_create(s->in_w, s->out_w, (enum SiloScaleAlgo)s->algo, 0.0);
-        s->plan_vy = plan1d_create(s->in_h, s->out_h, (enum SiloScaleAlgo)s->algo, 0.0);
-        if (!s->plan_hy || !s->plan_vy)
-            return AVERROR(ENOMEM);
-
-        ret = ensure_chroma_plans(s, AVCHROMA_LOC_LEFT);
+        ret = ensure_scale_plans(s, s->in_w, s->in_h, AVCHROMA_LOC_LEFT);
         if (ret < 0)
             return ret;
-
-        int nb_threads = ff_filter_get_nb_threads(ctx);
-        if (nb_threads < 1)
-            nb_threads = 1;
-        s->max_threads = nb_threads;
-
-        s->y_ring_h = next_pow2(s->plan_vy->max_taps);
-        s->c_ring_h = next_pow2(s->plan_vc->max_taps + 8);
-        s->y_row_stride   = (size_t)((s->out_w + 31) & ~31);
-        s->c_row_stride   = (size_t)((s->out_cw + 31) & ~31);
-        s->tmp_src_stride = (size_t)((FFMAX(s->in_w, s->in_cw) + 63) & ~63);
-
-        size_t nv12_extra_s16 = (size_t)((s->out_cw + 63) & ~63); /* 2 rows of u8 = 1 row of s16 */
-        s->thread_buf_elems = 2 * s->tmp_src_stride +
-                              (size_t)s->y_ring_h * s->y_row_stride +
-                              2 * (size_t)s->c_ring_h * s->c_row_stride +
-                              nv12_extra_s16;
-        s->thread_buf = av_malloc_array((size_t)s->max_threads * s->thread_buf_elems, sizeof(int16_t));
-        if (!s->thread_buf)
-            return AVERROR(ENOMEM);
     }
 
     static const char *const simd_names[] = { "scalar", "AVX2", "AVX-512", "NEON" };
@@ -1411,8 +1473,21 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     if (!s->is_scaled && s->passthrough && s->in_fmt == s->out_fmt)
         return ff_filter_frame(outlink, in);
 
+    /* Active source rectangle when input carries AVFrame crop_* metadata */
+    int crop_x = (int)(in->crop_left & ~(size_t)1);
+    int crop_y = (int)(in->crop_top  & ~(size_t)1);
+    int src_w  = (in->crop_right  < (size_t)in->width)  ? (int)((size_t)in->width  - in->crop_right)  - crop_x : 0;
+    int src_h  = (in->crop_bottom < (size_t)in->height) ? (int)((size_t)in->height - in->crop_bottom) - crop_y : 0;
+    if (src_w <= 0 || src_h <= 0 || crop_x + src_w > s->in_w || crop_y + src_h > s->in_h) {
+        crop_x = 0;
+        crop_y = 0;
+        src_w  = s->in_w;
+        src_h  = s->in_h;
+    }
+    int has_crop = (crop_x != 0 || crop_y != 0 || src_w != s->in_w || src_h != s->in_h);
+
     if (s->is_scaled) {
-        ret = ensure_chroma_plans(s, in->chroma_location);
+        ret = ensure_scale_plans(s, src_w, src_h, in->chroma_location);
         if (ret < 0) {
             av_frame_free(&in);
             return ret;
@@ -1435,23 +1510,51 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     out->width  = s->out_w;
     out->height = s->out_h;
     if (s->is_scaled) {
-        out->sample_aspect_ratio = outlink->sample_aspect_ratio;
+        AVRational in_sar = in->sample_aspect_ratio.num ? in->sample_aspect_ratio : inlink->sample_aspect_ratio;
+        if (has_crop && in_sar.num > 0 && in_sar.den > 0) {
+            av_reduce(&out->sample_aspect_ratio.num,
+                      &out->sample_aspect_ratio.den,
+                      (int64_t)in_sar.num * src_w * s->out_h,
+                      (int64_t)in_sar.den * s->out_w * src_h,
+                      INT_MAX);
+        } else {
+            out->sample_aspect_ratio = outlink->sample_aspect_ratio;
+        }
         out->crop_top = out->crop_bottom = out->crop_left = out->crop_right = 0;
     }
 
-    SiloScaleTask task = { .s = s, .in = in, .out = out };
+    SiloScaleTask task = {
+        .s       = s,
+        .in      = in,
+        .out     = out,
+        .crop_x  = crop_x,
+        .crop_y  = crop_y,
+        .src_w   = src_w,
+        .src_h   = src_h,
+        .crop_cx = crop_x >> 1,
+        .crop_cy = crop_y >> 1,
+        .src_cw  = (src_w + 1) >> 1,
+        .src_ch  = (src_h + 1) >> 1,
+    };
     int nb_threads = ff_filter_get_nb_threads(ctx);
     if (nb_threads < 1)
         nb_threads = 1;
+    int nb_jobs = FFMIN(s->out_ch, FFMIN(nb_threads, s->max_threads));
+    if (nb_jobs < 1)
+        nb_jobs = 1;
 
-    if (!s->is_scaled) {
-        int nb_jobs = FFMIN(s->out_ch, nb_threads);
-        if (nb_jobs < 1) nb_jobs = 1;
-        ff_filter_execute(ctx, scale_1to1_slice, &task, NULL, nb_jobs);
-    } else {
-        int nb_jobs = FFMIN(s->out_ch, FFMIN(nb_threads, s->max_threads));
-        if (nb_jobs < 1) nb_jobs = 1;
-        ff_filter_execute(ctx, scale_ring_slice, &task, NULL, nb_jobs);
+    if (!s->is_scaled)
+        ff_filter_execute(ctx, scale_1to1_slice, &task, s->job_rets, nb_jobs);
+    else
+        ff_filter_execute(ctx, scale_ring_slice, &task, s->job_rets, nb_jobs);
+
+    for (int i = 0; i < nb_jobs; i++) {
+        if (s->job_rets[i] < 0) {
+            ret = s->job_rets[i];
+            av_frame_free(&in);
+            av_frame_free(&out);
+            return ret;
+        }
     }
 
     av_frame_free(&in);

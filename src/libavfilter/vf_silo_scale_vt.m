@@ -4,7 +4,7 @@
  * Separable 2-pass polyphase Metal compute resampling (Lanczos3 / Lanczos2 /
  * Spline36 / Catmull-Rom / Mitchell-Netravali / Bicubic / Bilinear) directly
  * on VideoToolbox CVPixelBuffer NV12/P010 IOSurfaces via CVMetalTextureCache,
- * with a 4-slot pipelined command ring and 8x8 Bayer ordered dithering for
+ * with synchronous completion verification and 8x8 Bayer ordered dithering for
  * 10-bit -> 8-bit SDR downconversion.
  *
  * Copyright (c) 2026 Silo Contributors
@@ -22,6 +22,7 @@
 #include "libavutil/avassert.h"
 #include "libavutil/hwcontext.h"
 #include "libavutil/hwcontext_videotoolbox.h"
+#include "libavutil/mathematics.h"
 #include "libavutil/mem.h"
 #include "libavutil/objc.h"
 #include "libavutil/opt.h"
@@ -33,8 +34,6 @@
 #include "formats.h"
 #include "scale_eval.h"
 #include "video.h"
-
-#define SILO_SCALE_VT_RING_SIZE 4
 
 enum SiloScaleKernel {
     SILO_KERNEL_LANCZOS3 = 0,
@@ -75,20 +74,6 @@ typedef struct SiloAxisTable {
     id<MTLBuffer> weights_buf;
     uint32_t      stride;
 } SiloAxisTable;
-
-typedef struct SiloScaleVTRingSlot {
-    id<MTLCommandBuffer> cmd;
-    id<MTLTexture>       tmp_y;
-    id<MTLTexture>       tmp_uv;
-    AVBufferRef         *in_buf;
-    AVBufferRef         *out_buf;
-    CVPixelBufferRef     in_pb;
-    CVPixelBufferRef     out_pb;
-    CVMetalTextureRef    in_y;
-    CVMetalTextureRef    in_uv;
-    CVMetalTextureRef    out_y;
-    CVMetalTextureRef    out_uv;
-} SiloScaleVTRingSlot;
 
 extern char ff_vf_silo_scale_vt_metallib_data[];
 extern unsigned int ff_vf_silo_scale_vt_metallib_len;
@@ -132,9 +117,9 @@ typedef struct SiloScaleVTContext {
     SiloAxisTable uv_h;
     SiloAxisTable uv_v;
 
-    /* 4-slot pipelined command ring */
-    SiloScaleVTRingSlot ring[SILO_SCALE_VT_RING_SIZE];
-    uint32_t ring_idx;
+    /* Intermediate Metal textures for 2-pass separable scaling */
+    id<MTLTexture> tmp_y;
+    id<MTLTexture> tmp_uv;
 } SiloScaleVTContext;
 
 static int sw_format_is_supported(enum AVPixelFormat fmt)
@@ -464,7 +449,7 @@ static int init_metal(AVFilterContext *avctx)
     return 0;
 }
 
-static int alloc_ring_intermediates(AVFilterContext *avctx)
+static int alloc_intermediates(AVFilterContext *avctx)
 {
     SiloScaleVTContext *ctx = avctx->priv;
     if (ctx->in_w == ctx->out_w && ctx->in_h == ctx->out_h)
@@ -484,40 +469,15 @@ static int alloc_ring_intermediates(AVFilterContext *avctx)
     uvd.storageMode = MTLStorageModePrivate;
     uvd.usage       = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
 
-    for (int i = 0; i < SILO_SCALE_VT_RING_SIZE; i++) {
-        ff_objc_release(&ctx->ring[i].tmp_y);
-        ff_objc_release(&ctx->ring[i].tmp_uv);
-        ctx->ring[i].tmp_y  = [ctx->mtl_device newTextureWithDescriptor:yd];
-        ctx->ring[i].tmp_uv = [ctx->mtl_device newTextureWithDescriptor:uvd];
-        if (!ctx->ring[i].tmp_y || !ctx->ring[i].tmp_uv) {
-            av_log(avctx, AV_LOG_ERROR, "Failed to allocate intermediate Metal textures\n");
-            return AVERROR(ENOMEM);
-        }
+    ff_objc_release(&ctx->tmp_y);
+    ff_objc_release(&ctx->tmp_uv);
+    ctx->tmp_y  = [ctx->mtl_device newTextureWithDescriptor:yd];
+    ctx->tmp_uv = [ctx->mtl_device newTextureWithDescriptor:uvd];
+    if (!ctx->tmp_y || !ctx->tmp_uv) {
+        av_log(avctx, AV_LOG_ERROR, "Failed to allocate intermediate Metal textures\n");
+        return AVERROR(ENOMEM);
     }
     return 0;
-}
-
-static void drain_ring_slot(SiloScaleVTRingSlot *s)
-{
-    if (s->cmd) {
-        [s->cmd waitUntilCompleted];
-        [s->cmd release];
-        s->cmd = nil;
-    }
-    if (s->in_y)   { CFRelease(s->in_y);   s->in_y   = NULL; }
-    if (s->in_uv)  { CFRelease(s->in_uv);  s->in_uv  = NULL; }
-    if (s->out_y)  { CFRelease(s->out_y);  s->out_y  = NULL; }
-    if (s->out_uv) { CFRelease(s->out_uv); s->out_uv = NULL; }
-    if (s->in_pb)  { CVPixelBufferRelease(s->in_pb);  s->in_pb  = NULL; }
-    if (s->out_pb) { CVPixelBufferRelease(s->out_pb); s->out_pb = NULL; }
-    av_buffer_unref(&s->in_buf);
-    av_buffer_unref(&s->out_buf);
-}
-
-static void drain_all_ring_slots(SiloScaleVTContext *ctx)
-{
-    for (int i = 0; i < SILO_SCALE_VT_RING_SIZE; i++)
-        drain_ring_slot(&ctx->ring[i]);
 }
 
 static av_cold int silo_scale_vt_init(AVFilterContext *avctx)
@@ -532,11 +492,8 @@ static av_cold void silo_scale_vt_uninit(AVFilterContext *avctx)
 {
     SiloScaleVTContext *ctx = avctx->priv;
 
-    drain_all_ring_slots(ctx);
-    for (int i = 0; i < SILO_SCALE_VT_RING_SIZE; i++) {
-        ff_objc_release(&ctx->ring[i].tmp_y);
-        ff_objc_release(&ctx->ring[i].tmp_uv);
-    }
+    ff_objc_release(&ctx->tmp_y);
+    ff_objc_release(&ctx->tmp_uv);
 
     release_axis_table(&ctx->y_h);
     release_axis_table(&ctx->y_v);
@@ -685,7 +642,7 @@ static int silo_scale_vt_config_output(AVFilterLink *outlink)
             if (err < 0)
                 return err;
 
-            err = alloc_ring_intermediates(avctx);
+            err = alloc_intermediates(avctx);
             if (err < 0)
                 return err;
         }
@@ -765,6 +722,24 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
     output->width  = outlink->w;
     output->height = outlink->h;
     output->sample_aspect_ratio = outlink->sample_aspect_ratio;
+    if (ctx->out_w != ctx->in_w || ctx->out_h != ctx->in_h) {
+        size_t cl = (size_t)av_rescale((int64_t)FFMIN(output->crop_left,   (size_t)ctx->in_w), ctx->out_w, ctx->in_w);
+        size_t cr = (size_t)av_rescale((int64_t)FFMIN(output->crop_right,  (size_t)ctx->in_w), ctx->out_w, ctx->in_w);
+        size_t ct = (size_t)av_rescale((int64_t)FFMIN(output->crop_top,    (size_t)ctx->in_h), ctx->out_h, ctx->in_h);
+        size_t cb = (size_t)av_rescale((int64_t)FFMIN(output->crop_bottom, (size_t)ctx->in_h), ctx->out_h, ctx->in_h);
+        if (cl + cr >= (size_t)ctx->out_w) {
+            cl = FFMIN(cl, (size_t)ctx->out_w - 1);
+            cr = FFMIN(cr, (size_t)ctx->out_w - 1 - cl);
+        }
+        if (ct + cb >= (size_t)ctx->out_h) {
+            ct = FFMIN(ct, (size_t)ctx->out_h - 1);
+            cb = FFMIN(cb, (size_t)ctx->out_h - 1 - ct);
+        }
+        output->crop_left   = cl;
+        output->crop_right  = cr;
+        output->crop_top    = ct;
+        output->crop_bottom = cb;
+    }
 
     {
         CVPixelBufferRef in_pb  = (CVPixelBufferRef)input->data[3];
@@ -801,16 +776,11 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                                                ? input->chroma_location
                                                : AVCHROMA_LOC_LEFT;
                 if (!ctx->chroma_tables_built || fl != ctx->chroma_loc) {
-                    drain_all_ring_slots(ctx);
                     err = build_chroma_tables(avctx, fl);
                     if (err < 0)
                         goto fail;
                 }
             }
-
-            /* Wait on oldest ring slot BEFORE writing into its tmp_y / tmp_uv! */
-            SiloScaleVTRingSlot *rs = &ctx->ring[ctx->ring_idx++ & (SILO_SCALE_VT_RING_SIZE - 1)];
-            drain_ring_slot(rs);
 
             id<MTLCommandBuffer> cmd = [ctx->mtl_queue commandBufferWithUnretainedReferences];
             if (!cmd) {
@@ -819,6 +789,10 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
             }
 
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            if (!enc) {
+                err = AVERROR_EXTERNAL;
+                goto fail;
+            }
             MTLSize tg = MTLSizeMake(16, 8, 1);
 
             if (ctx->in_w == ctx->out_w && ctx->in_h == ctx->out_h) {
@@ -854,8 +828,8 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     .out_scale    = in_bit_sc,
                 };
                 [enc setComputePipelineState:ctx->pso_h_y];
-                [enc setTexture:in_y_tex  atIndex:0];
-                [enc setTexture:rs->tmp_y atIndex:1];
+                [enc setTexture:in_y_tex   atIndex:0];
+                [enc setTexture:ctx->tmp_y atIndex:1];
                 [enc setBuffer:ctx->y_h.rows_buf    offset:0 atIndex:0];
                 [enc setBuffer:ctx->y_h.weights_buf offset:0 atIndex:1];
                 [enc setBytes:&p_hy length:sizeof(p_hy) atIndex:2];
@@ -872,8 +846,8 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     .out_scale    = in_bit_sc,
                 };
                 [enc setComputePipelineState:ctx->pso_h_uv];
-                [enc setTexture:in_uv_tex  atIndex:0];
-                [enc setTexture:rs->tmp_uv atIndex:1];
+                [enc setTexture:in_uv_tex   atIndex:0];
+                [enc setTexture:ctx->tmp_uv atIndex:1];
                 [enc setBuffer:ctx->uv_h.rows_buf    offset:0 atIndex:0];
                 [enc setBuffer:ctx->uv_h.weights_buf offset:0 atIndex:1];
                 [enc setBytes:&p_huv length:sizeof(p_huv) atIndex:2];
@@ -890,8 +864,8 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     .out_scale    = out_bit_sc,
                 };
                 [enc setComputePipelineState:ctx->pso_v_y];
-                [enc setTexture:rs->tmp_y atIndex:0];
-                [enc setTexture:out_y_tex atIndex:1];
+                [enc setTexture:ctx->tmp_y atIndex:0];
+                [enc setTexture:out_y_tex  atIndex:1];
                 [enc setBuffer:ctx->y_v.rows_buf    offset:0 atIndex:0];
                 [enc setBuffer:ctx->y_v.weights_buf offset:0 atIndex:1];
                 [enc setBytes:&p_vy length:sizeof(p_vy) atIndex:2];
@@ -908,8 +882,8 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     .out_scale    = out_bit_sc,
                 };
                 [enc setComputePipelineState:ctx->pso_v_uv];
-                [enc setTexture:rs->tmp_uv atIndex:0];
-                [enc setTexture:out_uv_tex atIndex:1];
+                [enc setTexture:ctx->tmp_uv atIndex:0];
+                [enc setTexture:out_uv_tex  atIndex:1];
                 [enc setBuffer:ctx->uv_v.rows_buf    offset:0 atIndex:0];
                 [enc setBuffer:ctx->uv_v.weights_buf offset:0 atIndex:1];
                 [enc setBytes:&p_vuv length:sizeof(p_vuv) atIndex:2];
@@ -919,22 +893,22 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
 
             [enc endEncoding];
             [cmd commit];
-            [cmd waitUntilScheduled];
-
-            rs->cmd    = [cmd retain];
-            rs->in_y   = in_y_cv;   in_y_cv   = NULL;
-            rs->in_uv  = in_uv_cv;  in_uv_cv  = NULL;
-            rs->out_y  = out_y_cv;  out_y_cv  = NULL;
-            rs->out_uv = out_uv_cv; out_uv_cv = NULL;
-            if (input->buf[0])
-                rs->in_buf = av_buffer_ref(input->buf[0]);
-            else
-                rs->in_pb = CVPixelBufferRetain(in_pb);
-            if (output->buf[0])
-                rs->out_buf = av_buffer_ref(output->buf[0]);
-            else
-                rs->out_pb = CVPixelBufferRetain(out_pb);
+            [cmd waitUntilCompleted];
+            if ([cmd status] != MTLCommandBufferStatusCompleted) {
+                NSError *mtl_err = [cmd error];
+                av_log(avctx, AV_LOG_ERROR,
+                       "Metal command buffer failed (status=%ld): %s\n",
+                       (long)[cmd status],
+                       mtl_err ? [[mtl_err localizedDescription] UTF8String] : "unknown");
+                err = AVERROR_EXTERNAL;
+                goto fail;
+            }
         }
+
+        CFRelease(in_y_cv);   in_y_cv   = NULL;
+        CFRelease(in_uv_cv);  in_uv_cv  = NULL;
+        CFRelease(out_y_cv);  out_y_cv  = NULL;
+        CFRelease(out_uv_cv); out_uv_cv = NULL;
 
         copy_color_attachments(in_pb, out_pb);
     }
