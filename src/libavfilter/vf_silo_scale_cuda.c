@@ -468,7 +468,16 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     out->width  = s->out_w;
     out->height = s->out_h;
     if (s->is_scaled || has_crop) {
-        out->sample_aspect_ratio = outlink->sample_aspect_ratio;
+        AVRational in_sar = in->sample_aspect_ratio.num ? in->sample_aspect_ratio : inlink->sample_aspect_ratio;
+        if (has_crop && in_sar.num > 0 && in_sar.den > 0) {
+            av_reduce(&out->sample_aspect_ratio.num,
+                      &out->sample_aspect_ratio.den,
+                      (int64_t)in_sar.num * src_w * s->out_h,
+                      (int64_t)in_sar.den * s->out_w * src_h,
+                      INT_MAX);
+        } else {
+            out->sample_aspect_ratio = outlink->sample_aspect_ratio;
+        }
         out->crop_top = out->crop_bottom = out->crop_left = out->crop_right = 0;
     }
 

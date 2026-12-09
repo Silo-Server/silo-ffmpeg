@@ -318,6 +318,18 @@ static void chroma_shifts_for_loc(enum AVChromaLocation loc, double *sx, double 
         *sx = -0.25;
         *sy = -0.25;
         break;
+    case AVCHROMA_LOC_TOP:
+        *sx = 0.0;
+        *sy = -0.25;
+        break;
+    case AVCHROMA_LOC_BOTTOMLEFT:
+        *sx = -0.25;
+        *sy = 0.25;
+        break;
+    case AVCHROMA_LOC_BOTTOM:
+        *sx = 0.0;
+        *sy = 0.25;
+        break;
     case AVCHROMA_LOC_CENTER:
         *sx = 0.0;
         *sy = 0.0;

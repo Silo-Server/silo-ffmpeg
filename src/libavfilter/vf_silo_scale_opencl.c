@@ -539,7 +539,16 @@ static int silo_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
     }
     int has_crop = (crop_x != 0 || crop_y != 0 || src_w != input->width || src_h != input->height);
     if (ctx->is_scaled || has_crop) {
-        output->sample_aspect_ratio = outlink->sample_aspect_ratio;
+        AVRational in_sar = input->sample_aspect_ratio.num ? input->sample_aspect_ratio : inlink->sample_aspect_ratio;
+        if (has_crop && in_sar.num > 0 && in_sar.den > 0) {
+            av_reduce(&output->sample_aspect_ratio.num,
+                      &output->sample_aspect_ratio.den,
+                      (int64_t)in_sar.num * src_w * ctx->out_h,
+                      (int64_t)in_sar.den * ctx->out_w * src_h,
+                      INT_MAX);
+        } else {
+            output->sample_aspect_ratio = outlink->sample_aspect_ratio;
+        }
         output->crop_top = output->crop_bottom = output->crop_left = output->crop_right = 0;
     }
     int crop_cx = crop_x >> 1;

@@ -105,6 +105,8 @@ typedef struct SiloScaleContext {
     SiloScalePlan1D *plan_hc;
     SiloScalePlan1D *plan_vc;
     int cur_src_w, cur_src_h;
+    int cur_src_cw, cur_src_ch;
+    int cur_crop_x_odd, cur_crop_y_odd;
     enum AVChromaLocation chroma_loc;
 
     /* Per-thread sliding ring buffer & scratch storage (pre-allocated before workers run) */
@@ -161,7 +163,7 @@ static void plan1d_free(SiloScalePlan1D **pp)
     av_freep(pp);
 }
 
-static SiloScalePlan1D *plan1d_create(int in_len, int out_len,
+static SiloScalePlan1D *plan1d_create(int in_len, int out_len, double scale,
                                       enum SiloScaleAlgo algo, double shift)
 {
     SiloScalePlan1D *p = av_mallocz(sizeof(*p));
@@ -171,7 +173,6 @@ static SiloScalePlan1D *plan1d_create(int in_len, int out_len,
     p->in_len  = in_len;
     p->out_len = out_len;
 
-    const double scale  = (double)in_len / (double)out_len;
     const double fs     = fmax(scale, 1.0);
     const double inv_fs = 1.0 / fs;
     const double rad    = (double)silo_scale_kernel_radius(algo) * fs;
@@ -1276,22 +1277,28 @@ static int query_formats(AVFilterContext *ctx)
     return 0;
 }
 
-static int ensure_scale_plans(SiloScaleContext *s, int src_w, int src_h, enum AVChromaLocation loc)
+static int ensure_scale_plans(SiloScaleContext *s, int src_w, int src_h,
+                              int src_cw, int src_ch,
+                              int crop_x_odd, int crop_y_odd,
+                              enum AVChromaLocation loc)
 {
     if (loc == AVCHROMA_LOC_UNSPECIFIED)
         loc = AVCHROMA_LOC_LEFT;
     if (s->plan_hy && s->plan_vy && s->plan_hc && s->plan_vc &&
-        s->cur_src_w == src_w && s->cur_src_h == src_h && s->chroma_loc == loc)
+        s->cur_src_w == src_w && s->cur_src_h == src_h &&
+        s->cur_src_cw == src_cw && s->cur_src_ch == src_ch &&
+        s->cur_crop_x_odd == crop_x_odd && s->cur_crop_y_odd == crop_y_odd &&
+        s->chroma_loc == loc)
         return 0;
 
-    int src_cw = (src_w + 1) >> 1;
-    int src_ch = (src_h + 1) >> 1;
+    double scale_x = (double)src_w / (double)s->out_w;
+    double scale_y = (double)src_h / (double)s->out_h;
 
     SiloScalePlan1D *new_hy = NULL, *new_vy = NULL, *new_hc = NULL, *new_vc = NULL;
     int rebuild_luma = (!s->plan_hy || !s->plan_vy || s->cur_src_w != src_w || s->cur_src_h != src_h);
     if (rebuild_luma) {
-        new_hy = plan1d_create(src_w, s->out_w, (enum SiloScaleAlgo)s->algo, 0.0);
-        new_vy = plan1d_create(src_h, s->out_h, (enum SiloScaleAlgo)s->algo, 0.0);
+        new_hy = plan1d_create(src_w, s->out_w, scale_x, (enum SiloScaleAlgo)s->algo, 0.0);
+        new_vy = plan1d_create(src_h, s->out_h, scale_y, (enum SiloScaleAlgo)s->algo, 0.0);
         if (!new_hy || !new_vy) {
             plan1d_free(&new_hy);
             plan1d_free(&new_vy);
@@ -1300,12 +1307,11 @@ static int ensure_scale_plans(SiloScaleContext *s, int src_w, int src_h, enum AV
     }
 
     double sx, sy;
-    silo_scale_chroma_shifts_420(loc,
-                                 (double)src_cw / (double)s->out_cw,
-                                 (double)src_ch / (double)s->out_ch,
-                                 &sx, &sy);
-    new_hc = plan1d_create(src_cw, s->out_cw, (enum SiloScaleAlgo)s->algo, sx);
-    new_vc = plan1d_create(src_ch, s->out_ch, (enum SiloScaleAlgo)s->algo, sy);
+    silo_scale_chroma_shifts_420(loc, scale_x, scale_y, &sx, &sy);
+    sx += 0.5 * (double)crop_x_odd;
+    sy += 0.5 * (double)crop_y_odd;
+    new_hc = plan1d_create(src_cw, s->out_cw, scale_x, (enum SiloScaleAlgo)s->algo, sx);
+    new_vc = plan1d_create(src_ch, s->out_ch, scale_y, (enum SiloScaleAlgo)s->algo, sy);
     if (!new_hc || !new_vc) {
         plan1d_free(&new_hy);
         plan1d_free(&new_vy);
@@ -1370,11 +1376,15 @@ static int ensure_scale_plans(SiloScaleContext *s, int src_w, int src_h, enum AV
         s->row_ptrs_buf = new_rptr;
         s->row_ptrs_per_thread = req_row_ptrs;
     }
-    s->y_ring_h  = req_y_ring_h;
-    s->c_ring_h  = req_c_ring_h;
-    s->cur_src_w = src_w;
-    s->cur_src_h = src_h;
-    s->chroma_loc = loc;
+    s->y_ring_h       = req_y_ring_h;
+    s->c_ring_h       = req_c_ring_h;
+    s->cur_src_w      = src_w;
+    s->cur_src_h      = src_h;
+    s->cur_src_cw     = src_cw;
+    s->cur_src_ch     = src_ch;
+    s->cur_crop_x_odd = crop_x_odd;
+    s->cur_crop_y_odd = crop_y_odd;
+    s->chroma_loc     = loc;
     return 0;
 }
 
@@ -1432,6 +1442,10 @@ static int config_props(AVFilterLink *outlink)
     s->row_ptrs_per_thread = 0;
     s->cur_src_w           = 0;
     s->cur_src_h           = 0;
+    s->cur_src_cw          = 0;
+    s->cur_src_ch          = 0;
+    s->cur_crop_x_odd      = 0;
+    s->cur_crop_y_odd      = 0;
     s->chroma_loc          = AVCHROMA_LOC_UNSPECIFIED;
 
     int nb_threads = ff_filter_get_nb_threads(ctx);
@@ -1447,7 +1461,7 @@ static int config_props(AVFilterLink *outlink)
     s->tmp_src_stride = (size_t)((FFMAX(s->in_w, s->in_cw) + 63) & ~63);
 
     if (s->is_scaled) {
-        ret = ensure_scale_plans(s, s->in_w, s->in_h, AVCHROMA_LOC_LEFT);
+        ret = ensure_scale_plans(s, s->in_w, s->in_h, s->in_cw, s->in_ch, 0, 0, AVCHROMA_LOC_LEFT);
         if (ret < 0)
             return ret;
     }
@@ -1473,21 +1487,39 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     if (!s->is_scaled && s->passthrough && s->in_fmt == s->out_fmt)
         return ff_filter_frame(outlink, in);
 
-    /* Active source rectangle when input carries AVFrame crop_* metadata */
-    int crop_x = (int)(in->crop_left & ~(size_t)1);
-    int crop_y = (int)(in->crop_top  & ~(size_t)1);
-    int src_w  = (in->crop_right  < (size_t)in->width)  ? (int)((size_t)in->width  - in->crop_right)  - crop_x : 0;
-    int src_h  = (in->crop_bottom < (size_t)in->height) ? (int)((size_t)in->height - in->crop_bottom) - crop_y : 0;
-    if (src_w <= 0 || src_h <= 0 || crop_x + src_w > s->in_w || crop_y + src_h > s->in_h) {
-        crop_x = 0;
-        crop_y = 0;
-        src_w  = s->in_w;
-        src_h  = s->in_h;
+    /* Active source rectangle when input carries AVFrame crop_* metadata.
+     * Luma uses the exact (even or odd) crop_left/crop_top origin so excluded
+     * border pixels are never read; 4:2:0 chroma spans the enclosing chroma
+     * samples with a +0.5 chroma-pixel phase shift for odd crop origins. */
+    size_t cl = in->crop_left;
+    size_t cr = in->crop_right;
+    size_t ct = in->crop_top;
+    size_t cb = in->crop_bottom;
+    int crop_x = 0, crop_y = 0, src_w = s->in_w, src_h = s->in_h;
+    if (cl < (size_t)in->width && cr < (size_t)in->width - cl &&
+        ct < (size_t)in->height && cb < (size_t)in->height - ct) {
+        int cand_x = (int)cl;
+        int cand_y = (int)ct;
+        int cand_w = (int)((size_t)in->width  - cl - cr);
+        int cand_h = (int)((size_t)in->height - ct - cb);
+        if (cand_w > 0 && cand_h > 0 && cand_x + cand_w <= s->in_w && cand_y + cand_h <= s->in_h) {
+            crop_x = cand_x;
+            crop_y = cand_y;
+            src_w  = cand_w;
+            src_h  = cand_h;
+        }
     }
+    int crop_cx = crop_x >> 1;
+    int crop_cy = crop_y >> 1;
+    int end_cx  = FFMIN(s->in_cw, (crop_x + src_w + 1) >> 1);
+    int end_cy  = FFMIN(s->in_ch, (crop_y + src_h + 1) >> 1);
+    int src_cw  = FFMAX(1, end_cx - crop_cx);
+    int src_ch  = FFMAX(1, end_cy - crop_cy);
     int has_crop = (crop_x != 0 || crop_y != 0 || src_w != s->in_w || src_h != s->in_h);
 
     if (s->is_scaled) {
-        ret = ensure_scale_plans(s, src_w, src_h, in->chroma_location);
+        ret = ensure_scale_plans(s, src_w, src_h, src_cw, src_ch,
+                                 crop_x & 1, crop_y & 1, in->chroma_location);
         if (ret < 0) {
             av_frame_free(&in);
             return ret;
@@ -1531,10 +1563,10 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
         .crop_y  = crop_y,
         .src_w   = src_w,
         .src_h   = src_h,
-        .crop_cx = crop_x >> 1,
-        .crop_cy = crop_y >> 1,
-        .src_cw  = (src_w + 1) >> 1,
-        .src_ch  = (src_h + 1) >> 1,
+        .crop_cx = crop_cx,
+        .crop_cy = crop_cy,
+        .src_cw  = src_cw,
+        .src_ch  = src_ch,
     };
     int nb_threads = ff_filter_get_nb_threads(ctx);
     if (nb_threads < 1)
