@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Release build for Silo FFmpeg on macOS Apple Silicon (arm64 + Metal).
-# Requires Xcode or the Command Line Tools (xcrun metal / metallib) and the Homebrew
-# media libraries listed in MACOS_BREW_DEPS below.
+# Requires Xcode with its Metal toolchain (xcrun metal / metallib; the Command Line
+# Tools alone lack it) and the Homebrew media libraries listed in MACOS_BREW_DEPS below.
 #
 # FFmpeg's own libraries link statically. The Homebrew libraries it uses are copied
 # into the tarball's lib/ directory and rewritten to load from there, so the tarball
@@ -26,9 +26,6 @@ if [[ "$(uname -s)" != "Darwin" || "$(uname -m)" != "arm64" ]]; then
 fi
 
 WORK_DIR="${1:-$REPO_ROOT/build-macos}"
-SRC_DIR="$WORK_DIR/src"
-BUILD_DIR="$WORK_DIR/build"
-PREFIX_DIR="$WORK_DIR/prefix"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/dist}"
 # The oldest macOS our own code targets. Bundled Homebrew libraries can raise it;
 # the packaging step records the highest minimum among all files in the tarball.
@@ -43,6 +40,12 @@ if [[ -z "${SILO_FFMPEG_COMMIT:-}" ]]; then
 fi
 
 mkdir -p "$WORK_DIR" "$OUT_DIR"
+# Absolute paths: the build changes directory before it writes the tarball.
+WORK_DIR="$(cd "$WORK_DIR" && pwd)"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+SRC_DIR="$WORK_DIR/src"
+BUILD_DIR="$WORK_DIR/build"
+PREFIX_DIR="$WORK_DIR/prefix"
 
 if [[ ! -d "$SRC_DIR/.git" ]]; then
     echo "Cloning jellyfin-ffmpeg ${JELLYFIN_FFMPEG_TAG}..."

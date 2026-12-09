@@ -11,7 +11,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-linux:
@@ -75,6 +75,9 @@ jobs:
     name: Publish GitHub Release
     needs: [build-linux, build-macos]
     runs-on: ubuntu-24.04
+    # Only the job that creates the release can write to the repository.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
