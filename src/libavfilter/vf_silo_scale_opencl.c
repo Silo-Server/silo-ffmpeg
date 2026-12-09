@@ -87,6 +87,7 @@ typedef struct SiloScaleOpenCLContext {
     int tables_valid;
     int cur_crop_x, cur_crop_y;
     int cur_src_w, cur_src_h;
+    int cur_src_cw, cur_src_ch;
     enum AVChromaLocation cur_chroma_loc;
 } SiloScaleOpenCLContext;
 
@@ -191,13 +192,12 @@ static int load_program_safe(AVFilterContext *avctx, const char *src)
  * or bleed padding rows/columns into active pixels.
  */
 static int build_bilinear_table_cl(AVFilterContext *avctx,
-                                   int crop_off, int in_dim, int out_dim,
+                                   int crop_off, int in_dim, int out_dim, double scale,
                                    enum SiloScaleAlgo algo,
                                    double shift, float scale_mult,
                                    cl_mem *out_spans, cl_mem *out_taps)
 {
     SiloScaleOpenCLContext *ctx = avctx->priv;
-    const double scale  = (double)in_dim / (double)out_dim;
     const double fs     = fmax(scale, 1.0);
     const double inv_fs = 1.0 / fs;
     const double rad    = (double)silo_scale_kernel_radius(algo) * fs;
@@ -526,17 +526,36 @@ static int silo_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
 
     output->width  = outlink->w;
     output->height = outlink->h;
-    /* Compute active source rectangle (handles both 16px-padded textures and AVFrame crop_*) */
-    int crop_x = (int)(input->crop_left & ~(size_t)1);
-    int crop_y = (int)(input->crop_top  & ~(size_t)1);
-    int src_w  = (int)((size_t)input->width  - input->crop_right)  - crop_x;
-    int src_h  = (int)((size_t)input->height - input->crop_bottom) - crop_y;
-    if (src_w <= 0 || src_h <= 0 || crop_x + src_w > ctx->in_w || crop_y + src_h > ctx->in_h) {
-        crop_x = 0;
-        crop_y = 0;
-        src_w  = ctx->in_w;
-        src_h  = ctx->in_h;
+    /* Compute active source rectangle (handles both 16px-padded textures and AVFrame crop_*).
+     * Luma uses the exact (even or odd) crop_left/crop_top origin so excluded
+     * border pixels are never sampled; 4:2:0 chroma spans the enclosing chroma
+     * samples with a +0.5 chroma-pixel phase shift for odd crop origins. */
+    size_t cl = input->crop_left;
+    size_t cr = input->crop_right;
+    size_t ct = input->crop_top;
+    size_t cb = input->crop_bottom;
+    int crop_x = 0, crop_y = 0, src_w = ctx->in_w, src_h = ctx->in_h;
+    if (cl < (size_t)input->width && cr < (size_t)input->width - cl &&
+        ct < (size_t)input->height && cb < (size_t)input->height - ct) {
+        int cand_x = (int)cl;
+        int cand_y = (int)ct;
+        int cand_w = (int)((size_t)input->width  - cl - cr);
+        int cand_h = (int)((size_t)input->height - ct - cb);
+        if (cand_w > 0 && cand_h > 0 && cand_x + cand_w <= ctx->in_w && cand_y + cand_h <= ctx->in_h) {
+            crop_x = cand_x;
+            crop_y = cand_y;
+            src_w  = cand_w;
+            src_h  = cand_h;
+        }
     }
+    int crop_cx = crop_x >> 1;
+    int crop_cy = crop_y >> 1;
+    int end_cx  = FFMIN(ctx->in_cw, (crop_x + src_w + 1) >> 1);
+    int end_cy  = FFMIN(ctx->in_ch, (crop_y + src_h + 1) >> 1);
+    int src_cw  = FFMAX(1, end_cx - crop_cx);
+    int src_ch  = FFMAX(1, end_cy - crop_cy);
+    int crop_x_odd = crop_x & 1;
+    int crop_y_odd = crop_y & 1;
     int has_crop = (crop_x != 0 || crop_y != 0 || src_w != input->width || src_h != input->height);
     if (ctx->is_scaled || has_crop) {
         AVRational in_sar = input->sample_aspect_ratio.num ? input->sample_aspect_ratio : inlink->sample_aspect_ratio;
@@ -551,10 +570,6 @@ static int silo_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
         }
         output->crop_top = output->crop_bottom = output->crop_left = output->crop_right = 0;
     }
-    int crop_cx = crop_x >> 1;
-    int crop_cy = crop_y >> 1;
-    int src_cw  = (src_w + 1) >> 1;
-    int src_ch  = (src_h + 1) >> 1;
 
     if (ctx->use_separable) {
         enum AVChromaLocation loc = input->chroma_location;
@@ -562,29 +577,33 @@ static int silo_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
             loc = AVCHROMA_LOC_LEFT;
         if (!ctx->tables_valid || ctx->cur_chroma_loc != loc ||
             ctx->cur_crop_x != crop_x || ctx->cur_crop_y != crop_y ||
-            ctx->cur_src_w != src_w || ctx->cur_src_h != src_h) {
+            ctx->cur_src_w != src_w || ctx->cur_src_h != src_h ||
+            ctx->cur_src_cw != src_cw || ctx->cur_src_ch != src_ch) {
+            double scale_x = (double)src_w / (double)ctx->out_w;
+            double scale_y = (double)src_h / (double)ctx->out_h;
             double csx, csy;
-            silo_scale_chroma_shifts_420(loc,
-                                         (double)src_cw / (double)ctx->out_cw,
-                                         (double)src_ch / (double)ctx->out_ch,
-                                         &csx, &csy);
-            err = build_bilinear_table_cl(avctx, crop_x, src_w, ctx->out_w, (enum SiloScaleAlgo)ctx->algo,
+            silo_scale_chroma_shifts_420(loc, scale_x, scale_y, &csx, &csy);
+            csx += 0.5 * (double)crop_x_odd;
+            csy += 0.5 * (double)crop_y_odd;
+            err = build_bilinear_table_cl(avctx, crop_x, src_w, ctx->out_w, scale_x, (enum SiloScaleAlgo)ctx->algo,
                                           0.0, ctx->norm_scale, &ctx->hy_spans_buf, &ctx->hy_taps_buf);
             if (err < 0) goto fail;
             /* V-pass reads our own compact intermediate [0..src_h-1], so crop_off = 0 */
-            err = build_bilinear_table_cl(avctx, 0, src_h, ctx->out_h, (enum SiloScaleAlgo)ctx->algo,
+            err = build_bilinear_table_cl(avctx, 0, src_h, ctx->out_h, scale_y, (enum SiloScaleAlgo)ctx->algo,
                                           0.0, 1.0f, &ctx->vy_spans_buf, &ctx->vy_taps_buf);
             if (err < 0) goto fail;
-            err = build_bilinear_table_cl(avctx, crop_cx, src_cw, ctx->out_cw, (enum SiloScaleAlgo)ctx->algo,
+            err = build_bilinear_table_cl(avctx, crop_cx, src_cw, ctx->out_cw, scale_x, (enum SiloScaleAlgo)ctx->algo,
                                           csx, ctx->norm_scale, &ctx->huv_spans_buf, &ctx->huv_taps_buf);
             if (err < 0) goto fail;
-            err = build_bilinear_table_cl(avctx, 0, src_ch, ctx->out_ch, (enum SiloScaleAlgo)ctx->algo,
+            err = build_bilinear_table_cl(avctx, 0, src_ch, ctx->out_ch, scale_y, (enum SiloScaleAlgo)ctx->algo,
                                           csy, 1.0f, &ctx->vuv_spans_buf, &ctx->vuv_taps_buf);
             if (err < 0) goto fail;
             ctx->cur_crop_x     = crop_x;
             ctx->cur_crop_y     = crop_y;
             ctx->cur_src_w      = src_w;
             ctx->cur_src_h      = src_h;
+            ctx->cur_src_cw     = src_cw;
+            ctx->cur_src_ch     = src_ch;
             ctx->cur_chroma_loc = loc;
             ctx->tables_valid   = 1;
         }
@@ -658,22 +677,23 @@ static int silo_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
         cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_v_uv, 2, NULL, global_work, local_work, 0, NULL, NULL);
         CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: enqueue v_uv failed: %d\n", cle);
     } else {
+        double scale_x = (double)src_w / (double)ctx->out_w;
+        double scale_y = (double)src_h / (double)ctx->out_h;
         double csx, csy;
-        silo_scale_chroma_shifts_420(input->chroma_location,
-                                     (double)src_cw / (double)ctx->out_cw,
-                                     (double)src_ch / (double)ctx->out_ch,
-                                     &csx, &csy);
+        silo_scale_chroma_shifts_420(input->chroma_location, scale_x, scale_y, &csx, &csy);
+        csx += 0.5 * (double)crop_x_odd;
+        csy += 0.5 * (double)crop_y_odd;
         cl_int4 in_crop = {{ (cl_int)crop_x, (cl_int)crop_y, (cl_int)src_w, (cl_int)src_h }};
         cl_float2 chroma_shift = {{ (cl_float)csx, (cl_float)csy }};
-        float sx = (float)src_w / (float)ctx->out_w;
-        float sy = (float)src_h / (float)ctx->out_h;
+        float sx = (float)scale_x;
+        float sy = (float)scale_y;
         cl_float2 tap_delta = {{
             (sx > 1.5f) ? (0.25f * sx) : 0.0f,
             (sy > 1.5f) ? (0.25f * sy) : 0.0f
         }};
         cl_float ns = ctx->norm_scale;
         cl_int ow = ctx->out_w, oh = ctx->out_h;
-        cl_int is_1to1 = (src_w == ctx->out_w && src_h == ctx->out_h) ? 1 : 0;
+        cl_int is_1to1 = (src_w == ctx->out_w && src_h == ctx->out_h && !crop_x_odd && !crop_y_odd) ? 1 : 0;
         cl_int do_dith = ctx->effective_dither ? 1 : 0;
 
         CL_SET_KERNEL_ARG(ctx->kernel_fast,  0, cl_mem,    &output->data[0]);

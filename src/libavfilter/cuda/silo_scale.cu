@@ -587,7 +587,7 @@ extern "C" __global__ void silo_scale_bilinear_2x2(
     unsigned char * __restrict__ dst_v,
     int src_y_stride, int src_u_stride, int src_v_stride,
     int dst_y_stride, int dst_u_stride, int dst_v_stride,
-    int in_w, int in_h, int out_w, int out_h,
+    int in_w, int in_h, int in_cw, int in_ch, int out_w, int out_h,
     int in_fmt, int out_fmt, int enable_dither,
     float chroma_shift_x, float chroma_shift_y)
 {
@@ -600,10 +600,6 @@ extern "C" __global__ void silo_scale_bilinear_2x2(
 
     float scale_x = (float)in_w / (float)out_w;
     float scale_y = (float)in_h / (float)out_h;
-    int in_cw = (in_w + 1) >> 1;
-    int in_ch = (in_h + 1) >> 1;
-    int out_cw = out_w >> 1;
-    int out_ch = out_h >> 1;
 
     float dx = (scale_x > 1.5f) ? (0.25f * scale_x) : 0.0f;
     float dy = (scale_y > 1.5f) ? (0.25f * scale_y) : 0.0f;
@@ -626,10 +622,8 @@ extern "C" __global__ void silo_scale_bilinear_2x2(
         }
     }
 
-    float cscale_x = (float)in_cw / (float)out_cw;
-    float cscale_y = (float)in_ch / (float)out_ch;
-    float csx = ((float)ocx + 0.5f) * cscale_x - 0.5f + chroma_shift_x;
-    float csy = ((float)ocy + 0.5f) * cscale_y - 0.5f + chroma_shift_y;
+    float csx = ((float)ocx + 0.5f) * scale_x - 0.5f + chroma_shift_x;
+    float csy = ((float)ocy + 0.5f) * scale_y - 0.5f + chroma_shift_y;
     float2 uv = sample_uv_bilerp(src_u, src_v, src_u_stride, src_v_stride, in_cw, in_ch, csx, csy, in_fmt);
     if (enable_dither) {
         float d = ss_bayer8x8(ocx, ocy);

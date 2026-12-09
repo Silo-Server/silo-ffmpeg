@@ -100,6 +100,8 @@ typedef struct SiloScaleCUDAContext {
 
     int tables_valid;
     int cur_src_w, cur_src_h;
+    int cur_src_cw, cur_src_ch;
+    int cur_crop_x_odd, cur_crop_y_odd;
     enum AVChromaLocation cur_chroma_loc;
 } SiloScaleCUDAContext;
 
@@ -149,7 +151,7 @@ static void free_gpu_buffers(AVFilterContext *ctx)
 }
 
 static int upload_tap_table_cuda(AVFilterContext *ctx,
-                                 int in_dim, int out_dim,
+                                 int in_dim, int out_dim, double scale,
                                  enum SiloScaleAlgo algo,
                                  double shift, float scale_mult,
                                  CUdeviceptr *d_spans, CUdeviceptr *d_weights)
@@ -157,7 +159,6 @@ static int upload_tap_table_cuda(AVFilterContext *ctx,
     SiloScaleCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
 
-    const double scale  = (double)in_dim / (double)out_dim;
     const double fs     = fmax(scale, 1.0);
     const double inv_fs = 1.0 / fs;
     const double rad    = (double)silo_scale_kernel_radius(algo) * fs;
@@ -450,20 +451,37 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     if (ret < 0)
         goto fail;
 
-    /* Compute active source rect (handles both 16px-padded NVDEC surfaces and AVFrame crop_*) */
-    int crop_x = (int)(in->crop_left & ~(size_t)1);
-    int crop_y = (int)(in->crop_top  & ~(size_t)1);
-    int src_w  = (int)((size_t)in->width  - in->crop_right)  - crop_x;
-    int src_h  = (int)((size_t)in->height - in->crop_bottom) - crop_y;
-    if (src_w <= 0 || src_h <= 0 || crop_x + src_w > s->in_w || crop_y + src_h > s->in_h) {
-        crop_x = 0;
-        crop_y = 0;
-        src_w  = s->in_w;
-        src_h  = s->in_h;
+    /* Compute active source rect (handles both 16px-padded NVDEC surfaces and AVFrame crop_*).
+     * Luma uses the exact (even or odd) crop_left/crop_top origin so excluded
+     * border pixels are never sampled; 4:2:0 chroma uses the enclosing chroma
+     * span with a +0.5 chroma-pixel phase shift for odd crop origins. */
+    size_t cl = in->crop_left;
+    size_t cr = in->crop_right;
+    size_t ct = in->crop_top;
+    size_t cb = in->crop_bottom;
+    int crop_x = 0, crop_y = 0, src_w = s->in_w, src_h = s->in_h;
+    if (cl < (size_t)in->width && cr < (size_t)in->width - cl &&
+        ct < (size_t)in->height && cb < (size_t)in->height - ct) {
+        int cand_x = (int)cl;
+        int cand_y = (int)ct;
+        int cand_w = (int)((size_t)in->width  - cl - cr);
+        int cand_h = (int)((size_t)in->height - ct - cb);
+        if (cand_w > 0 && cand_h > 0 && cand_x + cand_w <= s->in_w && cand_y + cand_h <= s->in_h) {
+            crop_x = cand_x;
+            crop_y = cand_y;
+            src_w  = cand_w;
+            src_h  = cand_h;
+        }
     }
+    int crop_cx = crop_x >> 1;
+    int crop_cy = crop_y >> 1;
+    int end_cx  = FFMIN(s->in_cw, (crop_x + src_w + 1) >> 1);
+    int end_cy  = FFMIN(s->in_ch, (crop_y + src_h + 1) >> 1);
+    int src_cw  = FFMAX(1, end_cx - crop_cx);
+    int src_ch  = FFMAX(1, end_cy - crop_cy);
+    int crop_x_odd = crop_x & 1;
+    int crop_y_odd = crop_y & 1;
     int has_crop = (crop_x != 0 || crop_y != 0 || src_w != in->width || src_h != in->height);
-    int src_cw = (src_w + 1) >> 1;
-    int src_ch = (src_h + 1) >> 1;
 
     out->width  = s->out_w;
     out->height = s->out_h;
@@ -528,18 +546,19 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                                               0, s->hwctx->stream, args, NULL));
         }
     } else if ((s->algo == SILO_SCALE_BILINEAR && !is_downscale) || !s->d_hy) {
+        double scale_x = (double)src_w / (double)s->out_w;
+        double scale_y = (double)src_h / (double)s->out_h;
         double csx, csy;
-        silo_scale_chroma_shifts_420(in->chroma_location,
-                                     (double)src_cw / (double)s->out_cw,
-                                     (double)src_ch / (double)s->out_ch,
-                                     &csx, &csy);
+        silo_scale_chroma_shifts_420(in->chroma_location, scale_x, scale_y, &csx, &csy);
+        csx += 0.5 * (double)crop_x_odd;
+        csy += 0.5 * (double)crop_y_odd;
         float fcsx = (float)csx, fcsy = (float)csy;
-        int iw = src_w, ih = src_h, ow = s->out_w, oh = s->out_h;
+        int iw = src_w, ih = src_h, icw = src_cw, ich = src_ch, ow = s->out_w, oh = s->out_h;
         int ifid = s->in_fmt_id, ofid = s->out_fmt_id, dith = s->effective_dither;
         void *args[] = {
             &src_y, &src_u, &src_v, &dst_y, &dst_u, &dst_v,
             &sy_st, &su_st, &sv_st, &dy_st, &du_st, &dv_st,
-            &iw, &ih, &ow, &oh, &ifid, &ofid, &dith, &fcsx, &fcsy
+            &iw, &ih, &icw, &ich, &ow, &oh, &ifid, &ofid, &dith, &fcsx, &fcsy
         };
         int gx = DIV_UP(DIV_UP(ow, 2), 32);
         int gy = DIV_UP(DIV_UP(oh, 2), 8);
@@ -550,26 +569,33 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
         if (loc == AVCHROMA_LOC_UNSPECIFIED)
             loc = AVCHROMA_LOC_LEFT;
         if (!s->tables_valid || s->cur_chroma_loc != loc ||
-            s->cur_src_w != src_w || s->cur_src_h != src_h) {
+            s->cur_src_w != src_w || s->cur_src_h != src_h ||
+            s->cur_src_cw != src_cw || s->cur_src_ch != src_ch ||
+            s->cur_crop_x_odd != crop_x_odd || s->cur_crop_y_odd != crop_y_odd) {
+            double scale_x = (double)src_w / (double)s->out_w;
+            double scale_y = (double)src_h / (double)s->out_h;
             double csx, csy;
-            silo_scale_chroma_shifts_420(loc,
-                                         (double)src_cw / (double)s->out_cw,
-                                         (double)src_ch / (double)s->out_ch,
-                                         &csx, &csy);
-            ret = upload_tap_table_cuda(ctx, src_w, s->out_w, (enum SiloScaleAlgo)s->algo,
+            silo_scale_chroma_shifts_420(loc, scale_x, scale_y, &csx, &csy);
+            csx += 0.5 * (double)crop_x_odd;
+            csy += 0.5 * (double)crop_y_odd;
+            ret = upload_tap_table_cuda(ctx, src_w, s->out_w, scale_x, (enum SiloScaleAlgo)s->algo,
                                         0.0, s->in_scale_factor, &s->d_hy_spans, &s->d_hy_weights);
             if (ret < 0) goto fail;
-            ret = upload_tap_table_cuda(ctx, src_h, s->out_h, (enum SiloScaleAlgo)s->algo,
+            ret = upload_tap_table_cuda(ctx, src_h, s->out_h, scale_y, (enum SiloScaleAlgo)s->algo,
                                         0.0, 1.0f, &s->d_vy_spans, &s->d_vy_weights);
             if (ret < 0) goto fail;
-            ret = upload_tap_table_cuda(ctx, src_cw, s->out_cw, (enum SiloScaleAlgo)s->algo,
+            ret = upload_tap_table_cuda(ctx, src_cw, s->out_cw, scale_x, (enum SiloScaleAlgo)s->algo,
                                         csx, s->in_scale_factor, &s->d_huv_spans, &s->d_huv_weights);
             if (ret < 0) goto fail;
-            ret = upload_tap_table_cuda(ctx, src_ch, s->out_ch, (enum SiloScaleAlgo)s->algo,
+            ret = upload_tap_table_cuda(ctx, src_ch, s->out_ch, scale_y, (enum SiloScaleAlgo)s->algo,
                                         csy, 1.0f, &s->d_vuv_spans, &s->d_vuv_weights);
             if (ret < 0) goto fail;
             s->cur_src_w      = src_w;
             s->cur_src_h      = src_h;
+            s->cur_src_cw     = src_cw;
+            s->cur_src_ch     = src_ch;
+            s->cur_crop_x_odd = crop_x_odd;
+            s->cur_crop_y_odd = crop_y_odd;
             s->cur_chroma_loc = loc;
             s->tables_valid   = 1;
         }

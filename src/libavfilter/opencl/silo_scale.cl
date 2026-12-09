@@ -372,8 +372,8 @@ __kernel void silo_scale_fast_sp_to_sp_cl(
     int in_h    = in_crop.w;
     int crop_cx = crop_x >> 1;
     int crop_cy = crop_y >> 1;
-    int in_cw   = (in_w + 1) >> 1;
-    int in_ch   = (in_h + 1) >> 1;
+    int in_cw   = max(1, ((crop_x + in_w + 1) >> 1) - crop_cx);
+    int in_ch   = max(1, ((crop_y + in_h + 1) >> 1) - crop_cy);
 
     float y00, y10, y01, y11;
     float2 uv;
@@ -403,11 +403,9 @@ __kernel void silo_scale_fast_sp_to_sp_cl(
         y01 = sample_y_fast(src_y, u0, v1, tap_delta.x, tap_delta.y, u_lim, v_lim, norm_scale);
         y11 = sample_y_fast(src_y, u1, v1, tap_delta.x, tap_delta.y, u_lim, v_lim, norm_scale);
 
-        float cscale_x = (float)in_cw / (float)(out_w >> 1);
-        float cscale_y = (float)in_ch / (float)(out_h >> 1);
-        float cu = clamp((float)crop_cx + ((float)qi + 0.5f) * cscale_x + chroma_shift.x,
+        float cu = clamp((float)crop_cx + ((float)qi + 0.5f) * scale_x + chroma_shift.x,
                          (float)crop_cx + 0.5f, (float)(crop_cx + in_cw) - 0.5f);
-        float cv = clamp((float)crop_cy + ((float)qj + 0.5f) * cscale_y + chroma_shift.y,
+        float cv = clamp((float)crop_cy + ((float)qj + 0.5f) * scale_y + chroma_shift.y,
                          (float)crop_cy + 0.5f, (float)(crop_cy + in_ch) - 0.5f);
         uv = read_imagef(src_uv, linear_sampler, (float2)(cu, cv)).xy * norm_scale;
     }
