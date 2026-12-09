@@ -1,0 +1,334 @@
+From: Silo Contributors
+Subject: [PATCH 1/2] avcodec/videotoolboxenc: expose VBR+VBV, lookahead, CQ, and ABR+LookAhead DRL guard
+
+Exposes Apple Silicon VideoToolbox rate-control and analysis properties on
+H.264 and HEVC encoders (-vbr, -vbv_buf_dur, -vbv_init_delay, -lookahead,
+-cq), passes ExpectedFrameRate, widens legacy DataRateLimits using bufsize,
+and skips LookAheadFrames in legacy ABR mode when explicit -maxrate requires
+DataRateLimits (preventing VTCompressionSessionPrepareToEncodeFrames error
+-17691 without silently dropping the requested bitrate ceiling).
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/libavcodec/videotoolboxenc.c b/libavcodec/videotoolboxenc.c
+index 473711f..0b8ed9d 100644
+--- a/libavcodec/videotoolboxenc.c
++++ b/libavcodec/videotoolboxenc.c
+@@ -128,6 +128,12 @@ static struct{
+     CFStringRef kVTCompressionPropertyKey_ConstantBitRate;
+     CFStringRef kVTCompressionPropertyKey_EncoderID;
+     CFStringRef kVTCompressionPropertyKey_SpatialAdaptiveQPLevel;
++    CFStringRef kVTCompressionPropertyKey_SuggestedLookAheadFrameCount;
++    CFStringRef kVTCompressionPropertyKey_VariableBitRate;
++    CFStringRef kVTCompressionPropertyKey_VBVMaxBitRate;
++    CFStringRef kVTCompressionPropertyKey_VBVBufferDuration;
++    CFStringRef kVTCompressionPropertyKey_VBVInitialDelayPercentage;
++    CFStringRef kVTCompressionPropertyKey_ConstantQualityFactor;
+ 
+     CFStringRef kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder;
+     CFStringRef kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder;
+@@ -217,6 +223,12 @@ static void loadVTEncSymbols(void){
+     GET_SYM(kVTCompressionPropertyKey_MaxAllowedFrameQP, "MaxAllowedFrameQP");
+     GET_SYM(kVTCompressionPropertyKey_MinAllowedFrameQP, "MinAllowedFrameQP");
+     GET_SYM(kVTCompressionPropertyKey_SpatialAdaptiveQPLevel, "SpatialAdaptiveQPLevel");
++    GET_SYM(kVTCompressionPropertyKey_SuggestedLookAheadFrameCount, "LookAheadFrames");
++    GET_SYM(kVTCompressionPropertyKey_VariableBitRate, "VariableBitRate");
++    GET_SYM(kVTCompressionPropertyKey_VBVMaxBitRate, "VBVMaxBitRate");
++    GET_SYM(kVTCompressionPropertyKey_VBVBufferDuration, "VBVBufferDuration");
++    GET_SYM(kVTCompressionPropertyKey_VBVInitialDelayPercentage, "VBVInitialDelayPercentage");
++    GET_SYM(kVTCompressionPropertyKey_ConstantQualityFactor, "ConstantQualityFactor");
+ }
+ 
+ #define H264_PROFILE_CONSTRAINED_HIGH (AV_PROFILE_H264_HIGH | AV_PROFILE_H264_CONSTRAINED)
+@@ -289,6 +301,11 @@ typedef struct VTEncContext {
+     int power_efficient;
+     int max_ref_frames;
+     int spatialaq;
++    int lookahead;
++    int vbr;
++    double vbv_buf_dur;
++    double vbv_init_delay;
++    double cq;
+ } VTEncContext;
+ 
+ static void vtenc_free_buf_node(BufNode *info)
+@@ -1192,7 +1209,6 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
+     CFNumberRef  one_second;
+     CFArrayRef   data_rate_limits;
+     int64_t      bytes_per_second_value = 0;
+-    int64_t      one_second_value = 0;
+     void         *nums[2];
+ 
+     int status = VTCompressionSessionCreate(kCFAllocatorDefault,
+@@ -1247,7 +1263,30 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
+         return AVERROR_EXTERNAL;
+     }
+ 
+-    if (avctx->flags & AV_CODEC_FLAG_QSCALE || avctx->global_quality > 0) {
++    bool used_vbr_vbv = false;
++    bool is_avc_or_hevc = (vtctx->codec_id == AV_CODEC_ID_H264 || vtctx->codec_id == AV_CODEC_ID_HEVC);
++
++    if (vtctx->cq >= 0.0 && is_avc_or_hevc) {
++        Float32 cq_val = (Float32)av_clipd(vtctx->cq, 0.0, 1.0);
++        CFNumberRef cq_num = CFNumberCreate(kCFAllocatorDefault,
++                                            kCFNumberFloat32Type,
++                                            &cq_val);
++        if (!cq_num) return AVERROR(ENOMEM);
++        status = VTSessionSetProperty(vtctx->session,
++                                      compat_keys.kVTCompressionPropertyKey_ConstantQualityFactor,
++                                      cq_num);
++        CFRelease(cq_num);
++        if (status == noErr) {
++            used_vbr_vbv = true;
++        } else {
++            av_log(avctx, AV_LOG_WARNING,
++                   "ConstantQualityFactor is not supported (%d), falling back to standard rate control.\n",
++                   status);
++            status = 0;
++        }
++    }
++
++    if (!used_vbr_vbv && (avctx->flags & AV_CODEC_FLAG_QSCALE || avctx->global_quality > 0)) {
+         float factor = (avctx->flags & AV_CODEC_FLAG_QSCALE) ?
+                        FF_QP2LAMBDA * 100.0f : 100.0f;
+         Float32 quality = fminf(avctx->global_quality / factor, 1.0f);
+@@ -1260,27 +1299,49 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
+                                       kVTCompressionPropertyKey_Quality,
+                                       quality_num);
+         CFRelease(quality_num);
+-    } else if (avctx->codec_id != AV_CODEC_ID_PRORES && avctx->codec_id != AV_CODEC_ID_MJPEG) {
+-        bit_rate_num = CFNumberCreate(kCFAllocatorDefault,
+-                                      kCFNumberSInt32Type,
+-                                      &bit_rate);
+-        if (!bit_rate_num) return AVERROR(ENOMEM);
+-
+-        if (constant_bit_rate) {
++    } else if (!used_vbr_vbv && avctx->codec_id != AV_CODEC_ID_PRORES && avctx->codec_id != AV_CODEC_ID_MJPEG) {
++        if (vtctx->vbr && !constant_bit_rate && is_avc_or_hevc && bit_rate > 0) {
++            SInt64 vbr_rate = avctx->bit_rate;
++            CFNumberRef vbr_num = CFNumberCreate(kCFAllocatorDefault,
++                                                 kCFNumberSInt64Type,
++                                                 &vbr_rate);
++            if (!vbr_num) return AVERROR(ENOMEM);
+             status = VTSessionSetProperty(vtctx->session,
+-                                          compat_keys.kVTCompressionPropertyKey_ConstantBitRate,
+-                                          bit_rate_num);
+-            if (status == kVTPropertyNotSupportedErr) {
+-                av_log(avctx, AV_LOG_ERROR, "-constant_bit_rate true is not supported by the encoder.\n");
+-                return AVERROR_EXTERNAL;
++                                          compat_keys.kVTCompressionPropertyKey_VariableBitRate,
++                                          vbr_num);
++            CFRelease(vbr_num);
++            if (status == noErr) {
++                used_vbr_vbv = true;
++            } else if (status == kVTPropertyNotSupportedErr) {
++                av_log(avctx, AV_LOG_INFO,
++                       "VariableBitRate not supported on this macOS version, falling back to AverageBitRate.\n");
++                status = 0;
+             }
+-        } else {
+-            status = VTSessionSetProperty(vtctx->session,
+-                                          kVTCompressionPropertyKey_AverageBitRate,
+-                                          bit_rate_num);
+         }
+ 
+-        CFRelease(bit_rate_num);
++        if (!used_vbr_vbv && status == 0) {
++            bit_rate_num = CFNumberCreate(kCFAllocatorDefault,
++                                          kCFNumberSInt32Type,
++                                          &bit_rate);
++            if (!bit_rate_num) return AVERROR(ENOMEM);
++
++            if (constant_bit_rate) {
++                status = VTSessionSetProperty(vtctx->session,
++                                              compat_keys.kVTCompressionPropertyKey_ConstantBitRate,
++                                              bit_rate_num);
++                if (status == kVTPropertyNotSupportedErr) {
++                    av_log(avctx, AV_LOG_ERROR, "-constant_bit_rate true is not supported by the encoder.\n");
++                    CFRelease(bit_rate_num);
++                    return AVERROR_EXTERNAL;
++                }
++            } else {
++                status = VTSessionSetProperty(vtctx->session,
++                                              kVTCompressionPropertyKey_AverageBitRate,
++                                              bit_rate_num);
++            }
++
++            CFRelease(bit_rate_num);
++        }
+     }
+ 
+     if (status) {
+@@ -1288,6 +1349,51 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
+         return AVERROR_EXTERNAL;
+     }
+ 
++    if (used_vbr_vbv) {
++        int64_t vbv_max = max_rate > 0 ? (int64_t)max_rate
++                                       : (vtctx->cq >= 0.0 ? 0 : (int64_t)avctx->bit_rate * 3 / 2);
++        if (vbv_max > 0) {
++            CFNumberRef vbv_max_num = CFNumberCreate(kCFAllocatorDefault,
++                                                     kCFNumberSInt64Type,
++                                                     &vbv_max);
++            if (!vbv_max_num) return AVERROR(ENOMEM);
++            set_encoder_property_or_log(avctx,
++                                        compat_keys.kVTCompressionPropertyKey_VBVMaxBitRate,
++                                        "vbv_max_bit_rate",
++                                        vbv_max_num);
++            CFRelease(vbv_max_num);
++        }
++
++        Float32 vbv_dur = 2.5f;
++        if (vtctx->vbv_buf_dur > 0.0) {
++            vbv_dur = (Float32)vtctx->vbv_buf_dur;
++        } else if (avctx->rc_buffer_size > 0 && vbv_max > 0) {
++            vbv_dur = (Float32)fmax(0.5, (double)avctx->rc_buffer_size / (double)vbv_max);
++        }
++        CFNumberRef vbv_dur_num = CFNumberCreate(kCFAllocatorDefault,
++                                                 kCFNumberFloat32Type,
++                                                 &vbv_dur);
++        if (!vbv_dur_num) return AVERROR(ENOMEM);
++        set_encoder_property_or_log(avctx,
++                                    compat_keys.kVTCompressionPropertyKey_VBVBufferDuration,
++                                    "vbv_buf_dur",
++                                    vbv_dur_num);
++        CFRelease(vbv_dur_num);
++
++        if (vtctx->vbv_init_delay >= 0.0) {
++            Float32 init_pct = (Float32)av_clipd(vtctx->vbv_init_delay, 0.0, 100.0);
++            CFNumberRef init_num = CFNumberCreate(kCFAllocatorDefault,
++                                                  kCFNumberFloat32Type,
++                                                  &init_pct);
++            if (!init_num) return AVERROR(ENOMEM);
++            set_encoder_property_or_log(avctx,
++                                        compat_keys.kVTCompressionPropertyKey_VBVInitialDelayPercentage,
++                                        "vbv_init_delay",
++                                        init_num);
++            CFRelease(init_num);
++        }
++    }
++
+     if (vtctx->prio_speed >= 0) {
+         status = VTSessionSetProperty(vtctx->session,
+                                       compat_keys.kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+@@ -1297,19 +1403,52 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
+         }
+     }
+ 
+-    if ((vtctx->codec_id == AV_CODEC_ID_H264 || vtctx->codec_id == AV_CODEC_ID_HEVC)
+-            && max_rate > 0) {
+-        bytes_per_second_value = max_rate >> 3;
++    bool need_legacy_drl = (!used_vbr_vbv && !constant_bit_rate && is_avc_or_hevc && max_rate > 0);
++    if (vtctx->lookahead >= 0 && is_avc_or_hevc) {
++        if (need_legacy_drl && vtctx->lookahead > 0) {
++            /* VideoToolbox rejects DataRateLimits combined with SuggestedLookAheadFrameCount
++             * (PrepareToEncodeFrames returns -17691). Preserve explicit -maxrate enforcement
++             * in legacy ABR mode by skipping LookAheadFrames. */
++            av_log(avctx, AV_LOG_WARNING,
++                   "Skipping lookahead (%d) because -maxrate uses DataRateLimits in ABR mode.\n",
++                   vtctx->lookahead);
++        } else {
++            CFNumberRef la_num = CFNumberCreate(kCFAllocatorDefault,
++                                                kCFNumberIntType,
++                                                &vtctx->lookahead);
++            if (!la_num) return AVERROR(ENOMEM);
++            status = VTSessionSetProperty(vtctx->session,
++                                          compat_keys.kVTCompressionPropertyKey_SuggestedLookAheadFrameCount,
++                                          la_num);
++            CFRelease(la_num);
++            if (status == kVTPropertyNotSupportedErr) {
++                av_log(avctx, AV_LOG_INFO,
++                       "This device does not support the lookahead option. Value ignored.\n");
++                status = 0;
++            } else if (status != noErr) {
++                av_log(avctx, AV_LOG_WARNING, "Error setting lookahead: %d. Ignoring.\n", status);
++                status = 0;
++            }
++        }
++    }
++
++    if (need_legacy_drl) {
++        double limit_dur = 1.0;
++        if (avctx->rc_buffer_size > 0) {
++            double buf_dur = (double)avctx->rc_buffer_size / (double)max_rate;
++            if (buf_dur > 1.0)
++                limit_dur = buf_dur;
++        }
++        bytes_per_second_value = (int64_t)((double)(max_rate >> 3) * limit_dur);
+         bytes_per_second = CFNumberCreate(kCFAllocatorDefault,
+                                           kCFNumberSInt64Type,
+                                           &bytes_per_second_value);
+         if (!bytes_per_second) {
+             return AVERROR(ENOMEM);
+         }
+-        one_second_value = 1;
+         one_second = CFNumberCreate(kCFAllocatorDefault,
+-                                    kCFNumberSInt64Type,
+-                                    &one_second_value);
++                                    kCFNumberFloat64Type,
++                                    &limit_dur);
+         if (!one_second) {
+             CFRelease(bytes_per_second);
+             return AVERROR(ENOMEM);
+@@ -1525,12 +1664,12 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
+         }
+     }
+ 
+-    if (!vtctx->has_b_frames && avctx->codec_id != AV_CODEC_ID_PRORES && avctx->codec_id != AV_CODEC_ID_MJPEG) {
++    if (avctx->codec_id != AV_CODEC_ID_PRORES && avctx->codec_id != AV_CODEC_ID_MJPEG) {
+         status = VTSessionSetProperty(vtctx->session,
+                                       kVTCompressionPropertyKey_AllowFrameReordering,
+-                                      kCFBooleanFalse);
++                                      vtctx->has_b_frames ? kCFBooleanTrue : kCFBooleanFalse);
+ 
+-        if (status) {
++        if (status && !vtctx->has_b_frames) {
+             av_log(avctx, AV_LOG_ERROR, "Error setting 'allow frame reordering' property: %d\n", status);
+             return AVERROR_EXTERNAL;
+         }
+@@ -1625,6 +1764,21 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
+                                         vtctx->spatialaq ? kVTQPModulationLevel_Default : kVTQPModulationLevel_Disable);
+     }
+ 
++    if (avctx->framerate.num > 0 && avctx->framerate.den > 0 &&
++        avctx->codec_id != AV_CODEC_ID_PRORES && avctx->codec_id != AV_CODEC_ID_MJPEG) {
++        double fps = av_q2d(avctx->framerate);
++        if (fps > 0.0 && fps <= 1000.0) {
++            CFNumberRef fps_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &fps);
++            if (fps_num) {
++                set_encoder_property_or_log(avctx,
++                                            kVTCompressionPropertyKey_ExpectedFrameRate,
++                                            "expected_frame_rate",
++                                            fps_num);
++                CFRelease(fps_num);
++            }
++        }
++    }
++
+     status = VTCompressionSessionPrepareToEncodeFrames(vtctx->session);
+     if (status) {
+         av_log(avctx, AV_LOG_ERROR, "Cannot prepare encoder: %d\n", status);
+@@ -2746,6 +2900,11 @@ static const AVOption h264_options[] = {
+     { "a53cc", "Use A53 Closed Captions (if available)", OFFSET(a53_cc), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, VE },
+ 
+     { "constant_bit_rate", "Require constant bit rate (macOS 13 or newer)", OFFSET(constant_bit_rate), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VE },
++    { "vbr", "Use hardware VariableBitRate + VBV rate control (macOS 26+, graceful fallback to ABR)", OFFSET(vbr), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VE },
++    { "lookahead", "Suggested lookahead frame count for encoder analysis (-1=default, 0..64, macOS 15+)", OFFSET(lookahead), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 64, VE },
++    { "vbv_buf_dur", "VBV buffer duration in seconds for VBR/CQ mode (0=auto from bufsize/maxrate or 2.5s)", OFFSET(vbv_buf_dur), AV_OPT_TYPE_DOUBLE, { .dbl = 0.0 }, 0.0, 30.0, VE },
++    { "vbv_init_delay", "VBV initial delay percentage for VBR/CQ mode (0..100, default 90)", OFFSET(vbv_init_delay), AV_OPT_TYPE_DOUBLE, { .dbl = 90.0 }, -1.0, 100.0, VE },
++    { "cq", "Constant quality factor (0.0..1.0, macOS 27+, -1=disabled)", OFFSET(cq), AV_OPT_TYPE_DOUBLE, { .dbl = -1.0 }, -1.0, 1.0, VE },
+     { "max_slice_bytes", "Set the maximum number of bytes in an H.264 slice.", OFFSET(max_slice_bytes), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, INT_MAX, VE },
+     COMMON_OPTIONS
+     { NULL },
+@@ -2792,6 +2951,11 @@ static const AVOption hevc_options[] = {
+     { "alpha_quality", "Compression quality for the alpha channel", OFFSET(alpha_quality), AV_OPT_TYPE_DOUBLE, { .dbl = 0.0 }, 0.0, 1.0, VE },
+ 
+     { "constant_bit_rate", "Require constant bit rate (macOS 13 or newer)", OFFSET(constant_bit_rate), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VE },
++    { "vbr", "Use hardware VariableBitRate + VBV rate control (macOS 26+, graceful fallback to ABR)", OFFSET(vbr), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VE },
++    { "lookahead", "Suggested lookahead frame count for encoder analysis (-1=default, 0..64, macOS 15+)", OFFSET(lookahead), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 64, VE },
++    { "vbv_buf_dur", "VBV buffer duration in seconds for VBR/CQ mode (0=auto from bufsize/maxrate or 2.5s)", OFFSET(vbv_buf_dur), AV_OPT_TYPE_DOUBLE, { .dbl = 0.0 }, 0.0, 30.0, VE },
++    { "vbv_init_delay", "VBV initial delay percentage for VBR/CQ mode (0..100, default 90)", OFFSET(vbv_init_delay), AV_OPT_TYPE_DOUBLE, { .dbl = 90.0 }, -1.0, 100.0, VE },
++    { "cq", "Constant quality factor (0.0..1.0, macOS 27+, -1=disabled)", OFFSET(cq), AV_OPT_TYPE_DOUBLE, { .dbl = -1.0 }, -1.0, 1.0, VE },
+ 
+     COMMON_OPTIONS
+     { NULL },

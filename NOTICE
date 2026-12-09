@@ -4,8 +4,9 @@ https://github.com/Silo-Server/silo-ffmpeg
 silo-ffmpeg is a modified version of FFmpeg (https://ffmpeg.org). It is built
 from jellyfin-ffmpeg (https://github.com/jellyfin/jellyfin-ffmpeg), which is
 FFmpeg with the Jellyfin patch series applied, and adds the Silo filters in
-src/libavfilter. Silo Contributors modified it in 2026. The file UPSTREAM.env
-names the jellyfin-ffmpeg tag each release is built on.
+src/libavfilter and encoder patches in patches/. Silo Contributors modified
+it in 2026. The file UPSTREAM.env names the jellyfin-ffmpeg tag each release
+is built on.
 
 Source files are licensed under LGPL-2.1-or-later. Release binaries are
 licensed under GPL-3.0-or-later. See LICENSE.md.
@@ -52,6 +53,8 @@ texts are in share/licenses/silo-ffmpeg/ inside each tarball.
   jellyfin-ffmpeg.copyright.
 - libplacebo, statically linked: LGPL-2.1-or-later.
   - fast_float, compiled into libplacebo: MIT, Apache-2.0, or BSL-1.0.
+- x264 (https://code.videolan.org/videolan/x264), statically linked on Linux:
+  GPL-2.0-or-later (bundled in the GPL-3.0-or-later release binary).
 - nv-codec-headers (FFmpeg/nv-codec-headers), compiled in: MIT.
 - Vulkan-Headers (KhronosGroup/Vulkan-Headers), compiled in: Apache-2.0
   and MIT.

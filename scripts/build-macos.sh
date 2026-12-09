@@ -218,9 +218,16 @@ done | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)"
 
 # Run the bundled binary with Homebrew out of reach to prove it loads only its own copies.
 FILTERS="$(env -i PATH=/usr/bin:/bin DYLD_FALLBACK_LIBRARY_PATH=/nonexistent "$STAGE/bin/ffmpeg" -hide_banner -filters)"
-for f in silo_tonemap silo_tonemap_vt silo_subtitles_vt silo_tonemap_opencl subtitles zscale; do
+for f in silo_tonemap silo_tonemap_vt silo_subtitles_vt silo_tonemap_opencl silo_scale silo_scale_vt silo_scale_opencl subtitles zscale; do
     if ! grep -qE "^ [^ ]+ $f " <<<"$FILTERS"; then
         echo "Error: the packaged ffmpeg does not list the $f filter" >&2
+        exit 1
+    fi
+done
+VT_HELP="$(env -i PATH=/usr/bin:/bin DYLD_FALLBACK_LIBRARY_PATH=/nonexistent "$STAGE/bin/ffmpeg" -hide_banner -h encoder=h264_videotoolbox)"
+for opt in -vbr -lookahead -vbv_buf_dur; do
+    if ! grep -q -- "$opt" <<<"$VT_HELP"; then
+        echo "Error: packaged h264_videotoolbox does not expose $opt" >&2
         exit 1
     fi
 done

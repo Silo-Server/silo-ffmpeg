@@ -1,7 +1,7 @@
 # Release build image for Silo FFmpeg targeting Debian Trixie (matching silo-server runtime).
 # Produces /opt/silo-ffmpeg/{bin,lib,share} compiled with Clang CUDA-LLVM. The binaries are
-# GPL-3.0-or-later (--enable-gpl --enable-version3); see LICENSE.md. libplacebo v7.360.1 is
-# statically linked; amd64 also bundles the legacy
+# GPL-3.0-or-later (--enable-gpl --enable-version3); see LICENSE.md. libplacebo v7.360.1 and
+# a custom PGO+LTO libx264 are statically linked; amd64 also bundles the legacy
 # Intel Media SDK runtime (libmfxhw64.so.1.35) for Gen8-Gen11 Intel QSV alongside Debian
 # Trixie's modern Intel VPL runtime (libmfx-gen1.2). All other media codecs dynamically
 # link against Debian Trixie runtime packages (verified in the `runtime-test` stage below).
@@ -19,6 +19,7 @@ ARG FFNVCODEC_TAG=n13.0.19.1
 ARG VULKAN_HEADERS_TAG=v1.4.355
 ARG LIBPLACEBO_TAG=v7.360.1
 ARG INTEL_MSDK_TAG=intel-mediasdk-22.5.4
+ARG X264_COMMIT=0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee
 
 ENV DEBIAN_FRONTEND=noninteractive
 # Staging area for third-party license texts and source commits, assembled into the
@@ -36,7 +37,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libfontconfig1-dev libfreetype6-dev libfribidi-dev libgmp-dev \
     libgnutls28-dev libharfbuzz-dev libmp3lame-dev libopenmpt-dev \
     libopus-dev libshaderc-dev libsvtav1enc-dev libtheora-dev libva-dev \
-    libvorbis-dev libvpx-dev libwebp-dev libx264-dev libx265-dev \
+    libvorbis-dev libvpx-dev libwebp-dev libx265-dev \
     libxml2-dev libzimg-dev libzvbi-dev ocl-icd-opencl-dev opencl-headers \
     libvulkan-dev \
     && if [ "${TARGETARCH}" = "amd64" ]; then apt-get install -y --no-install-recommends libvpl-dev; fi \
@@ -136,6 +137,79 @@ RUN set -eux; \
     git -C /tmp/libplacebo submodule status --recursive | sed 's/^/  libplacebo submodule: /' >> "${LICENSE_STAGE}/SOURCE.parts"; \
     rm -rf /tmp/libplacebo
 
+# Static PGO+LTO libx264 (8-bit 4:2:0, -fno-stack-protector, -mpreferred-stack-boundary=4
+# on x86_64 so GCC 14 LTO never propagates 64B stack alignment into 16B-aligned pthreads)
+RUN set -eux; \
+    mkdir -p /tmp/x264 /tmp/x264-pgo /tmp/x264-gcda; \
+    git -C /tmp/x264 init -q; \
+    git -C /tmp/x264 remote add origin https://code.videolan.org/videolan/x264.git; \
+    git -C /tmp/x264 fetch --depth 1 origin "${X264_COMMIT}"; \
+    git -C /tmp/x264 checkout -q FETCH_HEAD; \
+    python3 -c 'import pathlib; pathlib.Path("/tmp/x264-pgo/gen_y4m.c").write_text("\n".join([ \
+        "#include <stdint.h>", \
+        "#include <stdio.h>", \
+        "#include <stdlib.h>", \
+        "static uint32_t xs32(uint32_t *s){uint32_t x=*s;x^=x<<13;x^=x>>17;x^=x<<5;return *s=x;}", \
+        "static void write_clip(const char *p,int w,int h,int n){", \
+        "  FILE *f=fopen(p,\"wb\"); if(!f) exit(1);", \
+        "  fprintf(f,\"YUV4MPEG2 W%d H%d F24000:1001 Ip A1:1 C420mpeg2\\n\",w,h);", \
+        "  int cw=w/2,ch=h/2;", \
+        "  uint8_t *y=malloc((size_t)w*h),*u=malloc((size_t)cw*ch),*v=malloc((size_t)cw*ch);", \
+        "  if(!y||!u||!v) exit(1);", \
+        "  uint32_t seed=0x13579BDFu^(uint32_t)(w*31+h);", \
+        "  for(int t=0;t<n;t++){", \
+        "    int cut=(t>=n/2), dx=t*(cut?-5:3), dy=t*(cut?4:2);", \
+        "    for(int r=0;r<h;r++){uint8_t *yp=y+(size_t)r*w; for(int c=0;c<w;c++){", \
+        "      int sx=c+dx,sy=r+dy,base=cut?(220-(r*180)/h):(24+(r*180)/h);", \
+        "      int tex=(((sx>>3)^(sy>>3))&1)?28:-28, fine=((sx*7+sy*11)&31)-16;", \
+        "      int blk=((((sx/48)+(sy/48)+t)%7)==0)?45:0, nz=(int)(xs32(&seed)&15u)-8;", \
+        "      int val=base+(r>h/3?tex:0)+fine+blk+nz;", \
+        "      yp[c]=(uint8_t)(val<16?16:(val>235?235:val));}}", \
+        "    for(int r=0;r<ch;r++) for(int c=0;c<cw;c++){int idx=r*cw+c;", \
+        "      int cu=128+(((c+dx/2)&63)-32)/2+(cut?12:-12), cv=128+(((r+dy/2)&63)-32)/2+(cut?-14:14);", \
+        "      u[idx]=(uint8_t)(cu<16?16:(cu>240?240:cu)); v[idx]=(uint8_t)(cv<16?16:(cv>240?240:cv));}", \
+        "    fputs(\"FRAME\\n\",f); fwrite(y,1,(size_t)w*h,f); fwrite(u,1,(size_t)cw*ch,f); fwrite(v,1,(size_t)cw*ch,f);", \
+        "  } free(y); free(u); free(v); fclose(f);}", \
+        "int main(void){write_clip(\"/tmp/x264-pgo/train_1080p.y4m\",1920,1080,48);write_clip(\"/tmp/x264-pgo/train_720p.y4m\",1280,720,48);return 0;}", \
+    ]) + "\n")'; \
+    gcc -O3 /tmp/x264-pgo/gen_y4m.c -o /tmp/x264-pgo/gen_y4m; \
+    /tmp/x264-pgo/gen_y4m; \
+    cd /tmp/x264; \
+    ./configure \
+        --prefix=/usr/local \
+        --enable-static --disable-shared --enable-pic --disable-opencl \
+        --bit-depth=8 --chroma-format=420 \
+        --extra-cflags="-O3 -fno-stack-protector -fomit-frame-pointer -fprofile-generate=/tmp/x264-gcda" \
+        --extra-ldflags="-fprofile-generate=/tmp/x264-gcda"; \
+    sed -i 's/-mpreferred-stack-boundary=6/-mpreferred-stack-boundary=4/g' config.mak; \
+    make -j"$(nproc)" x264; \
+    for pr in superfast veryfast faster fast medium; do \
+        ./x264 --preset "$pr" --crf 22 --vbv-maxrate 4000 --vbv-bufsize 8000 \
+            --rc-lookahead 15 --mbtree --trellis 1 --aq-mode 2 --aq-strength 0.8 \
+            --deblock -1,-1 --keyint 72 --min-keyint 72 --no-scenecut \
+            --threads 8 -o /dev/null /tmp/x264-pgo/train_1080p.y4m; \
+        ./x264 --preset "$pr" --crf 22 --vbv-maxrate 2000 --vbv-bufsize 4000 \
+            --rc-lookahead 15 --mbtree --trellis 1 --aq-mode 2 --aq-strength 0.8 \
+            --deblock -1,-1 --keyint 72 --min-keyint 72 --no-scenecut \
+            --threads 8 -o /dev/null /tmp/x264-pgo/train_720p.y4m; \
+    done; \
+    make distclean; \
+    ./configure \
+        --prefix=/usr/local \
+        --enable-static --disable-shared --enable-pic --disable-opencl \
+        --bit-depth=8 --chroma-format=420 \
+        --extra-cflags="-O3 -fno-stack-protector -fomit-frame-pointer -fprofile-use=/tmp/x264-gcda -fprofile-correction -Wno-error=coverage-mismatch -flto=auto -ffat-lto-objects" \
+        --extra-ldflags="-fprofile-use=/tmp/x264-gcda -flto=auto"; \
+    sed -i 's/-mpreferred-stack-boundary=6/-mpreferred-stack-boundary=4/g' config.mak; \
+    ! grep -q -- '-mpreferred-stack-boundary=6' config.mak; \
+    make -j"$(nproc)" install-lib-static; \
+    PKG_CONFIG_PATH=/usr/local/lib/pkgconfig pkg-config --modversion --cflags --libs x264; \
+    mkdir -p "${LICENSE_STAGE}/x264"; \
+    cp /tmp/x264/COPYING "${LICENSE_STAGE}/x264/"; \
+    printf 'x264  https://code.videolan.org/videolan/x264  %s  %s\n' \
+        "${X264_COMMIT}" "$(git -C /tmp/x264 rev-parse HEAD)" >> "${LICENSE_STAGE}/SOURCE.parts"; \
+    rm -rf /tmp/x264 /tmp/x264-pgo /tmp/x264-gcda
+
 # Fetch jellyfin-ffmpeg base and apply upstream Debian patches
 WORKDIR /build
 RUN git clone --depth 1 --branch "${JELLYFIN_FFMPEG_TAG}" \
@@ -145,12 +219,14 @@ RUN git clone --depth 1 --branch "${JELLYFIN_FFMPEG_TAG}" \
          "${JELLYFIN_FFMPEG_TAG}" "$(git rev-parse HEAD)" >> "${LICENSE_STAGE}/SOURCE.parts" \
     && QUILT_PATCHES=debian/patches quilt push -a
 
-# Apply Silo filter overlay
+# Apply Silo filter overlay and codec patches (run twice to verify idempotency)
 COPY src/ /build/silo-overlay/src/
+COPY patches/ /build/silo-overlay/patches/
 COPY tests/ /build/silo-overlay/tests/
 COPY scripts/apply-overlay.sh /build/silo-overlay/scripts/apply-overlay.sh
 COPY LICENSE.md NOTICE COPYING.GPLv3 COPYING.LGPLv2.1 /build/silo-overlay/
 RUN chmod +x /build/silo-overlay/scripts/apply-overlay.sh \
+    && /build/silo-overlay/scripts/apply-overlay.sh /build/ffmpeg \
     && /build/silo-overlay/scripts/apply-overlay.sh /build/ffmpeg
 
 # Configure, compile, run FFmpeg-linked unit tests, and assemble clean runtime prefix
@@ -181,7 +257,8 @@ RUN set -eux; \
       --enable-libx264 --enable-libx265 --enable-libzvbi \
       --enable-libzimg --enable-libshaderc --enable-libplacebo \
       --enable-vulkan \
-      --extra-ldflags="-Wl,-rpath,\$\$ORIGIN/../lib" \
+      --extra-cflags="-I/usr/local/include" \
+      --extra-ldflags="-L/usr/local/lib -Wl,-rpath,\$\$ORIGIN/../lib" \
       ${EXTRA_ARCH_FLAGS} \
     && make -j"$(nproc)" install \
     && gcc -std=c11 -O2 -flto=auto -Wall -Wextra -Werror -DSILO_UNIT_WITH_FFMPEG \
@@ -233,7 +310,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgnutls30t64 libharfbuzz0b libmp3lame0 libopenmpt0t64 \
     libopus0 libshaderc1 libsvtav1enc2 libtheora0 libva2 libva-drm2 \
     libvorbis0a libvorbisenc2 libvpx9 libvulkan1 libwebp7 libwebpmux3 \
-    libx264-164 libx265-215 libxml2 libzimg2 libzvbi0t64 ocl-icd-libopencl1 \
+    libx265-215 libxml2 libzimg2 libzvbi0t64 ocl-icd-libopencl1 \
     && if [ "${TARGETARCH}" = "amd64" ]; then apt-get install -y --no-install-recommends libvpl2 libmfx-gen1.2; fi \
     && rm -rf /var/lib/apt/lists/*
 
@@ -242,18 +319,23 @@ COPY --from=builder /opt/silo-ffmpeg-dist /opt/silo-ffmpeg
 RUN set -eux; \
     ! ldd /opt/silo-ffmpeg/bin/ffmpeg | grep -q "not found"; \
     ! ldd /opt/silo-ffmpeg/bin/ffprobe | grep -q "not found"; \
+    ! ldd /opt/silo-ffmpeg/bin/ffmpeg | grep -iq "libx264"; \
+    ! ldd /opt/silo-ffmpeg/bin/ffprobe | grep -iq "libx264"; \
     for f in LICENSE.md NOTICE COPYING.GPLv3 COPYING.LGPLv2.1 FFmpeg-LICENSE.md jellyfin-ffmpeg.copyright \
-             SOURCE nv-codec-headers.LICENSE Vulkan-Headers/LICENSE.md libplacebo/LICENSE fast_float/LICENSE-MIT; do \
+             SOURCE nv-codec-headers.LICENSE Vulkan-Headers/LICENSE.md libplacebo/LICENSE fast_float/LICENSE-MIT \
+             x264/COPYING; do \
         test -s "/opt/silo-ffmpeg/share/licenses/silo-ffmpeg/$f"; \
     done; \
     grep -q '^jellyfin-ffmpeg ' /opt/silo-ffmpeg/share/licenses/silo-ffmpeg/SOURCE; \
     grep -q '^libplacebo ' /opt/silo-ffmpeg/share/licenses/silo-ffmpeg/SOURCE; \
+    grep -q '^x264 ' /opt/silo-ffmpeg/share/licenses/silo-ffmpeg/SOURCE; \
     if [ "${TARGETARCH}" = "amd64" ]; then \
         ! ldd /opt/silo-ffmpeg/lib/libmfxhw64.so.1.35 | grep -q "not found"; \
         test -s /opt/silo-ffmpeg/share/licenses/silo-ffmpeg/intel-media-sdk/LICENSE; \
     fi; \
     FILTERS="$(/opt/silo-ffmpeg/bin/ffmpeg -hide_banner -filters)"; \
     for f in silo_tonemap silo_tonemap_cuda silo_tonemap_opencl silo_subtitles_cuda \
+             silo_scale silo_scale_cuda silo_scale_opencl \
              tonemapx tonemap_cuda tonemap_opencl scale_opencl overlay_opencl scale_cuda overlay_cuda subtitles zscale; do \
         echo "$FILTERS" | grep -qw "$f"; \
     done; \
@@ -263,7 +345,18 @@ RUN set -eux; \
     /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1919x1081:d=0.1 -vf "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,silo_tonemap=tonemap=bt2390:w=1280:h=-2" -f null -; \
     if /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=320x180:d=0.1 -vf "format=yuv420p10le,silo_tonemap=w=-2:h=0" -f null -; then \
         echo "Expected invalid w=-2:h=0 to fail" >&2; exit 1; \
-    fi
+    fi; \
+    /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1920x1080:d=0.15 -vf "format=yuv420p,silo_scale=w=1280:h=720:algo=lanczos:format=yuv420p" -f null -; \
+    /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1920x1080:d=0.15 -vf "format=p010le,silo_scale=w=1280:h=720:algo=lanczos:format=nv12:dither=1" -f null -; \
+    /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1919x1081:d=0.15 -vf "format=yuv420p,silo_scale=w=-2:h=720:algo=spline36:format=yuv420p" -f null -; \
+    /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:d=0.15 -vf "format=yuv420p,vflip,silo_scale=w=640:h=360:algo=mitchell:format=yuv420p" -f null -; \
+    H_SCALAR="$(/opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:d=0.15 -vf "format=p010le,silo_scale=w=854:h=480:algo=lanczos:format=nv12:dither=1:simd=0" -f framemd5 -)"; \
+    H_AUTO="$(/opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:d=0.15 -vf "format=p010le,silo_scale=w=854:h=480:algo=lanczos:format=nv12:dither=1:simd=-1" -f framemd5 -)"; \
+    test "$H_SCALAR" = "$H_AUTO"; \
+    if /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=320x180:d=0.1 -vf "format=yuv420p,silo_scale=w=-2:h=0" -f null -; then \
+        echo "Expected invalid silo_scale w=-2:h=0 to fail" >&2; exit 1; \
+    fi; \
+    /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:d=0.5 -vf "format=yuv420p,silo_scale=w=854:h=480:algo=lanczos:format=yuv420p" -c:v libx264 -preset faster -crf 22 -x264-params "mbtree=1:rc-lookahead=15:trellis=1:aq-mode=2:aq-strength=0.8:deblock=-1,-1" -f null -
 
 # Package clean runtime-only tarball
 FROM scratch AS artifact

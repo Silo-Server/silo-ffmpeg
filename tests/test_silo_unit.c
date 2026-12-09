@@ -27,6 +27,10 @@
 
 #ifdef SILO_UNIT_WITH_FFMPEG
 #include "silo_ff_common.h"
+#include "silo_scale_common.h"
+#else
+#define SILO_SCALE_STANDALONE
+#include "silo_scale_common.h"
 #endif
 
 static int g_failures = 0;
@@ -110,6 +114,59 @@ static void test_color_rehash_and_eval(void)
            "PQ full-range black Y=%.4f diverged from limited %.4f", yof, yo);
 }
 
+static void test_scale_kernels(void)
+{
+    /* Exact support radii */
+    EXPECT(silo_scale_kernel_radius(SILO_SCALE_LANCZOS)  == 3.0f, "lanczos radius != 3");
+    EXPECT(silo_scale_kernel_radius(SILO_SCALE_SPLINE36) == 3.0f, "spline36 radius != 3");
+    EXPECT(silo_scale_kernel_radius(SILO_SCALE_MITCHELL) == 2.0f, "mitchell radius != 2");
+    EXPECT(silo_scale_kernel_radius(SILO_SCALE_CATMULL)  == 2.0f, "catmull radius != 2");
+    EXPECT(silo_scale_kernel_radius(SILO_SCALE_BICUBIC)  == 2.0f, "bicubic radius != 2");
+    EXPECT(silo_scale_kernel_radius(SILO_SCALE_BILINEAR) == 1.0f, "bilinear radius != 1");
+
+    /* Exact center weights */
+    EXPECT(fabs(silo_scale_kernel_weight(SILO_SCALE_LANCZOS,  0.0) - 1.0) < 1e-12, "lanczos(0) != 1");
+    EXPECT(fabs(silo_scale_kernel_weight(SILO_SCALE_SPLINE36, 0.0) - 1.0) < 1e-12, "spline36(0) != 1");
+    EXPECT(fabs(silo_scale_kernel_weight(SILO_SCALE_CATMULL,  0.0) - 1.0) < 1e-12, "catmull(0) != 1");
+    EXPECT(fabs(silo_scale_kernel_weight(SILO_SCALE_BICUBIC,  0.0) - 1.0) < 1e-12, "bicubic(0) != 1");
+    EXPECT(fabs(silo_scale_kernel_weight(SILO_SCALE_BILINEAR, 0.0) - 1.0) < 1e-12, "bilinear(0) != 1");
+    EXPECT(fabs(silo_scale_kernel_weight(SILO_SCALE_MITCHELL, 0.0) - (16.0 / 18.0)) < 1e-12, "mitchell(0) != 16/18");
+
+    /* Symmetry and compact support across all 6 kernels */
+    for (int a = 0; a < SILO_SCALE_ALGO_COUNT; a++) {
+        enum SiloScaleAlgo algo = (enum SiloScaleAlgo)a;
+        double rad = (double)silo_scale_kernel_radius(algo);
+        EXPECT(silo_scale_kernel_weight(algo, rad) == 0.0,
+               "algo=%d weight at radius %.1f must be 0", a, rad);
+        EXPECT(silo_scale_kernel_weight(algo, rad + 0.5) == 0.0,
+               "algo=%d weight outside radius must be 0", a);
+        for (int i = 1; i <= 10; i++) {
+            double x = rad * (double)i / 11.0;
+            double wp = silo_scale_kernel_weight(algo, x);
+            double wn = silo_scale_kernel_weight(algo, -x);
+            EXPECT(fabs(wp - wn) < 1e-15, "algo=%d asymmetric at x=%.4f", a, x);
+        }
+    }
+
+    /* Partition of unity for all piecewise-polynomial kernels */
+    const enum SiloScaleAlgo pou_algos[] = {
+        SILO_SCALE_MITCHELL, SILO_SCALE_CATMULL, SILO_SCALE_SPLINE36,
+        SILO_SCALE_BICUBIC,  SILO_SCALE_BILINEAR
+    };
+    for (size_t i = 0; i < sizeof(pou_algos) / sizeof(pou_algos[0]); i++) {
+        enum SiloScaleAlgo algo = pou_algos[i];
+        int r = (int)silo_scale_kernel_radius(algo);
+        for (int step = 0; step < 16; step++) {
+            double f = (double)step / 16.0;
+            double sum = 0.0;
+            for (int k = -r; k <= r; k++)
+                sum += silo_scale_kernel_weight(algo, f + (double)k);
+            EXPECT(fabs(sum - 1.0) < 1e-12,
+                   "algo=%d partition of unity failed at f=%.4f: sum=%.15f", (int)algo, f, sum);
+        }
+    }
+}
+
 #ifdef SILO_UNIT_WITH_FFMPEG
 static void test_scale_dims_and_options(void)
 {
@@ -141,6 +198,21 @@ static void test_scale_dims_and_options(void)
     EXPECT(silo_q2d_safe((AVRational){ 1000, 0 }) == 0.0, "den==0 must return 0.0");
     EXPECT(fabs(silo_q2d_safe((AVRational){ 1000, 10 }) - 100.0) < 1e-9, "1000/10 must return 100.0");
 
+    /* 4:2:0 chroma siting phase shift */
+    double sx = 0.0, sy = 0.0;
+    silo_scale_chroma_shifts_420(AVCHROMA_LOC_LEFT, 1.0, 1.0, &sx, &sy);
+    EXPECT(fabs(sx) < 1e-12 && fabs(sy) < 1e-12, "1:1 LEFT chroma shift must be (0,0)");
+    silo_scale_chroma_shifts_420(AVCHROMA_LOC_LEFT, 2.0, 2.0, &sx, &sy);
+    EXPECT(fabs(sx + 0.25) < 1e-12 && fabs(sy) < 1e-12, "2x LEFT chroma shift must be (-0.25,0)");
+    silo_scale_chroma_shifts_420(AVCHROMA_LOC_UNSPECIFIED, 2.0, 2.0, &sx, &sy);
+    EXPECT(fabs(sx + 0.25) < 1e-12 && fabs(sy) < 1e-12, "UNSPECIFIED must default to LEFT");
+    silo_scale_chroma_shifts_420(AVCHROMA_LOC_TOPLEFT, 2.0, 2.0, &sx, &sy);
+    EXPECT(fabs(sx + 0.25) < 1e-12 && fabs(sy + 0.25) < 1e-12, "2x TOPLEFT must be (-0.25,-0.25)");
+    silo_scale_chroma_shifts_420(AVCHROMA_LOC_CENTER, 2.0, 2.0, &sx, &sy);
+    EXPECT(fabs(sx) < 1e-12 && fabs(sy) < 1e-12, "CENTER chroma shift must be (0,0)");
+    silo_scale_chroma_shifts_420(AVCHROMA_LOC_BOTTOMLEFT, 0.5, 0.5, &sx, &sy);
+    EXPECT(fabs(sx - 0.125) < 1e-12 && fabs(sy + 0.125) < 1e-12, "0.5x BOTTOMLEFT must be (+0.125,-0.125)");
+
     /* Option validation */
     SiloTonemapOptions opt;
     memset(&opt, 0, sizeof(opt));
@@ -165,6 +237,7 @@ int main(void)
 {
     test_abi_layout();
     test_color_rehash_and_eval();
+    test_scale_kernels();
 #ifdef SILO_UNIT_WITH_FFMPEG
     test_scale_dims_and_options();
 #endif
