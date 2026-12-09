@@ -49,3 +49,17 @@ jobs:
             --target runtime-test \
             --load \
             -t silo-ffmpeg-ci:trixie-runtime .
+
+  build-macos:
+    needs: color-core-check
+    name: Build macOS arm64 (self-contained tarball)
+    runs-on: macos-15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Homebrew build dependencies
+        run: brew install $(./scripts/build-macos.sh --print-brew-deps)
+      - name: Build, bundle and verify the macOS tarball
+        run: OUT_DIR="$PWD/dist" ./scripts/build-macos.sh "$RUNNER_TEMP/build-macos"
