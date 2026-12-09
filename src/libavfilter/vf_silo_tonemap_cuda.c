@@ -1003,6 +1003,9 @@ static av_cold int config_props(AVFilterLink *outlink)
         ret = setup_mitchell_tables(ctx);
         if (ret < 0)
             goto fail_pop;
+        if (s->balanced && !s->tab_tp)
+            av_log(ctx, AV_LOG_WARNING, "quality=balanced supports reductions up to 8:1 here; "
+                   "%dx%d -> %dx%d uses the quality=high kernels.\n", s->in_w, s->in_h, s->out_w, s->out_h);
     } else {
         free_scale_buffers(ctx);
         free_mitchell_tables(ctx);

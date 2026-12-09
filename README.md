@@ -13,7 +13,7 @@ High-performance FFmpeg distribution for [Silo](https://siloserver.org), structu
   - HDR10+ (SMPTE ST 2094-40) dynamic scene-max/avg and Bezier OOTF tone mapping
   - All 12 tone-mapping curves: `bt2390`, `spline`, `bt2446a`, `st2094-40`, `st2094-10`, `hable`, `mobius`, `reinhard`, `gamma`, `linear`, `clip`, `none`
 - **Unified FFmpeg bridge ([`src/libavfilter/silo_ff_common.h`](src/libavfilter/silo_ff_common.h)):** Consistent options across all tone-mapping filters (`tonemap`, `gamut_mode`, `quality=fast|balanced|high|ultra`, `lut_size`, `w`/`h` optional fused scaling, `t`/`m`/`p`/`r`, `apply_dovi`, `apply_hdr10p`, `dither`, `peak`, `param`).
-- **Quality presets for the fused resize (`w`/`h`):** `high` (default) and `ultra` resize with a separable Mitchell-Netravali filter and, for Dolby Vision, apply the RPU reshaping at source resolution before resizing. `balanced` resizes with an anti-aliased triangle filter, tone-maps through the 3D LUT, and resizes Dolby Vision before reshaping: less work per frame at lower accuracy (on `silo_tonemap_vt` it behaves like `high`). `fast` uses a smaller LUT and skips the Mitchell resize.
+- **Quality presets for the fused resize (`w`/`h`):** `high` (default) and `ultra` resize with a separable Mitchell-Netravali filter and, for Dolby Vision, apply the RPU reshaping at source resolution before resizing. `balanced` resizes with an anti-aliased triangle filter, tone-maps through the 3D LUT, and resizes Dolby Vision before reshaping: less work per frame at lower accuracy (on `silo_tonemap_vt`, and on `silo_tonemap_cuda` for reductions beyond 8:1, it behaves like `high`). `fast` uses a smaller LUT and skips the Mitchell resize.
 
 ## Filters
 
