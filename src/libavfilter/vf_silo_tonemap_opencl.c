@@ -787,14 +787,32 @@ static int bio_floor_div(int a, int b)
     return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
 }
 
+/* Rows a boundary group's block read `rd` must deliver once the read is moved inside the image:
+ * element j holds source row clamp(first + j), as an index into the 8 rows actually read.
+ * Returns 1 when that differs from the rows as read. */
+static int bio_edge_rows(int first, int in_dim, int sel[8])
+{
+    const int q = av_clip(first, 0, in_dim - 8);
+    int moved = 0;
+    for (int j = 0; j < 8; j++) {
+        sel[j] = av_clip(first + j, 0, in_dim - 1) - q;
+        moved |= sel[j] != j;
+    }
+    return moved;
+}
+
 /* Vertical pass of one plane: R output rows per thread from ceil(span / 8) block reads of 8 rows.
- * Emits a scoped block that reads image `src` and writes image `dst`; xb and g1 come from the kernel. */
+ * Emits a scoped block that reads image `src` and writes image `dst`; xb and g1 come from the kernel.
+ * Block reads never leave the image: the extension replicates edge texels only when the texel is no
+ * larger than the read's element (the interleaved chroma plane has 4-byte texels, read as words), so
+ * the first and last groups read a window moved inside the image and reorder its rows. */
 static int bio_gen_vpass(AVBPrint *bp, const char *src, const char *dst, int in_dim, int out_dim, float shift,
                          int R, float code_scale)
 {
     SiloBioTaps t[8];
     int base = INT_MAX, top = INT_MIN, nrd;
     const int adv = (int)((int64_t)in_dim * R / out_dim);
+    const int groups = out_dim / R;
 
     for (int j = 0; j < R; j++) {
         if (bio_taps(in_dim, out_dim, shift, j, &t[j]) < 0)
@@ -803,13 +821,36 @@ static int bio_gen_vpass(AVBPrint *bp, const char *src, const char *dst, int in_
         top  = FFMAX(top, t[j].start + t[j].n);
     }
     nrd = (top - base + 7) / 8;
-    if (nrd > 8)
+    if (nrd > 8 || in_dim < 8)
+        return AVERROR(EINVAL);
+    /* only the first and the last group may reach outside the image */
+    if (groups > 2 && (adv + base < 0 || (groups - 2) * adv + base + 8 * nrd > in_dim))
         return AVERROR(EINVAL);
 
     av_bprintf(bp, "    {\n    const int r0 = g1 * %d + (%d);\n", adv, base);
     for (int i = 0; i < nrd; i++)
-        av_bprintf(bp, "    const float8 b%d = convert_float8(intel_sub_group_media_block_read_us8((int2)(xb, r0 + %d), 16, 8, %s));\n",
-                   i, 8 * i, src);
+        av_bprintf(bp, "    ushort8 u%d = intel_sub_group_media_block_read_us8((int2)(xb, clamp(r0 + %d, 0, %d)), 16, 8, %s);\n",
+                   i, 8 * i, in_dim - 8, src);
+    for (int e = 0; e < 2; e++) {
+        const int g = e ? groups - 1 : 0;
+        int any = 0;
+        if (e && groups == 1)
+            break;
+        for (int i = 0; i < nrd; i++) {
+            int sel[8];
+            if (!bio_edge_rows(g * adv + base + 8 * i, in_dim, sel))
+                continue;
+            if (!any)
+                av_bprintf(bp, "    if (g1 == %d) {\n", g);
+            any = 1;
+            av_bprintf(bp, "        u%d = u%d.s%d%d%d%d%d%d%d%d;\n", i, i,
+                       sel[0], sel[1], sel[2], sel[3], sel[4], sel[5], sel[6], sel[7]);
+        }
+        if (any)
+            av_bprintf(bp, "    }\n");
+    }
+    for (int i = 0; i < nrd; i++)
+        av_bprintf(bp, "    const float8 b%d = convert_float8(u%d);\n", i, i);
     for (int j = 0; j < R; j++) {
         av_bprintf(bp, "    const float o%d = ", j);
         for (int k = 0; k < t[j].n; k++) {
@@ -875,9 +916,13 @@ static const char silo_bio_c420[] =
     "}\n"
     "static inline float2 bio_c420h(__read_only image2d_t tv, int xb, int cy, int g, int gmax) {\n"
     "    const float w0 = 128.0f / 288.0f, w1 = 77.0f / 288.0f, w2 = 8.0f / 288.0f, w3 = -5.0f / 288.0f;\n"
-    "    float4 a = convert_float4(as_half4(intel_sub_group_media_block_read_us4((int2)(xb - 2, cy * 4), 8, 4, tv)));\n"
+    "    /* Block reads need 4-byte-aligned x offsets, so the neighbouring groups come from the lanes\n"
+    "     * next door: the subgroup's own block, or the last / first lane of the block before / after it. */\n"
+    "    const float4 l = convert_float4(as_half4(intel_sub_group_media_block_read_us4((int2)(xb - 16, cy * 4), 8, 4, tv)));\n"
     "    const float4 b = convert_float4(as_half4(intel_sub_group_media_block_read_us4((int2)(xb, cy * 4), 8, 4, tv)));\n"
-    "    float4 c = convert_float4(as_half4(intel_sub_group_media_block_read_us4((int2)(xb + 2, cy * 4), 8, 4, tv)));\n"
+    "    const float4 r = convert_float4(as_half4(intel_sub_group_media_block_read_us4((int2)(xb + 16, cy * 4), 8, 4, tv)));\n"
+    "    float4 a = intel_sub_group_shuffle_up(l, b, 1u);\n"
+    "    float4 c = intel_sub_group_shuffle_down(b, r, 1u);\n"
     "    a = (g == 0) ? b.xxxx : a;\n"
     "    c = (g == gmax) ? b.wwww : c;\n"
     "    const float e = w3 * (a.y + b.w) + w2 * (a.z + b.z) + w1 * (a.w + b.y) + w0 * b.x;\n"
