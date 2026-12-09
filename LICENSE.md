@@ -5,9 +5,9 @@ silo-ffmpeg follows the licensing of FFmpeg and
 
 ## Source files
 
-The source files in this repository (`src/`, `tests/`) are licensed under the
-GNU Lesser General Public License version 2.1 or later (LGPL v2.1+), the same
-license FFmpeg and the jellyfin-ffmpeg patches use. Read the file
+The source files and patches in this repository (`src/`, `patches/`, `tests/`) are
+licensed under the GNU Lesser General Public License version 2.1 or later (LGPL v2.1+),
+the same license FFmpeg and the jellyfin-ffmpeg patches use. Read the file
 `COPYING.LGPLv2.1` for details. Each file states its license with an
 `SPDX-License-Identifier` line.
 

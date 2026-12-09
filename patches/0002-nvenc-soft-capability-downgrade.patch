@@ -1,0 +1,101 @@
+From: Silo Contributors
+Subject: [PATCH 2/2] avcodec/nvenc: soft capability downgrade for newer GPU options
+
+Downgrades optional newer-generation NVENC parameters (-tf_level, -tune uhq,
+-lookahead_level, -split_encode_mode) with a warning when the active GPU or
+driver reports them unsupported, instead of failing encoder initialization on
+older Turing/Ampere/Ada/single-NVENC hardware. Full behavior is preserved on
+Blackwell and all devices that support the requested capabilities.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/libavcodec/nvenc.c b/libavcodec/nvenc.c
+--- a/libavcodec/nvenc.c
++++ b/libavcodec/nvenc.c
+@@ -668,20 +668,53 @@
+ 
+ #if defined(NVENC_HAVE_TEMPORAL_FILTER) || defined(NVENC_HAVE_H264_AND_AV1_TEMPORAL_FILTER)
+     ret = nvenc_check_cap(avctx, NV_ENC_CAPS_SUPPORT_TEMPORAL_FILTER);
+-    if(ctx->tf_level > 0 && ret <= 0) {
+-        av_log(avctx, AV_LOG_WARNING, "Temporal filtering not supported by the device\n");
+-        return AVERROR(ENOSYS);
++    if (ctx->tf_level > 0 && ret <= 0) {
++        av_log(avctx, AV_LOG_WARNING,
++               "Temporal filtering (tf_level=%d) not supported by the device; disabling temporal filtering\n",
++               ctx->tf_level);
++        ctx->tf_level = -1;
+     }
+ #endif
+ 
+ #ifdef NVENC_HAVE_LOOKAHEAD_LEVEL
+     ret = nvenc_check_cap(avctx, NV_ENC_CAPS_SUPPORT_LOOKAHEAD_LEVEL);
+-    if(ctx->rc_lookahead > 0 && ctx->lookahead_level > 0 &&
+-       ctx->lookahead_level != NV_ENC_LOOKAHEAD_LEVEL_AUTOSELECT &&
+-       ctx->lookahead_level > ret)
+-    {
+-        av_log(avctx, AV_LOG_WARNING, "Lookahead level not supported. Maximum level: %d\n", ret);
+-        return AVERROR(ENOSYS);
++    if (ctx->lookahead_level > 0 &&
++        ctx->lookahead_level != NV_ENC_LOOKAHEAD_LEVEL_AUTOSELECT &&
++        ctx->lookahead_level > ret) {
++        if (ret > 0) {
++            av_log(avctx, AV_LOG_WARNING,
++                   "Lookahead level %d not supported by the device; clamping to maximum supported level %d\n",
++                   ctx->lookahead_level, ret);
++            ctx->lookahead_level = ret;
++        } else {
++            av_log(avctx, AV_LOG_WARNING,
++                   "Lookahead level %d not supported by the device; disabling lookahead_level\n",
++                   ctx->lookahead_level);
++            ctx->lookahead_level = -1;
++        }
++    }
++#endif
++
++#ifdef NVENC_HAVE_SPLIT_FRAME_ENCODING
++    if (ctx->split_encode_mode != NV_ENC_SPLIT_AUTO_MODE &&
++        ctx->split_encode_mode != NV_ENC_SPLIT_DISABLE_MODE) {
++        ret = nvenc_check_cap(avctx, NV_ENC_CAPS_NUM_ENCODER_ENGINES);
++        if (ret <= 1) {
++            av_log(avctx, AV_LOG_WARNING,
++                   "Split frame encoding (split_encode_mode=%d) requires >1 NVENC engine (device reports %d); falling back to auto\n",
++                   ctx->split_encode_mode, ret);
++            ctx->split_encode_mode = NV_ENC_SPLIT_AUTO_MODE;
++        } else if ((ctx->split_encode_mode == NV_ENC_SPLIT_THREE_FORCED_MODE && ret < 3)
++#ifdef NVENC_HAVE_SFE_FOUR_WAYS_SUPPORT
++                   || (ctx->split_encode_mode == NV_ENC_SPLIT_FOUR_FORCED_MODE && ret < 4)
++#endif
++                  ) {
++            int downgraded = (ret >= 3) ? NV_ENC_SPLIT_THREE_FORCED_MODE : NV_ENC_SPLIT_TWO_FORCED_MODE;
++            av_log(avctx, AV_LOG_WARNING,
++                   "Split frame encoding (split_encode_mode=%d) exceeds available NVENC engines (%d); downgrading to %d\n",
++                   ctx->split_encode_mode, ret, downgraded);
++            ctx->split_encode_mode = downgraded;
++        }
+     }
+ #endif
+ 
+@@ -1884,6 +1917,23 @@
+         ctx->init_encode_params.presetGUID,
+         ctx->init_encode_params.tuningInfo,
+         &preset_config);
++#ifdef NVENC_HAVE_UHQ_TUNING
++    if (nv_status != NV_ENC_SUCCESS &&
++        ctx->init_encode_params.tuningInfo == NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY) {
++        av_log(avctx, AV_LOG_WARNING,
++               "Ultra High Quality tuning (-tune uhq) not supported by the device; falling back to High Quality (-tune hq)\n");
++        ctx->tuning_info = NV_ENC_TUNING_INFO_HIGH_QUALITY;
++        ctx->init_encode_params.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY;
++        memset(&preset_config, 0, sizeof(preset_config));
++        preset_config.version = NV_ENC_PRESET_CONFIG_VER;
++        preset_config.presetCfg.version = NV_ENC_CONFIG_VER;
++        nv_status = p_nvenc->nvEncGetEncodePresetConfigEx(ctx->nvencoder,
++            ctx->init_encode_params.encodeGUID,
++            ctx->init_encode_params.presetGUID,
++            ctx->init_encode_params.tuningInfo,
++            &preset_config);
++    }
++#endif
+ #else
+     nv_status = p_nvenc->nvEncGetEncodePresetConfig(ctx->nvencoder,
+         ctx->init_encode_params.encodeGUID,

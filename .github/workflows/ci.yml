@@ -18,14 +18,19 @@ jobs:
             src/libavfilter/silo_color.c tests/test_silo_unit.c -lm -o /tmp/test_silo_unit
           /tmp/test_silo_unit
           gcc -std=c99 -O3 -Wall -Wextra -Werror src/libavfilter/silo_color.c tests/bench_silo_color.c -lm -o /tmp/bench_silo_color
-      - name: Validate shell scripts
+      - name: Validate shell scripts and patch formatting
         run: |
           bash -n scripts/apply-overlay.sh
           bash -n scripts/build-linux.sh
           bash -n scripts/build-macos.sh
+          for p in patches/*.patch; do
+            test -s "$p"
+            grep -q '^--- a/' "$p"
+            grep -q '^+++ b/' "$p"
+          done
       - name: Check for private host or local path leaks
         run: |
-          if grep -rnE '(/home/|/Users/|/Volumes/|/srv/scratch|/srv/dev-scratch|\.ts\.net|100\.[0-9]+\.[0-9]+\.[0-9]+)' src/ scripts/ docker/ tests/ README.md; then
+          if grep -rnE '(/home/|/Users/|/Volumes/|/srv/scratch|/srv/dev-scratch|\.ts\.net|100\.[0-9]+\.[0-9]+\.[0-9]+)' src/ patches/ scripts/ docker/ tests/ README.md; then
             echo "Found forbidden local path or private address"
             exit 1
           fi

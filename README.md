@@ -4,7 +4,12 @@ High-performance FFmpeg distribution for [Silo](https://siloserver.org), structu
 
 ## Architecture
 
-- **Clean overlay on `jellyfin-ffmpeg`:** Upstream `jellyfin-ffmpeg` is fetched at the pinned tag in [`UPSTREAM.env`](UPSTREAM.env), its Debian patch series is applied, and [`scripts/apply-overlay.sh`](scripts/apply-overlay.sh) overlays Silo's filters and registers them in `configure`, `libavfilter/Makefile`, and `libavfilter/allfilters.c`.
+- **Clean overlay on `jellyfin-ffmpeg`:** Upstream `jellyfin-ffmpeg` is fetched at the pinned tag in [`UPSTREAM.env`](UPSTREAM.env), its Debian patch series is applied, and [`scripts/apply-overlay.sh`](scripts/apply-overlay.sh) overlays Silo's filters, registers them in `configure`, `libavfilter/Makefile`, and `libavfilter/allfilters.c`, and idempotently applies the encoder patches in [`patches/`](patches/).
+- **Pure-SDR scaling & 10-bit→8-bit dithering ([`src/libavfilter/silo_scale_common.h`](src/libavfilter/silo_scale_common.h)):** Anti-aliased separable polyphase scalers (`lanczos`, `mitchell`, `catmull`, `spline36`, `bicubic`, `bilinear`) with exact 4:2:0 chroma siting preservation (`AVCHROMA_LOC_LEFT`/`TOPLEFT`/`CENTER`), active-crop clamping for 16px-padded hardware decoder surfaces, ordered Bayer dithering on 10-bit→8-bit downconversion, and zero-copy 1:1 passthrough across CPU SIMD, CUDA, OpenCL, and Apple Metal VideoToolbox.
+- **Static PGO+LTO `libx264` (Linux release builds):** Built from pinned upstream `x264` (8-bit 4:2:0, `-fno-stack-protector`, `-mpreferred-stack-boundary=4` on x86_64 for safe GCC 14 LTO alignment on 16-byte pthreads), profile-guided on streaming ladders and LTO-linked directly into `ffmpeg` (+3.3% to +7.2% 1080p encoding throughput with zero external `libx264.so` runtime dependency).
+- **Targeted hardware encoder patches ([`patches/`](patches/)):**
+  - `0001-videotoolboxenc-vbr-vbv-lookahead-drl-guard.patch`: Exposes Apple VideoToolbox hardware `VariableBitRate` + VBV (`-vbr`, `-vbv_buf_dur`, `-vbv_init_delay`), `-lookahead` (`LookAheadFrames`), `-cq` (`ConstantQualityFactor`), `ExpectedFrameRate`, bufsize-aware `DataRateLimits`, and an automatic ABR+LookAhead `-17691` guard across macOS 13–27.
+  - `0002-nvenc-soft-capability-downgrade.patch`: Softly warns and downgrades/clears newer-generation NVENC parameters (`-tf_level`, `-tune uhq`, `-lookahead_level`, `-split_encode_mode`) when the active GPU or driver reports them unsupported instead of failing encoder initialization, while preserving full behavior on Blackwell and capable devices.
 - **Single-source HDR color science ([`src/libavfilter/silo_color.h`](src/libavfilter/silo_color.h), [`src/libavfilter/silo_color.c`](src/libavfilter/silo_color.c)):**
   - ITU-R BT.2408 (203-nit SDR reference white, 1000:1 SDR contrast, BT.1886 black-scaled output)
   - ITU-R BT.2100 PQ EOTF and HLG OOTF (with display-adaptive system gamma and black-level lift)
@@ -25,6 +30,10 @@ High-performance FFmpeg distribution for [Silo](https://siloserver.org), structu
 | `silo_tonemap_opencl` | OpenCL 1.2+ (Intel Arc / VAAPI / QSV, AMD, NVIDIA) | Portable on-GPU 3D LUT generation via `clEnqueueCopyBufferToImage` (no `cl_khr_3d_image_writes` required), 16-slot LRU cache, explicit queue sync for VAAPI/QSV interop, fused optional downscale (`w`/`h`) with Intel media block-IO kernels (`cl_intel_media_block_io`, `block_io=1` default) where the device and resize ratio allow, sampler kernels otherwise. |
 | `silo_subtitles_cuda` | CUDA + `libavformat`/`libavcodec`/`libass` | Drop-in `subtitles=` replacement for CUDA `NV12`/`P010`/`YUV420P` frames (`.mks` staged tracks, `.mkv`/`.mp4` with `si=N`, embedded font attachments, `.ass`/`.ssa`/`.srt`/`.vtt`, `fontsdir`, `charenc`, `force_style`). Zero GPU work when no subtitle is visible; zero CPU re-pack/PCIe upload when `detect_change == 0`; 32×32 tile-binned compositing. |
 | `silo_subtitles_vt` | Apple Metal + `libavformat`/`libavcodec`/`libass` | Drop-in `subtitles=` replacement for VideoToolbox `NV12`/`P010` `IOSurface` frames with 16×16 tile-binned dirty-rect Metal compositing and zero full-frame CPU roundtrips. |
+| `silo_scale` | CPU SIMD (runtime-dispatched AVX-512, AVX2, ARM64 NEON, scalar) | Slice-threaded L1-resident sliding-ring separable Q14 SDR scaler (`lanczos`, `mitchell`, `catmull`, `spline36`, `bicubic`, `bilinear`), native `yuv420p`/`nv12`/`yuv420p10le`/`p010le`, fused 10→8-bit 4×4 Bayer dither, zero-copy 1:1 passthrough. Bit-exact across scalar, AVX2, AVX-512, and NEON. |
+| `silo_scale_cuda` | NVIDIA CUDA (Clang `--enable-cuda-llvm`) | Anti-aliased 2-launch combined Y+UV separable FP16 pipeline with cached 1D GPU tap tables, zero per-frame `cuTexObjectCreate`/`Destroy`, exact 4:2:0 chroma siting, 1-launch 4×2 `P010`→`NV12` 8×8 Bayer dither, and zero-copy 1:1 passthrough. |
+| `silo_scale_opencl` | OpenCL 1.2+ (Intel Arc / VAAPI / QSV, AMD, NVIDIA) | Hardware-bilinear tap-pair folding (2× fewer texture fetches), 2D-tiled `CL_HALF_FLOAT` intermediates, strict active-rectangle clamping for padded VAAPI surfaces (e.g. 1920×1088), exact `P010`→`NV12` UNORM scaling (`65535/65280`) + 8×8 Bayer dither. |
+| `silo_scale_vt` | Apple Silicon Metal + VideoToolbox | Zero-copy `IOSurface` (`NV12`/`P010`) separable 2-pass Metal polyphase scaler (`lanczos3`, `lanczos2`, `spline36`, `catrom`, `mitchell`, `bicubic`, `bilinear`) with independent chroma kernel (`c_kernel=mitchell` default), optional anti-ringing, 4-slot pipelined command ring, and 8×8 Bayer dither. |
 
 ## Measured Performance & Quality
 
@@ -48,10 +57,16 @@ All PSNR / SSIM metrics are measured against `libplacebo` (`v7.360.1`) reference
   - Zero-copy 4K→720p fused transcode: **214–314 fps** (`h264_videotoolbox`) and **248–314 fps** (`hevc_videotoolbox`).
 - **`silo_subtitles_vt`:** Spec-compliant separate blit + tile-binned Metal compositor (passes Apple Metal API Validation on both `NV12` and `P010`): **75.88 dB / SSIM 0.999998** (SRT) and **61.74 dB** (dense animated ASS) parity with CPU `libass`, with **0.0%** throughput overhead under 4× concurrent 4K→720p transcodes (**693.7–697.9 agg fps**).
 
+### Pure-SDR Scaling & Encoder Highlights
+- **`silo_scale` (CPU SIMD):** **100% bit-exact** (`scalar == AVX2 == AVX-512 == NEON`) and **67.3–67.6 dB PSNR** parity vs `zscale` (`lanczos`/`spline36`) at 1080p→720p while handling `yuv420p`, `nv12`, `yuv420p10le`, and `p010le` natively without alignment copies.
+- **Static PGO+LTO `libx264` (Ryzen 9 9950X, 1080p 4 Mbps):** **+3.3% to +7.2%** higher encoding throughput (`superfast` **+7.2%**, `faster` **+7.1%**, `fast` **+4.9%**, `veryfast` **+3.3%**) and **-11 to -53 ms** faster time-to-first-segment vs stock shared `libx264-164`.
+- **`silo_scale_cuda` (RTX 5080):** Replaces `scale_cuda`'s non-widened 4×4 stencil and per-frame texture creation for **-1.4 to -1.6% additional BD-Rate** at 720p and **+0.8 to +1.0 VMAF** at 480p at equal or higher throughput (**701–709 fps** 720p H.264).
+- **`silo_scale_vt` + VideoToolbox VBR/LookAhead (Apple M4 Max):** Zero-copy Metal `silo_scale_vt` improves quality by **+4.72 VMAF** at 720p (**80.03 vs 75.30**) and **+12.78 VMAF** at 480p (**66.41 vs 53.63**) over `scale_vt` at identical encoder settings while reducing CPU usage; paired with `-vbr 1 -lookahead 16 -bf 2`, delivers **-32.2% (1080p) / -46.0% (720p)** BD-Rate vs stock VideoToolbox ABR.
+
 ## Building & Verification
 
 ```bash
-# Linux (Debian Trixie release tarball via Docker; dynamically links Trixie media libs, statically links libplacebo)
+# Linux (Debian Trixie release tarball via Docker; dynamically links Trixie media libs, statically links libplacebo and PGO+LTO libx264)
 ./scripts/build-linux.sh
 
 # Verify clean Debian Trixie runtime dependencies, filter registration, and FFmpeg-linked unit tests
