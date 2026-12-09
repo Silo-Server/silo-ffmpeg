@@ -2762,13 +2762,21 @@ static SiloMitchell1D *mitchell_1d_create(int in_len, int out_len, float shift, 
         int nreg = 0;
         for (int o0 = p->safe_start; o0 + 16 <= p->safe_end; o0 += 16) {
             int base = p->start[o0];
-            if (p->start[o0 + 15] - base + taps > 64 || base + 64 > in_len)
+            if (p->start[o0 + 15] - base + taps > 64) {
+                /* 16 outputs do not always fit one 64-sample window at this ratio (about 3.3:1 and
+                 * beyond): leave the whole row to the other kernels rather than most of it to scalar. */
+                nreg = 0;
+                break;
+            }
+            if (base + 64 > in_len)
                 break;
             nreg++;
         }
         int nblk = nreg;
         int tail_o0 = -1;
-        if (nreg > 0 && p->safe_start + nreg * 16 < p->safe_end) {
+        /* One more block ending at safe_end, overlapping the regular ones. It must start inside their
+         * coverage: the scalar pass resumes at blk_end, so a gap before the tail would never be written. */
+        if (nreg > 0 && p->safe_start + nreg * 16 < p->safe_end && p->safe_end - 16 <= p->safe_start + nreg * 16) {
             int o0 = p->safe_end - 16;
             int base = p->start[o0];
             if (p->start[o0 + 15] - base + taps <= 64 && base + 64 <= in_len) {
