@@ -29,7 +29,7 @@ struct SiloScalePassParams {
     uint  stride;       /* float weights stride per output coordinate */
     float antiring;     /* 0.0 = disabled, 0..1 = anti-ringing blend strength */
     float dither_scale; /* 0.0 = disabled, 1/255.0 for 8-bit NV12 output */
-    float out_scale;    /* 1.0 for NV12, 65472/65535 for P010 output */
+    float out_scale;    /* 1.0 for NV12, 65280/65535 for P010 output (legal 4x shift) */
 };
 
 struct SiloCopyParams {

@@ -350,8 +350,10 @@ static int build_chroma_tables(AVFilterContext *avctx, enum AVChromaLocation loc
     SiloScaleVTContext *ctx = avctx->priv;
     int ck = (ctx->c_kernel >= 0) ? ctx->c_kernel : ctx->kernel;
     double sx = 0.0, sy = 0.0;
-    double in_bit_scale  = (ctx->in_sw_fmt  == AV_PIX_FMT_P010) ? (65535.0 / 65472.0) : 1.0;
-    double out_bit_scale = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? (65472.0 / 65535.0) : 1.0;
+    /* Legal-code-preserving P010<->NV12 ratio: R16Unorm reads (v10 << 6) / 65535;
+     * mapping v8 = v10 / 4 requires (v10 << 6) / (4 * 64 * 255) = (v10 << 6) / 65280. */
+    double in_bit_scale  = (ctx->in_sw_fmt  == AV_PIX_FMT_P010) ? (65535.0 / 65280.0) : 1.0;
+    double out_bit_scale = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? (65280.0 / 65535.0) : 1.0;
     int ret;
 
     chroma_shifts_for_loc(loc, &sx, &sy);
@@ -664,8 +666,8 @@ static int silo_scale_vt_config_output(AVFilterLink *outlink)
             return err;
 
         if (ctx->in_w != ctx->out_w || ctx->in_h != ctx->out_h) {
-            double in_bit_scale  = (ctx->in_sw_fmt  == AV_PIX_FMT_P010) ? (65535.0 / 65472.0) : 1.0;
-            double out_bit_scale = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? (65472.0 / 65535.0) : 1.0;
+            double in_bit_scale  = (ctx->in_sw_fmt  == AV_PIX_FMT_P010) ? (65535.0 / 65280.0) : 1.0;
+            double out_bit_scale = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? (65280.0 / 65535.0) : 1.0;
 
             err = build_axis_table(avctx, ctx->mtl_device,
                                    ctx->in_w, ctx->out_w,
@@ -821,8 +823,8 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
 
             if (ctx->in_w == ctx->out_w && ctx->in_h == ctx->out_h) {
                 /* 1:1 format convert (P010 <-> NV12) */
-                float in_sc  = (ctx->in_sw_fmt  == AV_PIX_FMT_P010) ? (65535.0f / 65472.0f) : 1.0f;
-                float out_sc = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? (65472.0f / 65535.0f) : 1.0f;
+                float in_sc  = (ctx->in_sw_fmt  == AV_PIX_FMT_P010) ? (65535.0f / 65280.0f) : 1.0f;
+                float out_sc = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? (65280.0f / 65535.0f) : 1.0f;
                 SiloCopyParams cp = {
                     .w            = (uint32_t)ctx->out_w,
                     .h            = (uint32_t)ctx->out_h,
@@ -838,8 +840,8 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                 [enc dispatchThreads:MTLSizeMake(ctx->out_w >> 1, ctx->out_h >> 1, 1)
                     threadsPerThreadgroup:tg];
             } else {
-                float in_bit_sc  = (ctx->in_sw_fmt  == AV_PIX_FMT_P010) ? (65535.0f / 65472.0f) : 1.0f;
-                float out_bit_sc = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? (65472.0f / 65535.0f) : 1.0f;
+                float in_bit_sc  = (ctx->in_sw_fmt  == AV_PIX_FMT_P010) ? (65535.0f / 65280.0f) : 1.0f;
+                float out_bit_sc = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? (65280.0f / 65535.0f) : 1.0f;
                 float ar = (float)ctx->antiring;
 
                 /* Pass 1A: Horizontal Y */
