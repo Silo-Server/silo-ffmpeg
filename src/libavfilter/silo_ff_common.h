@@ -31,6 +31,7 @@ enum SiloQualityPreset {
     SILO_QUALITY_FAST = 0,
     SILO_QUALITY_HIGH = 1,
     SILO_QUALITY_ULTRA = 2,
+    SILO_QUALITY_BALANCED = 3,   /* anti-aliased triangle resize + 3D LUT tone map */
 };
 
 typedef struct SiloTonemapOptions {
@@ -76,8 +77,9 @@ typedef struct SiloTonemapOptions {
         { "softclip",   0, 0, AV_OPT_TYPE_CONST, { .i64 = SILO_GAMUT_SOFTCLIP },   0, 0, SILO_TONEMAP_OPT_FLAGS, .unit = "gamut_mode" }, \
         { "desaturate", 0, 0, AV_OPT_TYPE_CONST, { .i64 = SILO_GAMUT_DESATURATE }, 0, 0, SILO_TONEMAP_OPT_FLAGS, .unit = "gamut_mode" }, \
         { "clip",       0, 0, AV_OPT_TYPE_CONST, { .i64 = SILO_GAMUT_CLIP },       0, 0, SILO_TONEMAP_OPT_FLAGS, .unit = "gamut_mode" }, \
-    { "quality", "Quality preset (fast, high, ultra)", offsetof(ctx_type, opt_field.quality), AV_OPT_TYPE_INT, { .i64 = SILO_QUALITY_HIGH }, SILO_QUALITY_FAST, SILO_QUALITY_ULTRA, SILO_TONEMAP_OPT_FLAGS, .unit = "quality" }, \
+    { "quality", "Quality preset (fast, balanced, high, ultra)", offsetof(ctx_type, opt_field.quality), AV_OPT_TYPE_INT, { .i64 = SILO_QUALITY_HIGH }, SILO_QUALITY_FAST, SILO_QUALITY_BALANCED, SILO_TONEMAP_OPT_FLAGS, .unit = "quality" }, \
         { "fast",       0, 0, AV_OPT_TYPE_CONST, { .i64 = SILO_QUALITY_FAST },  0, 0, SILO_TONEMAP_OPT_FLAGS, .unit = "quality" }, \
+        { "balanced",   0, 0, AV_OPT_TYPE_CONST, { .i64 = SILO_QUALITY_BALANCED }, 0, 0, SILO_TONEMAP_OPT_FLAGS, .unit = "quality" }, \
         { "high",       0, 0, AV_OPT_TYPE_CONST, { .i64 = SILO_QUALITY_HIGH },  0, 0, SILO_TONEMAP_OPT_FLAGS, .unit = "quality" }, \
         { "ultra",      0, 0, AV_OPT_TYPE_CONST, { .i64 = SILO_QUALITY_ULTRA }, 0, 0, SILO_TONEMAP_OPT_FLAGS, .unit = "quality" }, \
     { "lut_size", "Override 3D LUT grid size (0=auto, 17..65)", offsetof(ctx_type, opt_field.lut_size), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 65, SILO_TONEMAP_OPT_FLAGS }, \

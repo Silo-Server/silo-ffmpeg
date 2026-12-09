@@ -149,6 +149,20 @@ typedef struct SiloTonemapCUDAContext {
     CUdeviceptr d_horiz_y;
     CUdeviceptr d_horiz_uv;
     CUdeviceptr d_tm_uv;
+
+    /* Table-driven Mitchell kernels: per-output start index + normalised weights, built on the host.
+     * Index 0..3 = luma horizontal, luma vertical, chroma horizontal, chroma vertical. */
+    int tab_tp;                  /* luma taps per table row (8, 12 or 16); 0 = use the generic kernels */
+    int tab_idx;                 /* 0, 1, 2 for tab_tp 8, 12, 16 */
+    int tab_chroma_ok;           /* chroma tables match tab_shift_x / tab_shift_y */
+    float tab_shift_x, tab_shift_y;
+    float *tab_host[4];
+    CUdeviceptr d_tab[4];
+    CUfunction cu_func_tab_h_y[3];
+    CUfunction cu_func_tab_h_uv;
+    CUfunction cu_func_tab_v_tm[3];
+    CUfunction cu_func_tab_v_tm_lut[3];
+    int balanced;                /* quality=balanced: triangle tables + LUT tone map, all source kinds */
     CUdeviceptr d_dovi_rgb;
     CUdeviceptr d_dovi_hrgb;
     size_t dovi_in_plane_bytes;
@@ -288,11 +302,14 @@ static void clear_raw_entry(SiloRawMetaEntry *e)
     e->valid = 0;
 }
 
+static void free_mitchell_tables(AVFilterContext *ctx);
+
 static void free_scale_buffers(AVFilterContext *ctx)
 {
     SiloTonemapCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
 
+    free_mitchell_tables(ctx);
     if (s->d_horiz_y) {
         CHECK_CU(cu->cuMemFree(s->d_horiz_y));
         s->d_horiz_y = 0;
@@ -315,6 +332,150 @@ static void free_scale_buffers(AVFilterContext *ctx)
     }
     s->dovi_in_plane_bytes = 0;
     s->dovi_h_plane_bytes  = 0;
+}
+
+/* ---- Host-built Mitchell weight tables for the table-driven kernels ---- */
+
+#define SILO_TAB_CHROMA_TAPS 8
+#define SILO_TAB_ROWS        4   /* must match the kernels */
+
+static float host_triangle_w(float x)
+{
+    x = fabsf(x);
+    return (x < 1.0f) ? (1.0f - x) : 0.0f;
+}
+
+static float host_mitchell_w(float x)
+{
+    x = fabsf(x);
+    if (x < 1.0f)
+        return ((21.0f * x - 36.0f) * x * x + 16.0f) * (1.0f / 18.0f);
+    if (x < 2.0f)
+        return (((-7.0f * x + 36.0f) * x - 60.0f) * x + 32.0f) * (1.0f / 18.0f);
+    return 0.0f;
+}
+
+/* Returns the largest tap count needed. With tab != NULL also fills rows of [start, w0..w(tp-1)]. */
+static int build_mitchell_table(int in_len, int out_len, float shift, int tp, float *tab, int triangle)
+{
+    const float scale  = (float)in_len / (float)out_len;
+    const float fs     = FFMAX(scale, 1.0f);
+    const float inv_fs = 1.0f / fs;
+    const float rad    = (triangle ? 1.0f : 2.0f) * fs;
+    int max_cnt = 0;
+
+    for (int o = 0; o < out_len; o++) {
+        const float c = ((float)o + 0.5f) * scale - 0.5f + shift;
+        const int x0  = (int)ceilf(c - rad);
+        const int x1  = (int)floorf(c + rad);
+        const int cnt = x1 - x0 + 1;
+        max_cnt = FFMAX(max_cnt, cnt);
+        if (tab) {
+            float *row = tab + (size_t)o * (size_t)(tp + 1);
+            double wsum = 0.0;
+            row[0] = (float)x0;
+            for (int k = 0; k < tp; k++) {
+                row[1 + k] = (k >= cnt) ? 0.0f : triangle ? host_triangle_w((c - (float)(x0 + k)) * inv_fs)
+                                                           : host_mitchell_w((c - (float)(x0 + k)) * inv_fs);
+                wsum += row[1 + k];
+            }
+            const double inv = (wsum > 1e-6) ? 1.0 / wsum : 0.0;
+            for (int k = 0; k < tp; k++)
+                row[1 + k] = (float)(row[1 + k] * inv);
+        }
+    }
+    return max_cnt;
+}
+
+static void free_mitchell_tables(AVFilterContext *ctx)
+{
+    SiloTonemapCUDAContext *s = ctx->priv;
+    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
+
+    for (int i = 0; i < 4; i++) {
+        if (s->d_tab[i]) {
+            CHECK_CU(cu->cuMemFree(s->d_tab[i]));
+            s->d_tab[i] = 0;
+        }
+        av_freep(&s->tab_host[i]);
+    }
+    s->tab_tp = 0;
+    s->tab_chroma_ok = 0;
+}
+
+/* Luma tables are fixed per configuration. Unsupported ratios leave tab_tp at 0 (generic kernels). */
+static int setup_mitchell_tables(AVFilterContext *ctx)
+{
+    SiloTonemapCUDAContext *s = ctx->priv;
+    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
+    const int in_len[4]  = { s->in_w, s->in_h, (s->in_w + 1) >> 1, (s->in_h + 1) >> 1 };
+    const int out_len[4] = { s->out_w, s->out_h, s->out_w, s->out_h };
+    int ret;
+
+    free_mitchell_tables(ctx);
+
+    const int luma_taps = FFMAX(build_mitchell_table(in_len[0], out_len[0], 0.0f, 0, NULL, s->balanced),
+                                build_mitchell_table(in_len[1], out_len[1], 0.0f, 0, NULL, s->balanced));
+    int tp;
+    if (luma_taps <= 8)       { tp = 8;  s->tab_idx = 0; }
+    else if (luma_taps <= 12) { tp = 12; s->tab_idx = 1; }
+    else if (luma_taps <= 16) { tp = 16; s->tab_idx = 2; }
+    else
+        return 0;
+
+    for (int i = 0; i < 4; i++) {
+        const int row = ((i < 2) ? tp : SILO_TAB_CHROMA_TAPS) + 1;
+        const size_t bytes = (size_t)out_len[i] * (size_t)row * sizeof(float);
+        s->tab_host[i] = av_malloc(bytes);
+        if (!s->tab_host[i]) {
+            free_mitchell_tables(ctx);
+            return AVERROR(ENOMEM);
+        }
+        ret = CHECK_CU(cu->cuMemAlloc(&s->d_tab[i], bytes));
+        if (ret < 0) {
+            free_mitchell_tables(ctx);
+            return ret;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        build_mitchell_table(in_len[i], out_len[i], 0.0f, tp, s->tab_host[i], s->balanced);
+        ret = CHECK_CU(cu->cuMemcpyHtoD(s->d_tab[i], s->tab_host[i],
+                                        (size_t)out_len[i] * (size_t)(tp + 1) * sizeof(float)));
+        if (ret < 0) {
+            free_mitchell_tables(ctx);
+            return ret;
+        }
+    }
+    s->tab_tp = tp;
+    return 0;
+}
+
+/* Chroma tables depend on the frame's chroma siting. Returns 1 when usable, 0 to use the generic kernels. */
+static int ensure_mitchell_chroma_tables(AVFilterContext *ctx, float shift_x, float shift_y)
+{
+    SiloTonemapCUDAContext *s = ctx->priv;
+    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
+    const int in_cw = (s->in_w + 1) >> 1, in_ch = (s->in_h + 1) >> 1;
+
+    if (!s->tab_tp)
+        return 0;
+    if (s->tab_chroma_ok && s->tab_shift_x == shift_x && s->tab_shift_y == shift_y)
+        return 1;
+    s->tab_chroma_ok = 0;
+    if (build_mitchell_table(in_cw, s->out_w, shift_x, 0, NULL, s->balanced) > SILO_TAB_CHROMA_TAPS ||
+        build_mitchell_table(in_ch, s->out_h, shift_y, 0, NULL, s->balanced) > SILO_TAB_CHROMA_TAPS)
+        return 0;
+    build_mitchell_table(in_cw, s->out_w, shift_x, SILO_TAB_CHROMA_TAPS, s->tab_host[2], s->balanced);
+    build_mitchell_table(in_ch, s->out_h, shift_y, SILO_TAB_CHROMA_TAPS, s->tab_host[3], s->balanced);
+    if (CHECK_CU(cu->cuMemcpyHtoD(s->d_tab[2], s->tab_host[2],
+                                  (size_t)s->out_w * (SILO_TAB_CHROMA_TAPS + 1) * sizeof(float))) < 0 ||
+        CHECK_CU(cu->cuMemcpyHtoD(s->d_tab[3], s->tab_host[3],
+                                  (size_t)s->out_h * (SILO_TAB_CHROMA_TAPS + 1) * sizeof(float))) < 0)
+        return 0;
+    s->tab_shift_x = shift_x;
+    s->tab_shift_y = shift_y;
+    s->tab_chroma_ok = 1;
+    return 1;
 }
 
 static int alloc_scale_buffers(AVFilterContext *ctx)
@@ -729,6 +890,12 @@ static av_cold int config_props(AVFilterLink *outlink)
         s->lut_n = (s->opt.quality == SILO_QUALITY_FAST) ? 49 : 65;
     }
     s->use_u8res = (s->opt.quality != SILO_QUALITY_ULTRA) ? 1 : 0;
+    s->balanced  = (s->use_mitchell_scaled && s->opt.quality == SILO_QUALITY_BALANCED);
+    if (s->balanced) {
+        /* float LUT sampled once per output pixel after the resize */
+        s->need_3d_lut = 1;
+        s->use_u8res   = 0;
+    }
 
     av_buffer_unref(&s->frames_ctx);
     s->frames_ctx = av_hwframe_ctx_alloc(in_frames_ctx->device_ref);
@@ -805,6 +972,23 @@ static av_cold int config_props(AVFilterLink *outlink)
     if (ret < 0) goto fail_pop;
     ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_mitchell_v_tonemap_rgb, s->cu_module, "silo_mitchell_v_tonemap_rgb"));
     if (ret < 0) goto fail_pop;
+    {
+        static const char *const tab_tp_names[3] = { "8", "12", "16" };
+        char name[64];
+        for (int i = 0; i < 3; i++) {
+            snprintf(name, sizeof(name), "silo_tab_h_y_%s", tab_tp_names[i]);
+            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tab_h_y[i], s->cu_module, name));
+            if (ret < 0) goto fail_pop;
+            snprintf(name, sizeof(name), "silo_tab_v_tonemap_444_%s", tab_tp_names[i]);
+            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tab_v_tm[i], s->cu_module, name));
+            if (ret < 0) goto fail_pop;
+            snprintf(name, sizeof(name), "silo_tab_v_tonemap_444_lut_%s", tab_tp_names[i]);
+            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tab_v_tm_lut[i], s->cu_module, name));
+            if (ret < 0) goto fail_pop;
+        }
+        ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tab_h_uv, s->cu_module, "silo_tab_h_uv_8"));
+        if (ret < 0) goto fail_pop;
+    }
 
     for (int i = 0; i < SILO_RAW_CACHE_SLOTS; i++)
         clear_raw_entry(&s->raw_cache[i]);
@@ -816,8 +1000,15 @@ static av_cold int config_props(AVFilterLink *outlink)
         ret = alloc_scale_buffers(ctx);
         if (ret < 0)
             goto fail_pop;
+        ret = setup_mitchell_tables(ctx);
+        if (ret < 0)
+            goto fail_pop;
+        if (s->balanced && !s->tab_tp)
+            av_log(ctx, AV_LOG_WARNING, "quality=balanced supports reductions up to 8:1 here; "
+                   "%dx%d -> %dx%d uses the quality=high kernels.\n", s->in_w, s->in_h, s->out_w, s->out_h);
     } else {
         free_scale_buffers(ctx);
+        free_mitchell_tables(ctx);
     }
 
     CHECK_CU(cu->cuCtxPopCurrent(&dummy));
@@ -1101,8 +1292,13 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
             CUtexObject gamut_tex = slot->need_gamut_lut ? s->gamut_tex : 0;
 
             extract_chroma_shifts(in->chroma_location, &chroma_shift_x, &chroma_shift_y);
+            /* Dolby Vision keeps the generic kernels: its passes are bound by the 4K reshape, not the taps. */
+            const int use_tab = (!slot->is_dovi_ipt || s->balanced) &&
+                                ensure_mitchell_chroma_tables(ctx, chroma_shift_x, chroma_shift_y);
+            const int lut_eval = use_tab && s->balanced;
+            const int ti = s->tab_idx;
 
-            if (slot->is_dovi_ipt) {
+            if (slot->is_dovi_ipt && !lut_eval) {
                 ret = ensure_dovi_scale_buffers(ctx);
                 if (ret < 0)
                     goto fail;
@@ -1149,36 +1345,72 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                                                   0, s->hwctx->stream, vrgb_args, NULL));
                 if (ret < 0) goto fail;
             } else {
-                void *hy_args[] = {
-                    &src_y, &src_y_stride, &s->d_horiz_y,
-                    &iw, &ih, &ow, &in_fid, &inv_max
-                };
-                ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_h_y,
-                                                  DIV_UP(ow, 32), DIV_UP(ih, 8), 1,
-                                                  32, 8, 1,
-                                                  0, s->hwctx->stream, hy_args, NULL));
-                if (ret < 0) goto fail;
+                if (use_tab) {
+                    void *hy_args[] = {
+                        &src_y, &src_y_stride, &s->d_horiz_y, &s->d_tab[0],
+                        &iw, &ih, &ow, &in_fid, &inv_max
+                    };
+                    ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_tab_h_y[ti],
+                                                      DIV_UP(ow, 32), DIV_UP(DIV_UP(ih, SILO_TAB_ROWS), 8), 1,
+                                                      32, 8, 1,
+                                                      0, s->hwctx->stream, hy_args, NULL));
+                    if (ret < 0) goto fail;
 
-                void *huv_args[] = {
-                    &src_u, &src_v, &src_u_stride, &src_v_stride, &s->d_horiz_uv,
-                    &in_cw, &in_ch, &ow, &in_fid, &inv_max, &chroma_shift_x
-                };
-                ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_h_uv,
-                                                  DIV_UP(ow, 32), DIV_UP(in_ch, 8), 1,
-                                                  32, 8, 1,
-                                                  0, s->hwctx->stream, huv_args, NULL));
-                if (ret < 0) goto fail;
+                    void *huv_args[] = {
+                        &src_u, &src_v, &src_u_stride, &src_v_stride, &s->d_horiz_uv, &s->d_tab[2],
+                        &in_cw, &in_ch, &ow, &in_fid, &inv_max
+                    };
+                    ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_tab_h_uv,
+                                                      DIV_UP(ow, 32), DIV_UP(DIV_UP(in_ch, SILO_TAB_ROWS), 8), 1,
+                                                      32, 8, 1,
+                                                      0, s->hwctx->stream, huv_args, NULL));
+                    if (ret < 0) goto fail;
 
-                void *vtm_args[] = {
-                    &s->d_horiz_y, &s->d_horiz_uv,
-                    &dst_y, &dst_y_stride, &s->d_tm_uv,
-                    &ih, &in_ch, &ow, &oh, &dither, &chroma_shift_y, &d_params, &gamut_tex
-                };
-                ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_v_tonemap_444,
-                                                  DIV_UP(ow, 32), DIV_UP(oh, 8), 1,
-                                                  32, 8, 1,
-                                                  0, s->hwctx->stream, vtm_args, NULL));
-                if (ret < 0) goto fail;
+                    /* LUT coordinates for samples already normalised to [0, 1] */
+                    float lsy = sy / inv_max, lsu = su / inv_max, lsv = sv / inv_max;
+                    void *vtm_args[] = {
+                        &s->d_horiz_y, &s->d_horiz_uv,
+                        &dst_y, &dst_y_stride, &s->d_tm_uv, &s->d_tab[1], &s->d_tab[3],
+                        &ih, &in_ch, &ow, &oh, &dither, &d_params, &gamut_tex,
+                        &tex3d, &lsy, &oy, &lsu, &ou, &lsv, &ov
+                    };
+                    ret = CHECK_CU(cu->cuLaunchKernel(lut_eval ? s->cu_func_tab_v_tm_lut[ti] : s->cu_func_tab_v_tm[ti],
+                                                      DIV_UP(ow, 32), DIV_UP(oh, 8), 1,
+                                                      32, 8, 1,
+                                                      0, s->hwctx->stream, vtm_args, NULL));
+                    if (ret < 0) goto fail;
+                } else {
+                    void *hy_args[] = {
+                        &src_y, &src_y_stride, &s->d_horiz_y,
+                        &iw, &ih, &ow, &in_fid, &inv_max
+                    };
+                    ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_h_y,
+                                                      DIV_UP(ow, 32), DIV_UP(ih, 8), 1,
+                                                      32, 8, 1,
+                                                      0, s->hwctx->stream, hy_args, NULL));
+                    if (ret < 0) goto fail;
+
+                    void *huv_args[] = {
+                        &src_u, &src_v, &src_u_stride, &src_v_stride, &s->d_horiz_uv,
+                        &in_cw, &in_ch, &ow, &in_fid, &inv_max, &chroma_shift_x
+                    };
+                    ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_h_uv,
+                                                      DIV_UP(ow, 32), DIV_UP(in_ch, 8), 1,
+                                                      32, 8, 1,
+                                                      0, s->hwctx->stream, huv_args, NULL));
+                    if (ret < 0) goto fail;
+
+                    void *vtm_args[] = {
+                        &s->d_horiz_y, &s->d_horiz_uv,
+                        &dst_y, &dst_y_stride, &s->d_tm_uv,
+                        &ih, &in_ch, &ow, &oh, &dither, &chroma_shift_y, &d_params, &gamut_tex
+                    };
+                    ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_mitchell_v_tonemap_444,
+                                                      DIV_UP(ow, 32), DIV_UP(oh, 8), 1,
+                                                      32, 8, 1,
+                                                      0, s->hwctx->stream, vtm_args, NULL));
+                    if (ret < 0) goto fail;
+                }
             }
 
             /* Separable 4:4:4 -> 4:2:0 Mitchell chroma downsampling (reuses d_horiz_uv) */

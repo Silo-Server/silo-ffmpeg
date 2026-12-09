@@ -164,6 +164,17 @@ static __inline__ __device__ unsigned short silo_float_to_half_rn(float f)
     return h;
 }
 
+/* Truncate (round toward zero) to half-float precision. A renderer that keeps its scaled image in a
+ * 16-bit float target stores it this way; matching it decides which way flat areas round in 8 bits. */
+static __inline__ __device__ float silo_trunc_half(float f)
+{
+    unsigned short h;
+    float r;
+    asm("cvt.rz.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(r) : "h"(h));
+    return r;
+}
+
 static __inline__ __device__ unsigned int silo_f2u8_fast(float v)
 {
     unsigned int r;
@@ -1603,7 +1614,7 @@ extern "C" __global__ void silo_mitchell_h_y(
         }
     }
 
-    dst_hy[(size_t)y * out_w + ox] = (wsum > 1e-6f) ? ((sum / wsum) * in_inv_max) : 0.0f;
+    dst_hy[(size_t)y * out_w + ox] = (wsum > 1e-6f) ? silo_trunc_half((sum / wsum) * in_inv_max) : 0.0f;
 }
 
 extern "C" __global__ void silo_mitchell_h_uv(
@@ -1672,7 +1683,7 @@ extern "C" __global__ void silo_mitchell_h_uv(
     }
 
     float inv = (wsum > 1e-6f) ? (in_inv_max / wsum) : 0.0f;
-    dst_huv[(size_t)cy * out_w + ox] = make_float2(sum_u * inv, sum_v * inv);
+    dst_huv[(size_t)cy * out_w + ox] = make_float2(silo_trunc_half(sum_u * inv), silo_trunc_half(sum_v * inv));
 }
 
 extern "C" __global__ void silo_mitchell_v_tonemap_444(
@@ -1730,15 +1741,16 @@ extern "C" __global__ void silo_mitchell_v_tonemap_444(
         wsum_c += w;
     }
     float inv_wc = (wsum_c > 1e-6f) ? (1.0f / wsum_c) : 0.0f;
-    float cb_val = sum_u * inv_wc;
-    float cr_val = sum_v * inv_wc;
+    float cb_val = silo_trunc_half(sum_u * inv_wc);
+    float cr_val = silo_trunc_half(sum_v * inv_wc);
+    y_val = silo_trunc_half(y_val);
 
     float out_y, out_cb, out_cr;
     dev_eval_ycbcr(params, gamut_tex, y_val, cb_val, cr_val, &out_y, &out_cb, &out_cr);
 
     float dy = enable_dither ? silo_bayer8x8(ox, oy) : 0.0f;
-    dst_y[(size_t)oy * dst_y_stride + ox] = (unsigned char)silo_f2u8_255(out_y * 255.0f + dy);
-    dst_tm_uv[(size_t)oy * out_w + ox]    = make_float2(out_cb * 255.0f, out_cr * 255.0f);
+    dst_y[(size_t)oy * dst_y_stride + ox] = (unsigned char)silo_f2u8_255(silo_trunc_half(out_y) * 255.0f + dy);
+    dst_tm_uv[(size_t)oy * out_w + ox]    = make_float2(silo_trunc_half(out_cb) * 255.0f, silo_trunc_half(out_cr) * 255.0f);
 }
 
 extern "C" __global__ void silo_chroma_h_mitchell_420(
@@ -1905,9 +1917,9 @@ extern "C" __global__ void silo_mitchell_h_rgb(
 
     float inv = (wsum > 1e-6f) ? (1.0f / wsum) : 0.0f;
     size_t dst_idx = (size_t)y * out_w + ox;
-    dst_hr[dst_idx] = sr * inv;
-    dst_hg[dst_idx] = sg * inv;
-    dst_hb[dst_idx] = sb * inv;
+    dst_hr[dst_idx] = silo_trunc_half(sr * inv);
+    dst_hg[dst_idx] = silo_trunc_half(sg * inv);
+    dst_hb[dst_idx] = silo_trunc_half(sb * inv);
 }
 
 extern "C" __global__ void silo_mitchell_v_tonemap_rgb(
@@ -1948,9 +1960,9 @@ extern "C" __global__ void silo_mitchell_v_tonemap_rgb(
 
     float inv = (wsum > 1e-6f) ? (1.0f / wsum) : 0.0f;
     float rgb10k[3] = {
-        dev_pq_eotf_10k(sr * inv),
-        dev_pq_eotf_10k(sg * inv),
-        dev_pq_eotf_10k(sb * inv),
+        dev_pq_eotf_10k(silo_trunc_half(sr * inv)),
+        dev_pq_eotf_10k(silo_trunc_half(sg * inv)),
+        dev_pq_eotf_10k(silo_trunc_half(sb * inv)),
     };
     float lms10k[3];
     dev_mat3_apply(params->src_rgb_to_lms, rgb10k, lms10k);
@@ -1959,6 +1971,174 @@ extern "C" __global__ void silo_mitchell_v_tonemap_rgb(
     dev_eval_from_lms10k(params, lms10k, gamut_tex, &out_y, &out_cb, &out_cr);
 
     float dy = enable_dither ? silo_bayer8x8(ox, oy) : 0.0f;
-    dst_y[(size_t)oy * dst_y_stride + ox] = (unsigned char)silo_f2u8_255(out_y * 255.0f + dy);
-    dst_tm_uv[(size_t)oy * out_w + ox]    = make_float2(out_cb * 255.0f, out_cr * 255.0f);
+    dst_y[(size_t)oy * dst_y_stride + ox] = (unsigned char)silo_f2u8_255(silo_trunc_half(out_y) * 255.0f + dy);
+    dst_tm_uv[(size_t)oy * out_w + ox]    = make_float2(silo_trunc_half(out_cb) * 255.0f, silo_trunc_half(out_cr) * 255.0f);
 }
+
+/* ============================================================================
+ * KERNELS 7: Table-driven separable Mitchell (same filter as kernels 5 & 6)
+ *
+ * The host precomputes, per output sample, the first source index and the
+ * normalised tap weights, zero-padded to a fixed tap count TP. Each kernel is
+ * instantiated for fixed TP so the tap loops unroll and the weights stay in
+ * registers. Horizontal kernels process SILO_TAB_ROWS source rows per thread
+ * so the weights and clamped indices are set up once and reused.
+ * Table row layout: [start, w0 .. w(TP-1)].
+ * ============================================================================ */
+
+#define SILO_TAB_ROWS 4
+
+#define SILO_DEF_TAB_H_Y(TP)                                                                   \
+extern "C" __global__ void silo_tab_h_y_##TP(                                                  \
+    const unsigned char * __restrict__ src_y, int src_y_stride,                                \
+    float * __restrict__ dst_hy, const float * __restrict__ tab,                               \
+    int in_w, int in_h, int out_w, int in_fmt, float in_inv_max)                               \
+{                                                                                              \
+    int ox = blockIdx.x * blockDim.x + threadIdx.x;                                            \
+    int y0 = (blockIdx.y * blockDim.y + threadIdx.y) * SILO_TAB_ROWS;                          \
+    if (ox >= out_w || y0 >= in_h)                                                             \
+        return;                                                                                \
+    const float *t = tab + (size_t)ox * (TP + 1);                                              \
+    const int x0 = (int)t[0];                                                                  \
+    float w[TP];                                                                               \
+    int sx[TP];                                                                                \
+    _Pragma("unroll")                                                                          \
+    for (int k = 0; k < TP; k++) {                                                             \
+        w[k]  = t[1 + k] * in_inv_max;                                                         \
+        sx[k] = silo_clamp_i(x0 + k, 0, in_w - 1);                                             \
+    }                                                                                          \
+    const int rows = (in_h - y0 < SILO_TAB_ROWS) ? (in_h - y0) : SILO_TAB_ROWS;                \
+    if (in_fmt == SILO_FMT_P010 || in_fmt == SILO_FMT_P016) {                                  \
+        const int sh = (in_fmt == SILO_FMT_P010) ? 6 : 0;                                      \
+        for (int r = 0; r < rows; r++) {                                                       \
+            const unsigned short *row = (const unsigned short *)(src_y + (size_t)(y0 + r) * src_y_stride); \
+            float sum = 0.0f;                                                                  \
+            _Pragma("unroll")                                                                  \
+            for (int k = 0; k < TP; k++)                                                       \
+                sum = silo_fmaf(w[k], (float)(row[sx[k]] >> sh), sum);                         \
+            dst_hy[(size_t)(y0 + r) * out_w + ox] = silo_trunc_half(sum);                      \
+        }                                                                                      \
+    } else {                                                                                   \
+        for (int r = 0; r < rows; r++) {                                                       \
+            const unsigned char *row = src_y + (size_t)(y0 + r) * src_y_stride;                \
+            float sum = 0.0f;                                                                  \
+            _Pragma("unroll")                                                                  \
+            for (int k = 0; k < TP; k++)                                                       \
+                sum = silo_fmaf(w[k], (float)row[sx[k]], sum);                                 \
+            dst_hy[(size_t)(y0 + r) * out_w + ox] = silo_trunc_half(sum);                      \
+        }                                                                                      \
+    }                                                                                          \
+}
+
+SILO_DEF_TAB_H_Y(8)
+SILO_DEF_TAB_H_Y(12)
+SILO_DEF_TAB_H_Y(16)
+
+/* Horizontal chroma, 8 taps (covers every ratio the luma tables cover). */
+extern "C" __global__ void silo_tab_h_uv_8(
+    const unsigned char * __restrict__ src_u,
+    const unsigned char * __restrict__ src_v,
+    int src_u_stride, int src_v_stride,
+    float2 * __restrict__ dst_huv, const float * __restrict__ tab,
+    int in_cw, int in_ch, int out_w, int in_fmt, float in_inv_max)
+{
+    int ox  = blockIdx.x * blockDim.x + threadIdx.x;
+    int cy0 = (blockIdx.y * blockDim.y + threadIdx.y) * SILO_TAB_ROWS;
+    if (ox >= out_w || cy0 >= in_ch)
+        return;
+    const float *t = tab + (size_t)ox * 9;
+    const int x0 = (int)t[0];
+    float w[8];
+    int sx[8];
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        w[k]  = t[1 + k] * in_inv_max;
+        sx[k] = silo_clamp_i(x0 + k, 0, in_cw - 1);
+    }
+    const int rows = (in_ch - cy0 < SILO_TAB_ROWS) ? (in_ch - cy0) : SILO_TAB_ROWS;
+    for (int r = 0; r < rows; r++) {
+        const int cy = cy0 + r;
+        float su = 0.0f, sv = 0.0f;
+        if (in_fmt == SILO_FMT_P010 || in_fmt == SILO_FMT_P016) {
+            const int sh = (in_fmt == SILO_FMT_P010) ? 6 : 0;
+            const ushort2 *row = (const ushort2 *)(src_u + (size_t)cy * src_u_stride);
+            #pragma unroll
+            for (int k = 0; k < 8; k++) {
+                const ushort2 c = row[sx[k]];
+                su = silo_fmaf(w[k], (float)(c.x >> sh), su);
+                sv = silo_fmaf(w[k], (float)(c.y >> sh), sv);
+            }
+        } else if (in_fmt == SILO_FMT_NV12) {
+            const unsigned char *row = src_u + (size_t)cy * src_u_stride;
+            #pragma unroll
+            for (int k = 0; k < 8; k++) {
+                su = silo_fmaf(w[k], (float)row[sx[k] << 1], su);
+                sv = silo_fmaf(w[k], (float)row[(sx[k] << 1) + 1], sv);
+            }
+        } else {
+            const unsigned char *ru = src_u + (size_t)cy * src_u_stride;
+            const unsigned char *rv = src_v + (size_t)cy * src_v_stride;
+            #pragma unroll
+            for (int k = 0; k < 8; k++) {
+                su = silo_fmaf(w[k], (float)ru[sx[k]], su);
+                sv = silo_fmaf(w[k], (float)rv[sx[k]], sv);
+            }
+        }
+        dst_huv[(size_t)cy * out_w + ox] = make_float2(silo_trunc_half(su), silo_trunc_half(sv));
+    }
+}
+
+#define SILO_DEF_TAB_V_TM(NAME, TP, EVAL_LUT)                                                               \
+extern "C" __global__ void NAME(                                                            \
+    const float * __restrict__ src_hy,                                                         \
+    const float2 * __restrict__ src_huv,                                                       \
+    unsigned char * __restrict__ dst_y, int dst_y_stride,                                      \
+    float2 * __restrict__ dst_tm_uv,                                                           \
+    const float * __restrict__ tab_y, const float * __restrict__ tab_c,                        \
+    int in_h, int in_ch, int out_w, int out_h, int enable_dither,                              \
+    const SiloColorResolved * __restrict__ params,                                             \
+    cudaTextureObject_t gamut_tex,                                                             \
+    cudaTextureObject_t lut_tex,                                                               \
+    float lsy, float loy, float lsu, float lou, float lsv, float lov)                          \
+{                                                                                              \
+    int ox = blockIdx.x * blockDim.x + threadIdx.x;                                            \
+    int oy = blockIdx.y * blockDim.y + threadIdx.y;                                            \
+    if (ox >= out_w || oy >= out_h)                                                            \
+        return;                                                                                \
+    const float *ty = tab_y + (size_t)oy * (TP + 1);                                           \
+    const float *tc = tab_c + (size_t)oy * 9;                                                  \
+    const int y0 = (int)ty[0];                                                                 \
+    const int c0 = (int)tc[0];                                                                 \
+    float y_val = 0.0f, cb_val = 0.0f, cr_val = 0.0f;                                          \
+    _Pragma("unroll")                                                                          \
+    for (int k = 0; k < TP; k++) {                                                             \
+        const int sy = silo_clamp_i(y0 + k, 0, in_h - 1);                                      \
+        y_val = silo_fmaf(ty[1 + k], src_hy[(size_t)sy * out_w + ox], y_val);                  \
+    }                                                                                          \
+    _Pragma("unroll")                                                                          \
+    for (int k = 0; k < 8; k++) {                                                              \
+        const int sy = silo_clamp_i(c0 + k, 0, in_ch - 1);                                     \
+        const float2 c = src_huv[(size_t)sy * out_w + ox];                                     \
+        cb_val = silo_fmaf(tc[1 + k], c.x, cb_val);                                            \
+        cr_val = silo_fmaf(tc[1 + k], c.y, cr_val);                                            \
+    }                                                                                          \
+    float out_y, out_cb, out_cr;                                                               \
+    if (EVAL_LUT) {                                                                            \
+        const float4 p = silo_tex3d_f4(lut_tex, silo_fmaf(cb_val, lsu, lou),                   \
+                                       silo_fmaf(cr_val, lsv, lov), silo_fmaf(y_val, lsy, loy)); \
+        out_y = p.x * (1.0f / 255.0f); out_cb = p.y * (1.0f / 255.0f); out_cr = p.z * (1.0f / 255.0f); \
+    } else {                                                                                   \
+        y_val = silo_trunc_half(y_val); cb_val = silo_trunc_half(cb_val); cr_val = silo_trunc_half(cr_val); \
+        dev_eval_ycbcr(params, gamut_tex, y_val, cb_val, cr_val, &out_y, &out_cb, &out_cr);    \
+    }                                                                                          \
+    float dy = enable_dither ? silo_bayer8x8(ox, oy) : 0.0f;                                   \
+    dst_y[(size_t)oy * dst_y_stride + ox] = (unsigned char)silo_f2u8_255(silo_trunc_half(out_y) * 255.0f + dy); \
+    dst_tm_uv[(size_t)oy * out_w + ox]    = make_float2(silo_trunc_half(out_cb) * 255.0f, silo_trunc_half(out_cr) * 255.0f);     \
+}
+
+SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_8,  8,  0)
+SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_12, 12, 0)
+SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_16, 16, 0)
+SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_lut_8,  8,  1)
+SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_lut_12, 12, 1)
+SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_lut_16, 16, 1)

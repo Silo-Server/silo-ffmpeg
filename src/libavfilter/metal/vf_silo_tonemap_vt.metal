@@ -879,6 +879,19 @@ kernel void silo_tonemap_apply_scale(texture2d<float, access::sample> in_y   [[t
  * Tone/Gamut Mapping + Mitchell 4:2:0 (plus DV P5 linear-light scaling)
  * ============================================================================ */
 
+/* Round toward zero to half-float precision (values here are far above the half subnormal range).
+ * A renderer that keeps its scaled image in a 16-bit float target stores it this way; matching it
+ * decides which way flat areas round in 8 bits. */
+static inline float trunc_half(float x)
+{
+    return as_type<float>(as_type<uint>(x) & 0xFFFFE000u);
+}
+
+static inline float2 trunc_half2(float2 x)
+{
+    return as_type<float2>(as_type<uint2>(x) & uint2(0xFFFFE000u));
+}
+
 static inline float mitchell_w_metal(float x)
 {
     x = fabs(x);
@@ -917,7 +930,7 @@ kernel void silo_mitchell_h_y_metal(
     }
 
     dst_hy[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] =
-        (wsum > 1e-6f) ? ((sum / wsum) * p.bit_scale) : 0.0f;
+        (wsum > 1e-6f) ? trunc_half((sum / wsum) * p.bit_scale) : 0.0f;
 }
 
 kernel void silo_mitchell_h_uv_metal(
@@ -949,7 +962,7 @@ kernel void silo_mitchell_h_uv_metal(
     }
 
     float inv = (wsum > 1e-6f) ? (p.bit_scale / wsum) : 0.0f;
-    dst_huv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = sum * inv;
+    dst_huv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = trunc_half2(sum * inv);
 }
 
 kernel void silo_mitchell_v_tonemap_444_metal(
@@ -1000,15 +1013,16 @@ kernel void silo_mitchell_v_tonemap_444_metal(
         sum_c = fma(float2(w, w), src_huv[size_t(sy) * size_t(p.out_w) + size_t(gid.x)], sum_c);
         wsum_c += w;
     }
-    float2 uv_val = (wsum_c > 1e-6f) ? (sum_c / wsum_c) : float2(0.5f, 0.5f);
+    float2 uv_val = (wsum_c > 1e-6f) ? trunc_half2(sum_c / wsum_c) : float2(0.5f, 0.5f);
+    y_val = trunc_half(y_val);
 
     float3 out_yuv = eval_ycbcr_metal(r, gamut_lut, y_val, uv_val.x, uv_val.y);
-    float y_out = out_yuv.x;
+    float y_out = trunc_half(out_yuv.x);
     if (k_enable_dither)
         y_out = saturate(y_out + float(bayer_offset(gid.x, gid.y)));
 
     out_y.write(float4(y_out, 0.0f, 0.0f, 1.0f), gid);
-    dst_tm_uv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = out_yuv.yz;
+    dst_tm_uv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = trunc_half2(out_yuv.yz);
 }
 
 kernel void silo_chroma_h_mitchell_420_metal(
@@ -1195,5 +1209,5 @@ kernel void silo_mitchell_v_tonemap_rgb_metal(
         y_out = saturate(y_out + float(bayer_offset(gid.x, gid.y)));
 
     out_y.write(float4(y_out, 0.0f, 0.0f, 1.0f), gid);
-    dst_tm_uv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = out_yuv.yz;
+    dst_tm_uv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = trunc_half2(out_yuv.yz);
 }
