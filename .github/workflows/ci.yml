@@ -10,7 +10,7 @@ jobs:
     name: Color core, ABI & overlay checks
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Compile and run color core + ABI unit tests
         run: |
           gcc -std=c99 -O3 -Wall -Wextra -Werror -c src/libavfilter/silo_color.c -o /tmp/silo_color.o
@@ -40,8 +40,8 @@ jobs:
     needs: color-core-check
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build release binary and run clean Trixie runtime verification
         run: |
           source UPSTREAM.env
@@ -63,8 +63,11 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Homebrew build dependencies
-        run: brew install $(./scripts/build-macos.sh --print-brew-deps)
+        run: |
+          packages="$(./scripts/build-macos.sh --print-brew-deps)"
+          read -r -a formulae <<< "$packages"
+          brew install "${formulae[@]}"
       - name: Build, bundle and verify the macOS tarball
         run: OUT_DIR="$PWD/dist" ./scripts/build-macos.sh "$RUNNER_TEMP/build-macos"

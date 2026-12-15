@@ -65,6 +65,15 @@ All PSNR / SSIM metrics are measured against `libplacebo` (`v7.360.1`) reference
 
 ## Building & Verification
 
+Linux builds use NVIDIA Video Codec SDK 13.0 headers so that NVENC works
+with [drivers from the 570 series](https://github.com/FFmpeg/nv-codec-headers/blob/n13.0.19.1/README)
+and later. The 13.1 headers require driver 610 or later.
+
+On Linux amd64, Quick Sync on Gen8 through Gen11 uses the bundled Intel
+Media SDK 22.5.4. [Intel has discontinued this runtime](https://github.com/Intel-Media-SDK/MediaSDK/blob/master/README.rst)
+and no longer provides security fixes. Newer supported GPUs use the Intel
+VPL runtime from Debian.
+
 ```bash
 # Linux (Debian Trixie release tarball via Docker; dynamically links Trixie media libs, statically links libplacebo and PGO+LTO libx264)
 ./scripts/build-linux.sh
