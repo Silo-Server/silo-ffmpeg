@@ -89,6 +89,6 @@ jobs:
           flags=$(pkg-config --cflags --libs libavformat libavcodec libavutil)
           read -r -a ffmpeg_flags <<< "$flags"
           cc -std=c11 -Wall -Wextra -Werror tests/test_decoders.c "${ffmpeg_flags[@]}" \
-            -o "$RUNNER_TEMP/test_decoders"
+            -L"$brew_prefix/lib" -o "$RUNNER_TEMP/test_decoders"
           bin="$RUNNER_TEMP/build-macos/stage/silo-ffmpeg/bin"
           bash tests/test_ffmpeg_patches.sh "$bin/ffmpeg" "$bin/ffprobe" "$RUNNER_TEMP/test_decoders"
