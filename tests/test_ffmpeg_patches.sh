@@ -52,3 +52,22 @@ test "$(probe stream=width "$tmp/change.mp4")" = 320
 "$ffmpeg" -v error -f lavfi -i testsrc2=size=128x96:rate=24:duration=1 \
     -c:v libx265 -x265-params 'log-level=error:pools=none:frame-threads=1:bframes=4:b-adapt=0' "$tmp/bframes.mp4"
 "$decoder_test" "$tmp/source.mp4" "$tmp/bframes.mp4"
+
+# Changing SPS must recreate the software tables in every frame worker.
+# Decode each segment separately to obtain the expected sequence of pixels.
+for size in 320x192 448x256; do
+    "$ffmpeg" -v error -f lavfi -i "testsrc2=size=$size:rate=24:duration=1" \
+        -c:v libx265 -x265-params 'log-level=error:pools=none:frame-threads=1' \
+        -f hevc "$tmp/$size.hevc"
+done
+hash_frames() {
+    "$ffmpeg" -v error -xerror -threads "$1" -i "$2" -vf scale=320:192 \
+        -fps_mode passthrough -threads:v 1 -f framemd5 - | awk -F', ' '/^0,/ {print $NF}'
+}
+hash_frames 1 "$tmp/320x192.hevc" > "$tmp/small"
+hash_frames 1 "$tmp/448x256.hevc" > "$tmp/large"
+cat "$tmp/small" "$tmp/large" "$tmp/small" > "$tmp/expected"
+cat "$tmp/320x192.hevc" "$tmp/448x256.hevc" "$tmp/320x192.hevc" > "$tmp/resize.hevc"
+hash_frames 4 "$tmp/resize.hevc" > "$tmp/actual"
+test "$(wc -l < "$tmp/actual")" -eq 72
+cmp "$tmp/expected" "$tmp/actual"
