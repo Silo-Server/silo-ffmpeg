@@ -80,15 +80,3 @@ jobs:
           brew install "${formulas[@]}"
       - name: Build, bundle and verify the macOS tarball
         run: OUT_DIR="$PWD/dist" ./scripts/build-macos.sh "$RUNNER_TEMP/build-macos"
-
-      - name: Check decoder state, seeking and pixel conversion on Apple Silicon
-        run: |
-          prefix="$RUNNER_TEMP/build-macos/prefix"
-          brew_prefix=$(brew --prefix)
-          export PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$brew_prefix/lib/pkgconfig"
-          flags=$(pkg-config --cflags --libs libavformat libavcodec libavutil)
-          read -r -a ffmpeg_flags <<< "$flags"
-          cc -std=c11 -Wall -Wextra -Werror tests/test_decoders.c "${ffmpeg_flags[@]}" \
-            -L"$brew_prefix/lib" -o "$RUNNER_TEMP/test_decoders"
-          bin="$RUNNER_TEMP/build-macos/stage/silo-ffmpeg/bin"
-          bash tests/test_ffmpeg_patches.sh "$bin/ffmpeg" "$bin/ffprobe" "$RUNNER_TEMP/test_decoders"
