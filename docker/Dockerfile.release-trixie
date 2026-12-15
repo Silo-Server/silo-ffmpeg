@@ -103,7 +103,6 @@ RUN if [ "${TARGETARCH}" = "amd64" ]; then \
 RUN set -eux; \
     git clone --depth 1 --branch "${LIBPLACEBO_TAG}" --recursive --shallow-submodules \
         https://code.videolan.org/videolan/libplacebo.git /tmp/libplacebo; \
-    sed -i 's/DPL_EXPORT/DPL_STATIC/' /tmp/libplacebo/src/meson.build; \
     meson setup /tmp/libplacebo/build /tmp/libplacebo \
         --prefix=/usr/local \
         --libdir=lib \
