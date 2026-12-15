@@ -1,0 +1,167 @@
+From: Silo Contributors
+Subject: [PATCH] avcodec/hevc: defer software picture tables until format selection
+
+Adapted from timsoret's Deckard FFmpeg 4b83a9b0a79ccb7fc68d6d0d09bf4d6cda57678f.
+Only software reconstruction requires the per-layer scratch arrays, motion
+vectors and per-CTB reference list mapping. Keep the per-slice lists for
+hardware backends. Re-evaluate the choice on each frame so a format change
+or hardware setup failure can select software decoding.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -770,34 +770,21 @@
+     return 0;
+ }
+
+-static int set_sps(HEVCContext *s, HEVCLayerContext *l, const HEVCSPS *sps)
+-{
+-    int ret;
+-
++static void set_sps(HEVCContext *s, HEVCLayerContext *l, const HEVCSPS *sps)
++{
+     pic_arrays_free(l);
+     av_refstruct_unref(&l->sps);
+     av_refstruct_unref(&s->vps);
+
+     if (!sps)
+-        return 0;
+-
+-    ret = pic_arrays_init(l, sps);
+-    if (ret < 0)
+-        goto fail;
++        return;
+
+     ff_hevc_pred_init(&s->hpc,     sps->bit_depth);
+     ff_hevc_dsp_init (&s->hevcdsp, sps->bit_depth);
+     ff_videodsp_init (&s->vdsp,    sps->bit_depth);
+
+-    l->sps    = av_refstruct_ref_c(sps);
+-    s->vps    = av_refstruct_ref_c(sps->vps);
+-
+-    return 0;
+-
+-fail:
+-    pic_arrays_free(l);
+-    av_refstruct_unref(&l->sps);
+-    return ret;
++    l->sps = av_refstruct_ref_c(sps);
++    s->vps = av_refstruct_ref_c(sps->vps);
+ }
+
+ static int hls_slice_header(SliceHeader *sh, const HEVCContext *s, GetBitContext *gb)
+@@ -3297,9 +3284,7 @@
+
+         ff_hevc_clear_refs(l);
+
+-        ret = set_sps(s, l, sps);
+-        if (ret < 0)
+-            return ret;
++        set_sps(s, l, sps);
+
+         if (l == &s->layers[0]) {
+             export_stream_params(s, sps);
+@@ -3314,11 +3299,22 @@
+         }
+     }
+
+-    memset(l->horizontal_bs, 0, l->bs_width * l->bs_height);
+-    memset(l->vertical_bs,   0, l->bs_width * l->bs_height);
+-    memset(l->cbf_luma,      0, sps->min_tb_width * sps->min_tb_height);
+-    memset(l->is_pcm,        0, (sps->min_pu_width + 1) * (sps->min_pu_height + 1));
+-    memset(l->tab_slice_address, -1, pic_size_in_ctb * sizeof(*l->tab_slice_address));
++    // Frame threads can copy an SPS before the hardware context is
++    // restored. Decide here, after get_format(), even for an unchanged SPS.
++    if (!s->avctx->hwaccel) {
++        if (!l->tab_mvf_pool) {
++            ret = pic_arrays_init(l, sps);
++            if (ret < 0) {
++                set_sps(s, l, NULL);
++                return ret;
++            }
++        }
++        memset(l->horizontal_bs, 0, l->bs_width * l->bs_height);
++        memset(l->vertical_bs,   0, l->bs_width * l->bs_height);
++        memset(l->cbf_luma,      0, sps->min_tb_width * sps->min_tb_height);
++        memset(l->is_pcm,        0, (sps->min_pu_width + 1) * (sps->min_pu_height + 1));
++        memset(l->tab_slice_address, -1, pic_size_in_ctb * sizeof(*l->tab_slice_address));
++    }
+
+     if (IS_IDR(s))
+         ff_hevc_clear_refs(l);
+@@ -3950,8 +3946,8 @@
+     }
+
+     dst->pps     = av_refstruct_ref_c(src->pps);
+-    dst->tab_mvf = av_refstruct_ref(src->tab_mvf);
+-    dst->rpl_tab = av_refstruct_ref(src->rpl_tab);
++    av_refstruct_replace(&dst->tab_mvf, src->tab_mvf);
++    av_refstruct_replace(&dst->rpl_tab, src->rpl_tab);
+     dst->rpl = av_refstruct_ref(src->rpl);
+     dst->nb_rpl_elems = src->nb_rpl_elems;
+
+@@ -4075,11 +4071,8 @@
+             }
+         }
+
+-        if (l->sps != l0->sps) {
+-            ret = set_sps(s, l, l0->sps);
+-            if (ret < 0)
+-                return ret;
+-        }
++        if (l->sps != l0->sps)
++            set_sps(s, l, l0->sps);
+     }
+
+     for (int i = 0; i < FF_ARRAY_ELEMS(s->ps.vps_list); i++)
+diff --git a/libavcodec/hevc/refs.c b/libavcodec/hevc/refs.c
+--- a/libavcodec/hevc/refs.c
++++ b/libavcodec/hevc/refs.c
+@@ -170,16 +170,18 @@
+             goto fail;
+         frame->nb_rpl_elems = s->pkt.nb_nals;
+
+-        frame->tab_mvf = av_refstruct_pool_get(l->tab_mvf_pool);
+-        if (!frame->tab_mvf)
+-            goto fail;
+-
+-        frame->rpl_tab = av_refstruct_pool_get(l->rpl_tab_pool);
+-        if (!frame->rpl_tab)
+-            goto fail;
+         frame->ctb_count = l->sps->ctb_width * l->sps->ctb_height;
+-        for (j = 0; j < frame->ctb_count; j++)
+-            frame->rpl_tab[j] = frame->rpl;
++        if (!s->avctx->hwaccel) {
++            frame->tab_mvf = av_refstruct_pool_get(l->tab_mvf_pool);
++            if (!frame->tab_mvf)
++                goto fail;
++
++            frame->rpl_tab = av_refstruct_pool_get(l->rpl_tab_pool);
++            if (!frame->rpl_tab)
++                goto fail;
++            for (j = 0; j < frame->ctb_count; j++)
++                frame->rpl_tab[j] = frame->rpl;
++        }
+
+         if (s->sei.picture_timing.picture_struct == AV_PICTURE_STRUCTURE_TOP_FIELD)
+             frame->f->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST;
+@@ -335,10 +337,13 @@
+     if (s->slice_idx >= frame->nb_rpl_elems)
+         return AVERROR_INVALIDDATA;
+
+-    for (i = ctb_addr_ts; i < ctb_count; i++)
+-        frame->rpl_tab[i] = frame->rpl + s->slice_idx;
+-
+-    frame->refPicList = (RefPicList *)frame->rpl_tab[ctb_addr_ts];
++    if (frame->rpl_tab) {
++        for (i = ctb_addr_ts; i < ctb_count; i++)
++            frame->rpl_tab[i] = frame->rpl + s->slice_idx;
++    }
++
++    // Hardware decoders still need the current slice's reference lists.
++    frame->refPicList = frame->rpl[s->slice_idx].refPicList;
+
+     return 0;
+ }
