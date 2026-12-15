@@ -3,7 +3,7 @@ Subject: [PATCH] avcodec/h264: probe indexed AVC in MOV from slice headers
 
 Adapted from timsoret's Deckard FFmpeg f22117c8951450b113507855b3595e0447a2eaec.
 Reuse the 8.1 parameter setup and limit the fast path to MOV inputs with
-a start time, sample index and AVC configuration record. Other containers
+a start time, frame count, sample index and AVC configuration record. Other containers
 can depend on decoded frames to establish their timeline.
 
 SPDX-License-Identifier: LGPL-2.1-or-later
@@ -106,7 +106,7 @@ diff --git a/libavformat/demux.c b/libavformat/demux.c
 +    if (avpriv_codec_get_cap_skip_frame_fill_param(avctx->codec) &&
 +        (avctx->codec_id != AV_CODEC_ID_H264 ||
 +         (av_match_name("mov", s->iformat->name) &&
-+          st->start_time != AV_NOPTS_VALUE && sti->nb_index_entries > 0 &&
++          st->start_time != AV_NOPTS_VALUE && st->nb_frames > 0 && sti->nb_index_entries > 0 &&
 +          avctx->extradata_size >= 7 && avctx->extradata[0] == 1))) {
          do_skip_frame = 1;
          skip_frame = avctx->skip_frame;
