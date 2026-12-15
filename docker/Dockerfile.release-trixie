@@ -309,6 +309,18 @@ RUN export PKG_CONFIG_PATH=/opt/silo-ffmpeg/lib/pkgconfig && \
     bash /build/silo-overlay/tests/test_ffmpeg_patches.sh \
         /opt/silo-ffmpeg/bin/ffmpeg /opt/silo-ffmpeg/bin/ffprobe /tmp/test_decoders
 
+# Use the pinned tree's internal function table to inspect chroma row padding.
+COPY tests/test_chroma_avx2.c /build/silo-overlay/tests/
+RUN if [ "${TARGETARCH}" = amd64 ]; then \
+        set -eu; \
+        export PKG_CONFIG_PATH=/opt/silo-ffmpeg/lib/pkgconfig; \
+        gcc -std=c11 -O2 -Wall -Wextra -Werror -isystem . \
+            -c /build/silo-overlay/tests/test_chroma_avx2.c -o /tmp/test_chroma_avx2.o; \
+        gcc -flto=auto /tmp/test_chroma_avx2.o \
+            $(pkg-config --static --libs libswscale libavutil) -o /tmp/test_chroma_avx2; \
+        /tmp/test_chroma_avx2; \
+    fi
+
 # Verify clean Debian Trixie runtime dependencies, filter registration, and execution
 FROM debian:trixie-slim AS runtime-test
 
