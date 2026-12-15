@@ -96,7 +96,7 @@ diff --git a/libavcodec/h264dec.c b/libavcodec/h264dec.c
 diff --git a/libavformat/demux.c b/libavformat/demux.c
 --- a/libavformat/demux.c
 +++ b/libavformat/demux.c
-@@ -2189,7 +2189,13 @@
+@@ -2189,15 +2189,25 @@
          goto fail;
      }
 
@@ -111,3 +111,16 @@ diff --git a/libavformat/demux.c b/libavformat/demux.c
          do_skip_frame = 1;
          skip_frame = avctx->skip_frame;
          avctx->skip_frame = AVDISCARD_ALL;
+     }
+
++    /* Header-only H.264 probes never increment nb_decoded_frames. Once
++     * parameters are known, further SPS changes must not overwrite the
++     * initial dimensions while waiting for other streams. */
+     while ((pkt_to_send || (!pkt->data && got_picture)) &&
+            ret >= 0 &&
+-           (!has_codec_parameters(st, NULL) || !has_decode_delay_been_guessed(st) ||
++           (!has_codec_parameters(st, NULL) ||
++            ((!do_skip_frame || !sti->codec_info_nb_frames) && !has_decode_delay_been_guessed(st)) ||
+             (!sti->codec_info_nb_frames &&
+              (avctx->codec->capabilities & AV_CODEC_CAP_CHANNEL_CONF)))) {
+         got_picture = 0;

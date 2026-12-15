@@ -39,6 +39,16 @@ done
 test -s "$tmp/mp4.raw"
 cmp "$tmp/mp4.raw" "$tmp/mkv.raw"
 
+# Probing through a late audio start must preserve the first video dimensions.
+for size in 320x180 640x360; do
+    "$ffmpeg" -v error -f lavfi -i "testsrc2=size=$size:rate=24:duration=1" \
+        -c:v libx264 -g 12 -bf 0 -x264-params repeat-headers=1 -f h264 "$tmp/$size.264"
+done
+cat "$tmp/320x180.264" "$tmp/640x360.264" > "$tmp/change.264"
+"$ffmpeg" -v error -framerate 24 -i "$tmp/change.264" -itsoffset 1.5 \
+    -f lavfi -i sine=duration=1 -c:a aac -c:v copy -tag:v avc3 "$tmp/change.mp4"
+test "$(probe stream=width "$tmp/change.mp4")" = 320
+
 "$ffmpeg" -v error -f lavfi -i testsrc2=size=128x96:rate=24:duration=1 \
     -c:v libx265 -x265-params 'log-level=error:pools=none:frame-threads=1:bframes=4:b-adapt=0' "$tmp/bframes.mp4"
 "$decoder_test" "$tmp/source.mp4" "$tmp/bframes.mp4"
