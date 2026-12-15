@@ -62,9 +62,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Homebrew build dependencies
         run: |
-          packages="$(./scripts/build-macos.sh --print-brew-deps)"
-          read -r -a formulae <<< "$packages"
-          brew install "${formulae[@]}"
+          deps=$(./scripts/build-macos.sh --print-brew-deps)
+          read -r -a formulas <<< "$deps"
+          brew install "${formulas[@]}"
       - name: Build, bundle and verify the macOS tarball
         run: |
           OUT_DIR="$PWD/dist" ./scripts/build-macos.sh "$RUNNER_TEMP/build-macos"

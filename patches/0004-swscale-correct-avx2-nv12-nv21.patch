@@ -1,0 +1,253 @@
+From 9f24bd08bd9d82393f3c36769e106292e61ab634 Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Mon, 14 Dec 2026 11:26:51 +0000
+Subject: [PATCH] swscale/x86: fix AVX2 yuv2nv{12,21}cX dither/overrun and
+ widen to 16-wide YMM
+
+Backport the standalone patch by timsoret from deckard-9.1-p3
+(f2f5a57edc949eaf946a98ad426a4059265be457). Match the scalar chroma
+dither order and store only the requested pixels at the end of each row.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/libswscale/x86/output.asm b/libswscale/x86/output.asm
+index e1b369c551..42958eb6c7 100644
+--- a/libswscale/x86/output.asm
++++ b/libswscale/x86/output.asm
+@@ -92,6 +92,10 @@ yuv2nv21_shuffle_mask: times 2 db 4,  0, 12,  8, \
+                                  -1, -1, -1, -1, \
+                                  -1, -1, -1, -1
+ yuv2nv12_permute_mask: dd 0, 4, 1, 2, 3, 5, 6, 7
++pb_yuv2nv12_interleave: times 2 db 0,  8, 1,  9, 2, 10, 3, 11, \
++                                   4, 12, 5, 13, 6, 14, 7, 15
++pb_yuv2nv21_interleave: times 2 db 8,  0, 9,  1, 10, 2, 11, 3, \
++                                  12,  4, 13, 5, 14, 6, 15, 7
+
+ SECTION .text
+
+@@ -475,90 +479,140 @@
+ %if ARCH_X86_64
+ %macro yuv2nv12cX_fn 1
+-cglobal %1cX, 8, 11, 13, tmp1, dither, filter, filterSize, u, v, dst, dstWidth
+-
+-    mov tmp1q, qword [ditherq]
+-    movq xm0, tmp1q
+-    ror tmp1q, 24
+-    movq xm1, tmp1q
+-
++cglobal %1cX, 8, 12, 13, tmp1, dither, filter, filterSize, u, v, dst, dstWidth, x, j, tmp2, fsize2
++    test    dstWidthd, dstWidthd
++    jle     .ret
++
++    ; Build 16-wide paired-lane dither vectors matching yuv2nv12cX_c:
++    ;   U_lo = [d0,d1,d2,d3 | d0,d1,d2,d3] << 12,  U_hi = [d4,d5,d6,d7 | d4,d5,d6,d7] << 12
++    ;   V_lo = [d3,d4,d5,d6 | d3,d4,d5,d6] << 12,  V_hi = [d7,d0,d1,d2 | d7,d0,d1,d2] << 12
++    mov     tmp1q, qword [ditherq]
++    movq    xm0, tmp1q
+     pmovzxbd m0, xm0
+-    pslld m0, m0, 12                        ; ditherLo
+-    pmovzxbd m1, xm1
+-    pslld m1, m1, 12                        ; ditherHi
+-
+-    pxor m9, m9                             ; uint8_min dwords
+-    mova m10, [pd_255]                      ; uint8_max dwords
+-    mova m11, [%1_shuffle_mask]             ; shuffle_mask
+-    mova m12, [yuv2nv12_permute_mask]       ; permute mask
+-
+-    DEFINE_ARGS tmp1, tmp2, filter, filterSize, u, v, dst, dstWidth
+-
+-    xor r8q, r8q
+-
+-nv12_outer_%1:
+-    mova m2, m0                             ; resultLo
+-    mova m3, m1                             ; resultHi
+-    xor r9q, r9q
+-
+-nv12_inner_%1:
+-    movsx r10d, word [filterq + (2 * r9q)]
+-    movd xm4, r10d
+-    vpbroadcastd m4, xm4                    ; filter
+-
+-    mov tmp1q, [uq + (gprsize * r9q)]
+-    mova xm7, oword [tmp1q + 2 * r8q]
+-
+-    mov tmp2q, [vq + (gprsize * r9q)]
+-    mova xm8, oword [tmp2q + 2 * r8q]
+-
+-    punpcklwd xm5, xm7, xm8
+-    pmovsxwd m5, xm5                        ; multiplicandsLo
+-    punpckhwd xm6, xm7, xm8
+-    pmovsxwd m6, xm6                        ; multiplicandsHi
+-
+-    pmulld m7, m5, m4                       ; mulResultLo
+-    pmulld m8, m6, m4                       ; mulResultHi
+-    paddd m2, m2, m7                        ; resultLo += mulResultLo
+-    paddd m3, m3, m8                        ; resultHi += mulResultHi
+-
+-    inc r9d
+-    cmp r9d, filterSized
+-    jl nv12_inner_%1
+-    ; end of inner loop
+-
+-    psrad m2, m2, 19
+-    psrad m3, m3, 19
+-
+-    ; Vectorized av_clip_uint8
+-    pmaxsd m2, m2, m9
+-    pmaxsd m3, m3, m9
+-    pminsd m2, m2, m10
+-    pminsd m3, m3, m10
+-
+-    ; At this point we have clamped uint8s arranged in this order:
+-    ;     m2: u1  0  0  0  v1  0  0  0  [...]
+-    ;     m3: u5  0  0  0  v5  0  0  0  [...]
+-    ;
+-    ; First, we shuffle the bytes to make the bytes semi-contiguous.
+-    ; AVX-2 doesn't have cross-lane shuffling, so we'll end up with:
+-    ;     m2: u1  v1  u2  v2  0  0  0  0  0  0  0  0  u3  v3  u4  v4
+-    ;     m3: u5  v5  u6  v6  0  0  0  0  0  0  0  0  u7  v7  u8  v8
+-    pshufb m2, m2, m11
+-    pshufb m3, m3, m11
+-
+-    ; To fix the cross-lane shuffling issue, we'll then use cross-lane
+-    ; permutation to combine the two segments
+-    vpermd m2, m12, m2
+-    vpermd m3, m12, m3
+-
+-    ; Now we have the final results in the lower 8 bytes of each register
+-    movq [dstq], xm2
+-    movq [dstq + 8], xm3
+-
+-    add r8d, 8
+-    add dstq, 16
+-
+-    cmp r8d, dstWidthd
+-    jl nv12_outer_%1
++    pslld   m0, 12
++    vperm2i128 m1, m0, m0, 0x11
++    vperm2i128 m0, m0, m0, 0x00
++
++    ror     tmp1q, 24
++    movq    xm2, tmp1q
++    pmovzxbd m2, xm2
++    pslld   m2, 12
++    vperm2i128 m3, m2, m2, 0x11
++    vperm2i128 m2, m2, m2, 0x00
++
++    mova    m12, [pb_%{1}_interleave]
++    mov     fsize2d, filterSized
++    and     fsize2d, ~1
++    xor     xq, xq
++
++.outer:
++    mova    m8,  m0                         ; U_lo: px 0..3 | 8..11
++    mova    m9,  m1                         ; U_hi: px 4..7 | 12..15
++    mova    m10, m2                         ; V_lo: px 0..3 | 8..11
++    mova    m11, m3                         ; V_hi: px 4..7 | 12..15
++    xor     jq, jq
++    cmp     jd, fsize2d
++    jge     .odd_tap
++
++.inner2:
++    vpbroadcastd m4, [filterq + jq*2]       ; packed (f_j, f_{j+1})
++
++    mov     tmp1q, [uq + jq*8]
++    mov     tmp2q, [uq + jq*8 + 8]
++    movu    m5, [tmp1q + xq*2]
++    movu    m6, [tmp2q + xq*2]
++    punpcklwd m7, m5, m6
++    punpckhwd m5, m5, m6
++    pmaddwd m7, m4
++    pmaddwd m5, m4
++    paddd   m8, m7
++    paddd   m9, m5
++
++    mov     tmp1q, [vq + jq*8]
++    mov     tmp2q, [vq + jq*8 + 8]
++    movu    m5, [tmp1q + xq*2]
++    movu    m6, [tmp2q + xq*2]
++    punpcklwd m7, m5, m6
++    punpckhwd m5, m5, m6
++    pmaddwd m7, m4
++    pmaddwd m5, m4
++    paddd   m10, m7
++    paddd   m11, m5
++
++    add     jq, 2
++    cmp     jd, fsize2d
++    jl      .inner2
++
++.odd_tap:
++    cmp     jd, filterSized
++    jge     .finish_px
++    movzx   tmp1d, word [filterq + jq*2]    ; low16 = signed f_last, high16 = 0
++    movd    xm4, tmp1d
++    vpbroadcastd m4, xm4
++    pxor    m6, m6
++
++    mov     tmp1q, [uq + jq*8]
++    movu    m5, [tmp1q + xq*2]
++    punpcklwd m7, m5, m6
++    punpckhwd m5, m5, m6
++    pmaddwd m7, m4
++    pmaddwd m5, m4
++    paddd   m8, m7
++    paddd   m9, m5
++
++    mov     tmp1q, [vq + jq*8]
++    movu    m5, [tmp1q + xq*2]
++    punpcklwd m7, m5, m6
++    punpckhwd m5, m5, m6
++    pmaddwd m7, m4
++    pmaddwd m5, m4
++    paddd   m10, m7
++    paddd   m11, m5
++
++.finish_px:
++    psrad   m8,  19
++    psrad   m9,  19
++    psrad   m10, 19
++    psrad   m11, 19
++
++    ; packssdw (int32 -> int16 sat) + packuswb (int16 -> uint8 sat) clips to [0..255] exactly
++    packssdw m8,  m8,  m9                   ; lane0: U0..7 (w), lane1: U8..15 (w)
++    packssdw m10, m10, m11                  ; lane0: V0..7 (w), lane1: V8..15 (w)
++    packuswb m8,  m8,  m10                  ; lane0: U0..7 V0..7 (b), lane1: U8..15 V8..15 (b)
++    pshufb  m8,  m12                        ; lane0: interleaved 0..7, lane1: interleaved 8..15
++
++    lea     tmp1d, [xq + 16]
++    cmp     tmp1d, dstWidthd
++    jg      .tail
++    movu    [dstq], m8
++    add     dstq, 32
++    add     xq, 16
++    cmp     xd, dstWidthd
++    jl      .outer
++    RET
++
++.tail:
++    sub     dstWidthd, xd
++    test    dstWidthd, 8
++    jz      .rem4
++    movu    [dstq], xm8
++    vextracti128 xm8, m8, 1
++    add     dstq, 16
++.rem4:
++    test    dstWidthd, 4
++    jz      .rem2
++    movq    [dstq], xm8
++    psrldq  xm8, 8
++    add     dstq, 8
++.rem2:
++    test    dstWidthd, 2
++    jz      .rem1
++    movd    [dstq], xm8
++    psrldq  xm8, 4
++    add     dstq, 4
++.rem1:
++    test    dstWidthd, 1
++    jz      .ret
++    pextrw  [dstq], xm8, 0
++.ret:
+     RET
+ %endmacro

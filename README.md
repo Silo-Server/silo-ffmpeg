@@ -4,9 +4,11 @@ High-performance FFmpeg distribution for [Silo](https://siloserver.org), structu
 
 ## Architecture
 
-- **Clean overlay on `jellyfin-ffmpeg`:** Upstream `jellyfin-ffmpeg` is fetched at the pinned tag in [`UPSTREAM.env`](UPSTREAM.env), its Debian patch series is applied, and [`scripts/apply-overlay.sh`](scripts/apply-overlay.sh) overlays Silo's filters, registers them in `configure`, `libavfilter/Makefile`, and `libavfilter/allfilters.c`, and idempotently applies the encoder patches in [`patches/`](patches/).
+- **Clean overlay on `jellyfin-ffmpeg`:** Upstream `jellyfin-ffmpeg` is fetched at the pinned tag in [`UPSTREAM.env`](UPSTREAM.env), its Debian patch series is applied, and [`scripts/apply-overlay.sh`](scripts/apply-overlay.sh) overlays Silo's filters, registers them in `configure`, `libavfilter/Makefile`, and `libavfilter/allfilters.c`, and idempotently applies the FFmpeg patches in [`patches/`](patches/).
 - **Pure-SDR scaling & 10-bit→8-bit dithering ([`src/libavfilter/silo_scale_common.h`](src/libavfilter/silo_scale_common.h)):** Anti-aliased separable polyphase scalers (`lanczos`, `mitchell`, `catmull`, `spline36`, `bicubic`, `bilinear`) with exact 4:2:0 chroma siting preservation (`AVCHROMA_LOC_LEFT`/`TOPLEFT`/`CENTER`), active-crop clamping for 16px-padded hardware decoder surfaces, ordered Bayer dithering on 10-bit→8-bit downconversion, and zero-copy 1:1 passthrough across CPU SIMD, CUDA, OpenCL, and Apple Metal VideoToolbox.
 - **Static PGO+LTO `libx264` (Linux release builds):** Built from pinned upstream `x264` (8-bit 4:2:0, `-fno-stack-protector`, `-mpreferred-stack-boundary=4` on x86_64 for safe GCC 14 LTO alignment on 16-byte pthreads), profile-guided on streaming ladders and LTO-linked directly into `ffmpeg` (+3.3% to +7.2% 1080p encoding throughput with zero external `libx264.so` runtime dependency).
+- **Probing and decoding:** For indexed H.264 in MOV or MP4 with a known start time, frame count and AVC configuration, the decoder reads stream parameters from headers during probing. Other inputs retain normal probing so that relative seeks honor the stream start time. The HEVC decoder discards delayed pictures when flushed. During hardware decoding it keeps the reference lists required by the hardware and allocates motion vectors and reconstruction tables only if software decoding is selected.
+- **AVX2 color conversion:** The NV12 and NV21 paths in libswscale use the same chroma dither order as scalar C, including the final partial SIMD block.
 - **Targeted hardware encoder patches ([`patches/`](patches/)):**
   - `0001-videotoolboxenc-vbr-vbv-lookahead-drl-guard.patch`: Exposes Apple VideoToolbox hardware `VariableBitRate` + VBV (`-vbr`, `-vbv_buf_dur`, `-vbv_init_delay`), `-lookahead` (`LookAheadFrames`), `-cq` (`ConstantQualityFactor`), `ExpectedFrameRate`, bufsize-aware `DataRateLimits`, and an automatic ABR+LookAhead `-17691` guard across macOS 13–27.
   - `0002-nvenc-soft-capability-downgrade.patch`: Softly warns and downgrades/clears newer-generation NVENC parameters (`-tf_level`, `-tune uhq`, `-lookahead_level`, `-split_encode_mode`) when the active GPU or driver reports them unsupported instead of failing encoder initialization, while preserving full behavior on Blackwell and capable devices.
@@ -78,7 +80,7 @@ VPL runtime from Debian.
 # Linux (Debian Trixie release tarball via Docker; dynamically links Trixie media libs, statically links libplacebo and PGO+LTO libx264)
 ./scripts/build-linux.sh
 
-# Verify clean Debian Trixie runtime dependencies, filter registration, and FFmpeg-linked unit tests
+# Verify clean Debian Trixie runtime dependencies, filter registration, codec regressions, and FFmpeg-linked unit tests
 source UPSTREAM.env
 docker build --file docker/Dockerfile.release-trixie --target runtime-test \
   --build-arg JELLYFIN_FFMPEG_TAG="$JELLYFIN_FFMPEG_TAG" \
@@ -95,6 +97,8 @@ brew install $(./scripts/build-macos.sh --print-brew-deps)
 ## Credits
 
 - **Emby ([Emby Compared](https://emby.media/compared/)):** Inspired the unified 3D-LUT HDR tone-mapping and GPU subtitle burn-in approach in this repository, along with the benchmark methodology and the four public 4K HDR test clips used for our measurements. All filter code in `silo-ffmpeg` is an independent implementation.
+- **[Deckard FFmpeg](https://github.com/timsoret/deckard-ffmpeg/tree/deckard-9.1-p3):** timsoret's AVX2 chroma correction and H.264 probing work informed patches 0004 and 0005. Patch 0006 adapts the HEVC memory optimization. [NOTICE](NOTICE) records the sources and adaptations.
+- **[FFmpeg](https://github.com/FFmpeg/FFmpeg/commit/2df6dab38614c2895367d0ad682edf71bbd64dbe):** Ronald S. Bultje's HEVC flush fix is backported in patch 0003.
 - **[jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg) and [FFmpeg](https://ffmpeg.org):** Base FFmpeg distribution, patch series, and `vf_subtitles.c` subtitle loading.
 - **[libplacebo](https://code.videolan.org/videolan/libplacebo):** Reference renderer and LGPL-2.1-or-later HDR color science and tone-mapping math adapted in `src/libavfilter/silo_color.c`.
 

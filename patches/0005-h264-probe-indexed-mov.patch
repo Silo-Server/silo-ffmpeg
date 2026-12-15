@@ -1,0 +1,126 @@
+From: Silo Contributors
+Subject: [PATCH] avcodec/h264: probe indexed AVC in MOV from slice headers
+
+Adapted from timsoret's Deckard FFmpeg f22117c8951450b113507855b3595e0447a2eaec.
+Reuse the 8.1 parameter setup and limit the fast path to MOV inputs with
+a start time, frame count, sample index and AVC configuration record. Other containers
+can depend on decoded frames to establish their timeline.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/libavcodec/h264_slice.c b/libavcodec/h264_slice.c
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -963,19 +963,9 @@
+     h->crop_bottom         = cb;
+ }
+
+-static int h264_slice_header_init(H264Context *h)
+-{
+-    const SPS *sps = h->ps.sps;
+-    int i, ret;
+-
+-    if (!sps) {
+-        ret = AVERROR_INVALIDDATA;
+-        goto fail;
+-    }
+-
++static void h264_export_timing(H264Context *h, const SPS *sps)
++{
+     ff_set_sar(h->avctx, sps->vui.sar);
+-    av_pix_fmt_get_chroma_sub_sample(h->avctx->pix_fmt,
+-                                     &h->chroma_x_shift, &h->chroma_y_shift);
+
+     if (sps->timing_info_present_flag) {
+         int64_t den = sps->time_scale;
+@@ -984,6 +974,21 @@
+         av_reduce(&h->avctx->framerate.den, &h->avctx->framerate.num,
+                   sps->num_units_in_tick * 2, den, 1 << 30);
+     }
++}
++
++static int h264_slice_header_init(H264Context *h)
++{
++    const SPS *sps = h->ps.sps;
++    int i, ret;
++
++    if (!sps) {
++        ret = AVERROR_INVALIDDATA;
++        goto fail;
++    }
++
++    h264_export_timing(h, sps);
++    av_pix_fmt_get_chroma_sub_sample(h->avctx->pix_fmt,
++                                     &h->chroma_x_shift, &h->chroma_y_shift);
+
+     ff_h264_free_tables(h);
+
+@@ -1155,6 +1160,17 @@
+         if ((ret = get_pixel_format(h, 1)) < 0)
+             return ret;
+         h->avctx->pix_fmt = ret;
++
++        /* Probing needs the active SPS, but no pictures or slice tables.
++         * Leave context_initialized clear for a later real decode. */
++        if (h->avctx->skip_frame == AVDISCARD_ALL) {
++            h264_export_timing(h, sps);
++            h->avctx->bits_per_raw_sample = sps->bit_depth_luma;
++            if (sps->bitstream_restriction_flag ||
++                h->avctx->strict_std_compliance >= FF_COMPLIANCE_STRICT)
++                h->avctx->has_b_frames = FFMAX(h->avctx->has_b_frames, sps->num_reorder_frames);
++            return 0;
++        }
+
+         av_log(h->avctx, AV_LOG_VERBOSE, "Reinit context to %dx%d, "
+                "pix_fmt: %s\n", h->width, h->height, av_get_pix_fmt_name(h->avctx->pix_fmt));
+@@ -2148,6 +2164,8 @@
+             (h->avctx->skip_frame >= AVDISCARD_NONINTRA && sl->slice_type_nos != AV_PICTURE_TYPE_I) ||
+             (h->avctx->skip_frame >= AVDISCARD_NONKEY && h->nal_unit_type != H264_NAL_IDR_SLICE && h->sei.recovery_point.recovery_frame_cnt < 0) ||
+             h->avctx->skip_frame >= AVDISCARD_ALL) {
++            if (h->avctx->skip_frame == AVDISCARD_ALL && first_slice && !h->context_initialized)
++                return h264_init_ps(h, sl, first_slice);
+             return 0;
+         }
+     }
+diff --git a/libavcodec/h264dec.c b/libavcodec/h264dec.c
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -1148,6 +1148,7 @@
+                                NULL
+                            },
+     .caps_internal         = FF_CODEC_CAP_EXPORTS_CROPPING |
++                             FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM |
+                              FF_CODEC_CAP_INIT_CLEANUP,
+     .flush                 = h264_decode_flush,
+     UPDATE_THREAD_CONTEXT(ff_h264_update_thread_context),
+diff --git a/libavformat/demux.c b/libavformat/demux.c
+--- a/libavformat/demux.c
++++ b/libavformat/demux.c
+@@ -2189,15 +2189,25 @@
+         goto fail;
+     }
+
+-    if (avpriv_codec_get_cap_skip_frame_fill_param(avctx->codec)) {
++    /* H.264 without reliable container timing needs decoded frames to
++     * determine start_time. Losing it shifts input seeks on Matroska. */
++    if (avpriv_codec_get_cap_skip_frame_fill_param(avctx->codec) &&
++        (avctx->codec_id != AV_CODEC_ID_H264 ||
++         (av_match_name("mov", s->iformat->name) &&
++          st->start_time != AV_NOPTS_VALUE && st->nb_frames > 0 && sti->nb_index_entries > 0 &&
++          avctx->extradata_size >= 7 && avctx->extradata[0] == 1))) {
+         do_skip_frame = 1;
+         skip_frame = avctx->skip_frame;
+         avctx->skip_frame = AVDISCARD_ALL;
+     }
+
++    /* Header-only H.264 probes never increment nb_decoded_frames. Once
++     * parameters are known, further SPS changes must not overwrite the
++     * initial dimensions while waiting for other streams. */
+     while ((pkt_to_send || (!pkt->data && got_picture)) &&
+            ret >= 0 &&
+-           (!has_codec_parameters(st, NULL) || !has_decode_delay_been_guessed(st) ||
++           (!has_codec_parameters(st, NULL) ||
++            ((!do_skip_frame || !sti->codec_info_nb_frames) && !has_decode_delay_been_guessed(st)) ||
+             (!sti->codec_info_nb_frames &&
+              (avctx->codec->capabilities & AV_CODEC_CAP_CHANNEL_CONF)))) {
+         got_picture = 0;

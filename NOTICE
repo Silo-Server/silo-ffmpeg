@@ -4,7 +4,7 @@ https://github.com/Silo-Server/silo-ffmpeg
 silo-ffmpeg is a modified version of FFmpeg (https://ffmpeg.org). It is built
 from jellyfin-ffmpeg (https://github.com/jellyfin/jellyfin-ffmpeg), which is
 FFmpeg with the Jellyfin patch series applied, and adds the Silo filters in
-src/libavfilter and encoder patches in patches/. Silo Contributors modified
+src/libavfilter and FFmpeg patches in patches/. Silo Contributors modified
 it in 2026. The file UPSTREAM.env names the jellyfin-ffmpeg tag each release
 is built on.
 
@@ -14,6 +14,19 @@ licensed under GPL-3.0-or-later. See LICENSE.md.
 
 Code adapted from other projects
 --------------------------------
+
+FFmpeg (LGPL-2.1-or-later)
+  https://github.com/FFmpeg/FFmpeg/commit/2df6dab38614c2895367d0ad682edf71bbd64dbe
+  Patch 0003 backports Ronald S. Bultje's HEVC flush fix.
+
+Deckard FFmpeg (LGPL-2.1-or-later)
+  https://github.com/timsoret/deckard-ffmpeg/tree/deckard-9.1-p3
+  Patch 0004 backports timsoret's standalone AVX2 chroma correction.
+  Patch 0005 adapts the H.264 probing idea from f22117c895 to FFmpeg 8.1,
+  reusing the existing slice header setup and restricting it to indexed
+  AVC in the MOV demuxer with known start times.
+  Patch 0006 adapts the hardware decoding portion of timsoret's HEVC
+  allocation changes in 4b83a9b0a7 to the FFmpeg 8.1 decoder.
 
 libplacebo (LGPL-2.1-or-later)
   https://code.videolan.org/videolan/libplacebo

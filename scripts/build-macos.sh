@@ -233,6 +233,15 @@ for opt in -vbr -lookahead -vbv_buf_dur; do
 done
 env -i PATH=/usr/bin:/bin "$STAGE/bin/ffprobe" -hide_banner -version >/dev/null
 
+# Test the staged binaries before packaging, in both CI and tagged releases.
+flags=$(PKG_CONFIG_PATH="$PREFIX_DIR/lib/pkgconfig:$PKG_CONFIG_PATH" \
+    pkg-config --cflags --libs libavformat libavcodec libavutil)
+read -r -a ffmpeg_flags <<< "$flags"
+cc -std=c11 -Wall -Wextra -Werror "$REPO_ROOT/tests/test_decoders.c" "${ffmpeg_flags[@]}" \
+    -L"$BREW_PREFIX/lib" -o "$BUILD_DIR/test_decoders"
+bash "$REPO_ROOT/tests/test_ffmpeg_patches.sh" \
+    "$STAGE/bin/ffmpeg" "$STAGE/bin/ffprobe" "$BUILD_DIR/test_decoders"
+
 # Licenses: Silo FFmpeg's own, then each bundled Homebrew library's.
 cp "$REPO_ROOT/LICENSE.md" "$REPO_ROOT/NOTICE" "$REPO_ROOT/COPYING.GPLv3" "$REPO_ROOT/COPYING.LGPLv2.1" "$LIC/"
 while read -r keg version; do

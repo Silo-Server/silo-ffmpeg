@@ -222,7 +222,7 @@ RUN git clone --depth 1 --branch "${JELLYFIN_FFMPEG_TAG}" \
 # Apply Silo filter overlay and codec patches (run twice to verify idempotency)
 COPY src/ /build/silo-overlay/src/
 COPY patches/ /build/silo-overlay/patches/
-COPY tests/ /build/silo-overlay/tests/
+COPY tests/test_silo_unit.c /build/silo-overlay/tests/test_silo_unit.c
 COPY scripts/apply-overlay.sh /build/silo-overlay/scripts/apply-overlay.sh
 COPY LICENSE.md NOTICE COPYING.GPLv3 COPYING.LGPLv2.1 /build/silo-overlay/
 RUN chmod +x /build/silo-overlay/scripts/apply-overlay.sh \
@@ -297,6 +297,29 @@ RUN set -eux; \
          echo "(scripts/apply-overlay.sh). Debian Trixie packages in the build image:"; \
          dpkg-query -W -f='  ${Package} ${Version}\n' | sort; \
        } > "$LIC/SOURCE"
+
+# Run codec regressions with the same static libraries and CLI as the release.
+COPY tests/test_decoders.c tests/test_ffmpeg_patches.sh /build/silo-overlay/tests/
+RUN export PKG_CONFIG_PATH=/opt/silo-ffmpeg/lib/pkgconfig && \
+    gcc -std=c11 -O2 -Wall -Wextra -Werror -I/opt/silo-ffmpeg/include \
+        -c /build/silo-overlay/tests/test_decoders.c -o /tmp/test_decoders.o && \
+    gcc -flto=auto /tmp/test_decoders.o \
+        $(pkg-config --static --libs libavformat libavcodec libavutil) \
+        -o /tmp/test_decoders && \
+    bash /build/silo-overlay/tests/test_ffmpeg_patches.sh \
+        /opt/silo-ffmpeg/bin/ffmpeg /opt/silo-ffmpeg/bin/ffprobe /tmp/test_decoders
+
+# Use the pinned tree's internal function table to inspect chroma row padding.
+COPY tests/test_chroma_avx2.c /build/silo-overlay/tests/
+RUN if [ "${TARGETARCH}" = amd64 ]; then \
+        set -eu; \
+        export PKG_CONFIG_PATH=/opt/silo-ffmpeg/lib/pkgconfig; \
+        gcc -std=c11 -O2 -Wall -Wextra -Werror -isystem . \
+            -c /build/silo-overlay/tests/test_chroma_avx2.c -o /tmp/test_chroma_avx2.o; \
+        gcc -flto=auto /tmp/test_chroma_avx2.o \
+            $(pkg-config --static --libs libswscale libavutil) -o /tmp/test_chroma_avx2; \
+        /tmp/test_chroma_avx2; \
+    fi
 
 # Verify clean Debian Trixie runtime dependencies, filter registration, and execution
 FROM debian:trixie-slim AS runtime-test
