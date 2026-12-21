@@ -171,7 +171,7 @@ test "$(probe stream=width "$tmp/change.mp4")" = 320
 # Keep the box layout intact so the sample offsets do not change.
 "$ffmpeg" -v error -f lavfi -i testsrc2=size=160x96:rate=24:duration=1 \
     -c:v libx265 -tag:v hev1 -pix_fmt yuv420p10le -color_trc smpte2084 \
-    -x265-params 'log-level=error:pools=none:frame-threads=1:repeat-headers=1:bframes=3:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc' "$tmp/sets.mp4"
+    -x265-params 'log-level=error:pools=none:frame-threads=1:keyint=12:min-keyint=12:scenecut=0:repeat-headers=1:bframes=3:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc' "$tmp/sets.mp4"
 python3 - "$tmp/sets.mp4" "$tmp/inband.mp4" <<'PY'
 from pathlib import Path
 import sys
@@ -200,6 +200,28 @@ for clip in sets inband; do
     "$ffmpeg" -v error -xerror -i "$tmp/$clip.mp4" -threads:v 1 -f framemd5 "$tmp/$clip.md5"
 done
 cmp "$tmp/sets.md5" "$tmp/inband.md5"
+
+# The opening HEVC frame must come from the original packet, not the
+# later seek. Keep the stream metadata and every tail timestamp intact.
+"$ffmpeg" -v error -i "$tmp/sets.mp4" -c copy "$tmp/pq.mkv"
+test "$("$ffprobe" -v error -show_entries program_version=silo_pq_frame -of default=nw=1:nk=1)" = 1
+frame_fields=frame=media_type,stream_index,color_range,pkt_pos:frame_side_data=side_data_type
+"$ffprobe" -v error -of json -show_streams -show_format -show_chapters "$tmp/pq.mkv" > "$tmp/opening.json"
+"$ffprobe" -v error -of json -read_intervals '%+#1' -select_streams 0 -show_entries "$frame_fields" \
+    "$tmp/pq.mkv" > "$tmp/frame.json"
+"$ffprobe" -v error -of json -read_intervals '0.5%0.8' -show_entries packet=stream_index,pts_time,pos \
+    "$tmp/pq.mkv" > "$tmp/seek.json"
+"$ffprobe" -v error -of json -read_intervals '0.5%0.8' -silo_metadata_first -silo_pq_frame \
+    -show_entries "packet=stream_index,pts_time,pos:$frame_fields" -show_streams -show_format -show_chapters \
+    "$tmp/pq.mkv" > "$tmp/joint.json"
+python3 - "$tmp" <<'PY'
+import json, pathlib, sys
+opening, frame, tail, joint = (json.loads((pathlib.Path(sys.argv[1]) / (name + '.json')).read_bytes())
+                               for name in ('opening', 'frame', 'seek', 'joint'))
+assert len(frame['frames']) == 1 and frame['frames'][0]['color_range'] == 'tv'
+assert int(frame['frames'][0]['pkt_pos']) < int(tail['packets'][0]['pos'])
+assert joint == {**opening, **frame, **tail}
+PY
 
 # One sample containing two pictures must use the first picture's SPS.
 "$ffmpeg" -v error -f lavfi -i testsrc2=size=128x96:rate=24:duration=1 \

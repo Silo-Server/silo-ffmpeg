@@ -1,39 +1,170 @@
 From: Silo Contributors
-Subject: [PATCH] ffprobe: allow packet intervals after the opening metadata
+Subject: [PATCH] ffprobe: read opening metadata before a packet interval
 
-A packet seek can change a stream's audio bitrate. Let the scanner
-request the opening JSON metadata before reading packets. Leave normal
-output and the order of existing options alone. Advertise support when
-the caller requests program_version=silo_metadata_first.
+An interval seek can change stream properties. Allow scanners to
+request the opening JSON data before the interval. Optionally decode
+the buffered first HEVC PQ picture for HDR side data without moving
+the demuxer. Leave ordinary output unchanged. Advertise each option
+only when requested through program_version.
 
 SPDX-License-Identifier: LGPL-2.1-or-later
 ---
 diff --git a/fftools/ffprobe.c b/fftools/ffprobe.c
 --- a/fftools/ffprobe.c
 +++ b/fftools/ffprobe.c
-@@ -103,6 +103,7 @@
+@@ -30,6 +30,7 @@
+ #include <math.h>
+
+ #include "libavformat/avformat.h"
++#include "libavformat/internal.h"
+ #include "libavformat/version.h"
+ #include "libavcodec/avcodec.h"
+ #include "libavcodec/version.h"
+@@ -39,6 +40,7 @@
+ #include "libavutil/avutil.h"
+ #include "libavutil/bprint.h"
+ #include "libavutil/channel_layout.h"
++#include "libavutil/cpu.h"
+ #include "libavutil/display.h"
+ #include "libavutil/film_grain_params.h"
+ #include "libavutil/hdr_dynamic_metadata.h"
+@@ -87,6 +89,7 @@
+
+     InputStream *streams;
+     int       nb_streams;
++    const AVPacket *pq_packet;  // borrowed until the first seek
+ } InputFile;
+
+ const char program_name[] = "ffprobe";
+@@ -103,6 +106,8 @@
  static int do_show_format  = 0;
  static int do_show_frames  = 0;
  static int do_show_packets = 0;
 +static int silo_metadata_first = 0;
++static int silo_pq_frame = 0;
  static int do_show_programs = 0;
  static int do_show_stream_groups = 0;
  static int do_show_stream_group_components = 0;
-@@ -2662,6 +2663,13 @@
-     do_read_frames = do_show_frames || do_count_frames || do_analyze_frames;
-     do_read_packets = do_show_packets || do_count_packets;
+@@ -2519,6 +2524,36 @@
+     return codec;
+ }
 
++/* Inspect only the first packet of the primary video, without advancing
++ * the demuxer or changing its seek index. A missing frame tells Silo to
++ * run its ordinary first-frame probe. */
++static const AVPacket *silo_opening_packet(AVFormatContext *ic)
++{
++    if (!av_match_name("matroska", ic->iformat->name) ||
++        ic->flags & (AVFMT_FLAG_GENPTS | AVFMT_FLAG_NOBUFFER))
++        return NULL;
++
++    for (unsigned i = 0; i < ic->nb_streams; i++) {
++        const AVStream *st = ic->streams[i];
++        const AVCodecParameters *par = st->codecpar;
++        const PacketListEntry *entry;
++
++        if (par->codec_type != AVMEDIA_TYPE_VIDEO || st->disposition & AV_DISPOSITION_ATTACHED_PIC)
++            continue;
++        if (par->codec_id != AV_CODEC_ID_HEVC || par->color_trc != AVCOL_TRC_SMPTE2084)
++            return NULL;
++        entry = ffformatcontext(ic)->packet_buffer.head;
++        while (entry && entry->pkt.stream_index != st->index)
++            entry = entry->next;
++        if (!entry || !(entry->pkt.flags & AV_PKT_FLAG_KEY) ||
++            entry->pkt.flags & (AV_PKT_FLAG_CORRUPT | AV_PKT_FLAG_DISCARD) ||
++            av_packet_get_side_data(&entry->pkt, AV_PKT_DATA_NEW_EXTRADATA, NULL))
++            return NULL;
++        return &entry->pkt;
++    }
++    return NULL;
++}
++
+ static int open_input_file(InputFile *ifile, const char *filename,
+                            const char *print_filename)
+ {
+@@ -2580,6 +2615,9 @@
+         exit(1);
+     ifile->nb_streams = fmt_ctx->nb_streams;
+
++    if (silo_pq_frame)
++        ifile->pq_packet = silo_opening_packet(fmt_ctx);
++
+     /* bind a decoder to each input stream */
+     for (i = 0; i < fmt_ctx->nb_streams; i++) {
+         InputStream *ist = &ifile->streams[i];
+@@ -2618,6 +2656,14 @@
+             av_dict_set(&opts, "flags", "+copy_opaque", AV_DICT_MULTIKEY);
+
+             ist->dec_ctx->pkt_timebase = stream->time_base;
++            /* Only one picture is needed. Let WPP share its rows while
++             * bounding CPU use when many scanner workers are active. */
++            if (ifile->pq_packet && ifile->pq_packet->stream_index == i &&
++                !av_dict_get(opts, "threads", NULL, 0) &&
++                !av_dict_get(opts, "thread_type", NULL, 0)) {
++                ist->dec_ctx->thread_type = FF_THREAD_SLICE;
++                ist->dec_ctx->thread_count = FFMIN(3, av_cpu_count());
++            }
+
+             if (avcodec_open2(ist->dec_ctx, codec, &opts) < 0) {
+                 av_log(NULL, AV_LOG_WARNING, "Could not open codec for input stream %d\n",
+@@ -2651,6 +2697,34 @@
+     avformat_close_input(&ifile->fmt_ctx);
+ }
+
++static void show_silo_pq_frame(AVTextFormatContext *tfc, InputFile *ifile)
++{
++    AVPacket packet = *ifile->pq_packet;
++    AVFrame *frame = av_frame_alloc();
++    FrameData *fd;
++    int fresh = 1, ret;
++
++    if (!frame)
++        return;
++    packet.opaque_ref = av_buffer_allocz(sizeof(*fd));
++    if (!packet.opaque_ref) {
++        av_frame_free(&frame);
++        return;
++    }
++    fd = (FrameData *)packet.opaque_ref->data;
++    fd->pkt_pos = packet.pos;
++    fd->pkt_size = packet.size;
++    avtext_print_section_header(tfc, NULL, SECTION_ID_FRAMES);
++    while ((ret = process_frame(tfc, ifile, frame, &packet, &fresh)) > 0);
++    if (ret >= 0) {
++        AVPacket flush = { .stream_index = packet.stream_index };
++        while (process_frame(tfc, ifile, frame, &flush, &(int){1}) > 0);
++    }
++    avtext_print_section_footer(tfc);
++    av_buffer_unref(&packet.opaque_ref);
++    av_frame_free(&frame);
++}
++
+ static int probe_file(AVTextFormatContext *tfc, const char *filename,
+                       const char *print_filename)
+ {
+@@ -2659,8 +2733,20 @@
+     int section_id;
+
+     do_analyze_frames = do_analyze_frames && do_show_streams;
+-    do_read_frames = do_show_frames || do_count_frames || do_analyze_frames;
++    do_read_frames = (do_show_frames && !silo_pq_frame) || do_count_frames || do_analyze_frames;
++    if (silo_pq_frame && (!silo_metadata_first || !do_show_frames || !do_show_streams ||
++                          stream_specifier || video_codec_name)) {
++        av_log(NULL, AV_LOG_ERROR, "-silo_pq_frame needs opening streams, frames and unfiltered packets\n");
++        return AVERROR(EINVAL);
++    }
+     do_read_packets = do_show_packets || do_count_packets;
++
 +    if (silo_metadata_first && (tfc->formatter != &avtextformatter_json || !do_show_packets ||
 +                                do_count_packets || do_read_frames || only_show_first_video_frame)) {
 +        av_log(NULL, AV_LOG_ERROR,
 +               "-silo_metadata_first requires JSON packet output without frames or counts\n");
 +        return AVERROR(EINVAL);
 +    }
-+
+
      ret = open_input_file(&ifile, filename, print_filename);
      if (ret < 0)
-         goto end;
-@@ -2691,7 +2699,7 @@
+@@ -2691,7 +2777,7 @@
              ifile.fmt_ctx->streams[i]->discard = AVDISCARD_ALL;
      }
 
@@ -42,10 +173,13 @@ diff --git a/fftools/ffprobe.c b/fftools/ffprobe.c
          if (do_show_frames && do_show_packets &&
              tfc->formatter->flags & AV_TEXTFORMAT_FLAG_SUPPORTS_MIXED_ARRAY_CONTENT)
              section_id = SECTION_ID_PACKETS_AND_FRAMES;
-@@ -2730,6 +2738,14 @@
+@@ -2730,6 +2816,17 @@
          CHECK_END;
      }
 
++    if (ifile.pq_packet)
++        show_silo_pq_frame(tfc, &ifile);
++
 +    /* Seeking and parsing packets can update codec parameters, including
 +     * an AC-3 stream's bitrate. Report the opening metadata before seeking. */
 +    if (silo_metadata_first) {
@@ -57,19 +191,22 @@ diff --git a/fftools/ffprobe.c b/fftools/ffprobe.c
  end:
      if (ifile.fmt_ctx)
          close_input_file(&ifile);
-@@ -2760,6 +2776,8 @@
+@@ -2760,6 +2857,10 @@
 
      avtext_print_section_header(tfc, NULL, SECTION_ID_PROGRAM_VERSION);
      print_str("version", FFMPEG_VERSION);
 +    if (av_dict_get(selected_entries[SECTION_ID_PROGRAM_VERSION].entries_to_show, "silo_metadata_first", NULL, 0))
 +        print_int("silo_metadata_first", 1);
++    if (av_dict_get(selected_entries[SECTION_ID_PROGRAM_VERSION].entries_to_show, "silo_pq_frame", NULL, 0))
++        print_int("silo_pq_frame", 1);
      print_fmt("copyright", "Copyright (c) %d-%d the FFmpeg developers",
                program_birth_year, CONFIG_THIS_YEAR);
      print_str("compiler_ident", CC_IDENT);
-@@ -3287,6 +3305,7 @@
+@@ -3287,6 +3388,8 @@
      { "show_streams",          OPT_TYPE_FUNC,        0, { .func_arg = &opt_show_streams }, "show streams info" },
      { "show_chapters",         OPT_TYPE_FUNC,        0, { .func_arg = &opt_show_chapters }, "show chapters info" },
      { "count_frames",          OPT_TYPE_BOOL,        0, { &do_count_frames }, "count the number of frames per stream" },
++    { "silo_pq_frame",         OPT_TYPE_BOOL,        0, { &silo_pq_frame }, "show the first buffered HEVC PQ picture before seeking" },
 +    { "silo_metadata_first",   OPT_TYPE_BOOL,        0, { &silo_metadata_first }, "print JSON metadata before reading packets" },
      { "count_packets",         OPT_TYPE_BOOL,        0, { &do_count_packets }, "count the number of packets per stream" },
      { "show_program_version",  OPT_TYPE_FUNC,        0, { .func_arg = &opt_show_program_version },  "show ffprobe version" },

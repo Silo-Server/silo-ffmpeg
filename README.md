@@ -109,11 +109,17 @@ Patch 0014 adds `-silo_metadata_first` to FFprobe. When a scanner asks
 for JSON metadata and a packet interval, this option reports the initial
 stream properties before seeking. That preserves the opening audio
 bitrate on files where it changes later. The option requires packet
-output and does not support frame reports or counts. To check support,
-run the following command and look for a value of 1.
+output. It does not support counts or normal frame reports.
+
+For indexed Matroska, add `-silo_pq_frame` to request a single HEVC PQ
+picture from the opening packet buffer. Include stream and frame fields in
+the JSON request and leave the streams unfiltered. When the first video
+packet cannot establish the frame, run the normal frame probe. Check for
+both options individually by requesting the corresponding version fields.
+A value of 1 means the option is available.
 
 ```bash
-ffprobe -v error -show_entries program_version=silo_metadata_first -of json
+ffprobe -v error -show_entries program_version=silo_metadata_first,silo_pq_frame -of json
 ```
 
 On Linux amd64, Quick Sync on Gen8 through Gen11 uses the bundled Intel
