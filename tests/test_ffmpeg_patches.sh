@@ -343,10 +343,24 @@ test "$("$ffprobe" -cpucount 8 -v error -show_entries stream=width -of default=n
 # A worker creation failure must not close the codec and lose container data.
 "$ffmpeg" -v error -display_rotation:v 90 -i "$tmp/1920x1080.ivf" -c copy "$tmp/rotation.mp4"
 "$ffmpeg" -v error -i "$tmp/1920x1080.ivf" -c copy -metadata:s:v:0 stereo_mode=left_right "$tmp/stereo.webm"
+# The Linux builder runs as root, which is exempt from RLIMIT_NPROC.
+# Inject EAGAIN only into the child probing the tiled VP9 picture.
+if [[ $(uname -s) == Linux ]]; then
+    cc -std=c11 -fPIC -shared -o "$tmp/no-threads.so" -x c - <<'C'
+#include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+
+int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                   void *(*start)(void *), void *arg)
+{
+    fputs("VP9 test refused pthread_create\n", stderr);
+    return EAGAIN;
+}
+C
+fi
 python3 - "$ffprobe" "$tmp" <<'PY'
-import json, pathlib, resource, subprocess, sys
-def no_threads():
-    resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
+import json, os, pathlib, subprocess, sys
 for name, expected in [('rotation.mp4', 'Display Matrix'), ('stereo.webm', 'Stereo 3D')]:
     cmd = [sys.argv[1], '-v', 'error', '-cpucount', '8', '-show_streams', '-show_frames',
            '-read_intervals', '%+#2', '-of', 'json', pathlib.Path(sys.argv[2]) / name]
@@ -355,7 +369,10 @@ for name, expected in [('rotation.mp4', 'Display Matrix'), ('stereo.webm', 'Ster
     assert expected in {s['side_data_type'] for s in data['streams'][0]['side_data_list']}
     assert len(data['frames']) == 2 and all(f.get('side_data_list') for f in data['frames'])
     if sys.platform.startswith('linux'):
-        assert subprocess.check_output(cmd, preexec_fn=no_threads) == normal
+        env = dict(os.environ, LD_PRELOAD=str(pathlib.Path(sys.argv[2], 'no-threads.so').resolve()))
+        restricted = subprocess.run(cmd, env=env, capture_output=True, check=True)
+        assert b'VP9 test refused pthread_create' in restricted.stderr, restricted.stderr
+        assert restricted.stdout == normal
 PY
 
 # A sample entry with an empty hvcC carries its parameter sets in-band.
