@@ -1,0 +1,178 @@
+From: Silo Contributors
+Subject: [PATCH] avcodec/aacenc: count bits without reconstructing every trial
+
+The codebook trellis compares only rates. The fast quantizer also needs
+only rates until it reaches the unit step. Count those bits using the
+same DSP quantizer, table indexes, sign bits and escape rules. Keep the
+full distortion calculation for the unit steps and final coding.
+
+Scale only the current window group in the trellis. Cache cbrtf values
+for the 13 bit escape range in each encoder. The decoder table uses
+different rounding, so it cannot replace the encoder calculation.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/libavcodec/aacenc_quantization.h b/libavcodec/aacenc_quantization.h
+--- a/libavcodec/aacenc_quantization.h
++++ b/libavcodec/aacenc_quantization.h
+@@ -31,6 +31,7 @@
+ #include <stddef.h>
+
+ #include "aacenc.h"
++#include "aacenc_utils.h"
+ #include "put_bits.h"
+
+
+@@ -49,18 +50,54 @@
+                                             cb, lambda, uplim, bits, energy);
+ }
+
+-static inline int quantize_band_cost_bits(struct AACEncContext *s, const float *in,
+-                                const float *scaled, int size, int scale_idx,
+-                                int cb, const float lambda, const float uplim,
+-                                int *bits, float *energy)
++/* Count the spectral bits without reconstructing the coefficients. Both
++ * the codebook trellis and the coarse scalefactor search only need rate. */
++static inline int quantize_band_cost_bits(AACEncContext *s, const float *in,
++                                          const float *scaled, int size, int scale_idx,
++                                          int cb)
+ {
+-    int auxbits;
+-    ff_quantize_and_encode_band_cost(s, NULL, in, NULL, scaled, size, scale_idx,
+-                                     cb, 0.0f, uplim, &auxbits, energy);
+-    if (bits) {
+-        *bits = auxbits;
++    const int q_idx = POW_SF2_ZERO - scale_idx + SCALE_ONE_POS - SCALE_DIV_512;
++    const int is_signed = cb <= 2 || cb == 5 || cb == 6;
++    /* Both signed tables have 81 entries. The all zero vector has
++     * index 40 for both base 3 quads and base 9 pairs. */
++    const int offset = is_signed ? 40 : 0;
++    const int *q = s->qcoefs;
++    int bits = 0;
++
++    if (!cb || cb >= RESERVED_BT)
++        return 0;
++
++    s->aacdsp.quant_bands(s->qcoefs, in, scaled, size, is_signed, aac_cb_maxval[cb],
++                          ff_aac_pow34sf_tab[q_idx], ROUND_STANDARD);
++    if (cb < FIRST_PAIR_BT) {
++        for (int i = 0; i < size; i += 4) {
++            int idx = q[i] * 27 + q[i+1] * 9 + q[i+2] * 3 + q[i+3] + offset;
++            bits += ff_aac_spectral_bits[cb-1][idx];
++        }
++    } else {
++        for (int i = 0; i < size; i += 2) {
++            int idx = q[i] * aac_cb_range[cb] + q[i+1] + offset;
++            bits += ff_aac_spectral_bits[cb-1][idx];
++        }
+     }
+-    return auxbits;
++    /* Unsigned codebooks carry a sign bit for each nonzero entry. */
++    if (!is_signed)
++        for (int i = 0; i < size; i++)
++            bits += !!q[i];
++    if (cb == ESC_BT) {
++        const float Q = ff_aac_pow2sf_tab[q_idx];
++        const float IQ = ff_aac_pow2sf_tab[POW_SF2_ZERO + scale_idx - SCALE_ONE_POS + SCALE_DIV_512];
++        for (int i = 0; i < size; i++) {
++            if (q[i] == 16) {
++                float t = fabsf(in[i]);
++                if (t >= 165140.0f * IQ)
++                    bits += 21;
++                else
++                    bits += av_log2(av_clip_uintp2(quant(t, Q, ROUND_STANDARD), 13)) * 2 - 4 + 1;
++            }
++        }
++    }
++    return bits;
+ }
+
+ #include "aacenc_quantization_misc.h"
+diff --git a/libavcodec/aaccoder_trellis.h b/libavcodec/aaccoder_trellis.h
+--- a/libavcodec/aaccoder_trellis.h
++++ b/libavcodec/aaccoder_trellis.h
+@@ -70,8 +70,9 @@
+     float next_minbits = INFINITY;
+     int next_mincb = 0;
+
+-    s->aacdsp.abs_pow34(s->scoefs, sce->coeffs, 1024);
+     start = win*128;
++    s->aacdsp.abs_pow34(s->scoefs + start, sce->coeffs + start,
++                        group_len * (1024 / sce->ics.num_windows));
+     for (cb = 0; cb < CB_TOT_ALL; cb++) {
+         path[0][cb].cost     = run_bits+4;
+         path[0][cb].prev_idx = -1;
+@@ -126,8 +127,7 @@
+                     bits += quantize_band_cost_bits(s, &sce->coeffs[start + w*128],
+                                                &s->scoefs[start + w*128], size,
+                                                sce->sf_idx[win*16+swb],
+-                                               aac_cb_out_map[cb],
+-                                               0, INFINITY, NULL, NULL);
++                                               aac_cb_out_map[cb]);
+                 }
+                 cost_stay_here = path[swb][cb].cost + bits;
+                 cost_get_here  = minbits            + bits + run_bits + 4;
+diff --git a/libavcodec/aacenc.h b/libavcodec/aacenc.h
+--- a/libavcodec/aacenc.h
++++ b/libavcodec/aacenc.h
+@@ -216,6 +216,7 @@
+     AACQuantizeBandCostCacheEntry quantize_band_cost_cache[256][128]; ///< memoization area for quantize_band_cost
+
+     AACEncDSPContext aacdsp;
++    float escape_cbrt[1 << 13]; ///< cbrtf for every possible escape value
+
+     struct {
+         float *samples;
+diff --git a/libavcodec/aaccoder.c b/libavcodec/aaccoder.c
+--- a/libavcodec/aaccoder.c
++++ b/libavcodec/aaccoder.c
+@@ -137,7 +137,7 @@
+                         curbits += 21;
+                     } else {
+                         int c = av_clip_uintp2(quant(t, Q, ROUNDING), 13);
+-                        quantized = c*cbrtf(c)*IQ;
++                        quantized = c * s->escape_cbrt[c] * IQ;
+                         curbits += av_log2(c)*2 - 4 + 1;
+                     }
+                 } else {
+@@ -431,13 +431,21 @@
+                     cb = find_min_book(maxvals[w*16+g], sce->sf_idx[w*16+g]);
+                     for (w2 = 0; w2 < sce->ics.group_len[w]; w2++) {
+                         int b;
+-                        dist += quantize_band_cost_cached(s, w + w2, g,
+-                                                          coefs + w2*128,
+-                                                          scaled + w2*128,
+-                                                          sce->ics.swb_sizes[g],
+-                                                          sce->sf_idx[w*16+g],
+-                                                          cb, 1.0f, INFINITY,
+-                                                          &b, NULL, 0);
++                        /* The first search starts with scalefactors <= 199.
++                         * Every coarse step keeps them below 218, so the
++                         * unit step will revisit each nonzero band before
++                         * the outer loop reads its distortion. */
++                        if (qstep > 1)
++                            b = quantize_band_cost_bits(s, coefs + w2*128, scaled + w2*128,
++                                                        sce->ics.swb_sizes[g], sce->sf_idx[w*16+g], cb);
++                        else
++                            dist += quantize_band_cost_cached(s, w + w2, g,
++                                                              coefs + w2*128,
++                                                              scaled + w2*128,
++                                                              sce->ics.swb_sizes[g],
++                                                              sce->sf_idx[w*16+g],
++                                                              cb, 1.0f, INFINITY,
++                                                              &b, NULL, 0);
+                         bits += b;
+                     }
+                     dists[w*16+g] = dist - bits;
+diff --git a/libavcodec/aacenc.c b/libavcodec/aacenc.c
+--- a/libavcodec/aacenc.c
++++ b/libavcodec/aacenc.c
+@@ -1271,6 +1271,8 @@
+
+     // Initialize static tables
+     ff_aac_float_common_init();
++    for (i = 0; i < FF_ARRAY_ELEMS(s->escape_cbrt); i++)
++        s->escape_cbrt[i] = cbrtf(i);
+
+     if ((ret = dsp_init(avctx, s)) < 0)
+         return ret;

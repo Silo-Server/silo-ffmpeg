@@ -306,8 +306,13 @@ RUN set -eux; \
        } > "$LIC/SOURCE"
 
 # Run codec regressions with the same static libraries and CLI as the release.
-COPY tests/test_decoders.c tests/test_ffmpeg_patches.sh /build/silo-overlay/tests/
+COPY tests/test_decoders.c tests/test_ffmpeg_patches.sh tests/test_aac_bits.c /build/silo-overlay/tests/
 RUN export PKG_CONFIG_PATH=/opt/silo-ffmpeg/lib/pkgconfig && \
+    gcc -std=gnu17 -O2 -Wall -Wextra -Werror -DHAVE_AV_CONFIG_H -isystem . \
+        -c /build/silo-overlay/tests/test_aac_bits.c -o /tmp/test_aac_bits.o && \
+    gcc -flto=auto /tmp/test_aac_bits.o \
+        $(pkg-config --static --libs libavcodec libavutil) -o /tmp/test_aac_bits && \
+    /tmp/test_aac_bits && \
     gcc -std=c11 -O2 -Wall -Wextra -Werror -I/opt/silo-ffmpeg/include \
         -c /build/silo-overlay/tests/test_decoders.c -o /tmp/test_decoders.o && \
     gcc -flto=auto /tmp/test_decoders.o \
