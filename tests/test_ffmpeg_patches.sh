@@ -251,3 +251,93 @@ for fmt in rgb24 yuv420p10le; do
         -frames:v 1 -c:v libx264 "$tmp/$fmt.mp4"
     test "$(probe stream=codec_name "$tmp/$fmt.mp4")" = h264
 done
+
+# A failed worker must not publish a partial fragment before its replacement
+# starts. End the input with a short raw frame to fail before or after a cut.
+check_hls_tail() {
+    local dir="$tmp/hls-$1" frames=$2 extra=$3
+    shift 3
+    mkdir -p "$dir"
+    head -c "$((frames * 160 * 96 * 3 / 2 + extra))" /dev/zero > "$dir/in.yuv"
+    if "$ffmpeg" -nostdin -hide_banner -v error -xerror "$@" \
+        -f rawvideo -framerate 10 -video_size 160x96 -pix_fmt yuv420p -threads 1 -i "$dir/in.yuv" \
+        -c:v libx264 -threads:v 1 -bf 0 -tune zerolatency -g 20 -f hls -hls_segment_type fmp4 \
+        -hls_time 2 -hls_flags independent_segments+temp_file -hls_segment_filename "$dir/%d.m4s" \
+        "$dir/out.m3u8" 2>"$dir/errors"; then
+        test "$extra" = 0
+    else
+        test "$extra" != 0
+        grep -q 'corrupt input packet' "$dir/errors"
+    fi
+}
+check_hls_tail original 26 34
+test -s "$tmp/hls-original/1.m4s"
+check_hls_tail late 26 34 -abort_on partial_hls
+cmp "$tmp/hls-original/0.m4s" "$tmp/hls-late/0.m4s"
+test ! -e "$tmp/hls-late/1.m4s"
+grep -qx '0.m4s' "$tmp/hls-late/out.m3u8"
+if grep -Eq '1\.m4s|ENDLIST' "$tmp/hls-late/out.m3u8"; then exit 1; fi
+check_hls_tail early 7 34 -abort_on partial_hls
+test ! -e "$tmp/hls-early/0.m4s"
+test ! -e "$tmp/hls-early/out.m3u8"
+check_hls_tail short 7 0 -abort_on partial_hls
+test -s "$tmp/hls-short/0.m4s"
+grep -q '#EXT-X-ENDLIST' "$tmp/hls-short/out.m3u8"
+
+# A failed replacement may use names from an existing stream. Even its init
+# segment must remain usable until the first cut.
+test -s "$tmp/hls-short/init.mp4"
+cp "$tmp/hls-short/init.mp4" "$tmp/prior.mp4"
+cp "$tmp/hls-short/out.m3u8" "$tmp/prior.m3u8"
+cp "$tmp/hls-short/0.m4s" "$tmp/prior.m4s"
+check_hls_tail short 7 34 -y -abort_on partial_hls
+cmp "$tmp/prior.mp4" "$tmp/hls-short/init.mp4"
+cmp "$tmp/prior.m3u8" "$tmp/hls-short/out.m3u8"
+cmp "$tmp/prior.m4s" "$tmp/hls-short/0.m4s"
+
+# A decoder can finish without producing a picture. Audio packets alone
+# must not cause a video playlist with a zero duration to appear.
+if "$ffmpeg" -v error -nostdin -abort_on partial_hls \
+    -f lavfi -i 'testsrc2=size=160x96:rate=10:duration=0.5' \
+    -f lavfi -i 'sine=duration=0.5' -vf 'select=0' -c:v libx264 -c:a aac \
+    -f hls -hls_flags temp_file "$tmp/empty.m3u8" 2>"$tmp/empty.log"; then
+    exit 1
+fi
+grep -q 'Empty output stream' "$tmp/empty.log"
+test ! -e "$tmp/empty.m3u8"
+test ! -e "$tmp/empty0.ts"
+
+# Queue audio at longer intervals than the HLS target. FFmpeg must not
+# flush a second video segment with truncated audio during error cleanup.
+interleaved() {
+    local out="$tmp/$1" filter=$2
+    mkdir "$out"
+    "$ffmpeg" -nostdin -v error -filter_complex_threads 1 -abort_on partial_hls \
+        -f lavfi -i 'testsrc2=size=160x96:rate=10:duration=5.2[out0];sine=sample_rate=48000:duration=5.2[out1]' \
+        -filter_complex "[0:v]${filter}[video];[0:a]asetnsamples=n=120000:p=0[audio]" \
+        -map '[video]' -map '[audio]' -c:v libx264 -threads:v 1 -g 20 -bf 0 -tune zerolatency \
+        -c:a aac -threads:a 1 -f hls -hls_segment_type fmp4 -hls_time 2 -hls_flags temp_file \
+        -hls_segment_filename "$out/%d.m4s" "$out/out.m3u8" 2>"$out/errors"
+}
+interleaved complete null
+if interleaved interrupted "scale=w='if(gte(n,46),NAN,iw)':h=ih:eval=frame"; then exit 1; fi
+grep -q 'Error when evaluating' "$tmp/interrupted/errors"
+cmp "$tmp/complete/0.m4s" "$tmp/interrupted/0.m4s"
+# Scheduling can let the entire second segment finish before the error.
+if test -e "$tmp/interrupted/1.m4s"; then
+    cmp "$tmp/complete/1.m4s" "$tmp/interrupted/1.m4s"
+fi
+if grep -q ENDLIST "$tmp/interrupted/out.m3u8"; then exit 1; fi
+
+# Reject a new playlist after its first cut. The prior stream must still
+# decode with the original init and first segment.
+mkdir "$tmp/hls-short/out.m3u8.tmp"
+if "$ffmpeg" -nostdin -y -v error -abort_on partial_hls \
+    -f lavfi -i 'testsrc2=size=128x72:rate=10:duration=2.6' \
+    -c:v libx264 -threads:v 1 -g 20 -bf 0 -tune zerolatency -f hls -hls_segment_type fmp4 \
+    -hls_time 2 -hls_flags temp_file -hls_segment_filename "$tmp/hls-short/%d.m4s" \
+    "$tmp/hls-short/out.m3u8" 2>"$tmp/blocked.log"; then exit 1; fi
+grep -q 'Error muxing a packet' "$tmp/blocked.log"
+cmp "$tmp/prior.mp4" "$tmp/hls-short/init.mp4"
+cmp "$tmp/prior.m3u8" "$tmp/hls-short/out.m3u8"
+cmp "$tmp/prior.m4s" "$tmp/hls-short/0.m4s"

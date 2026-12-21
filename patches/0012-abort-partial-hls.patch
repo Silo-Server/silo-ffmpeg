@@ -1,0 +1,632 @@
+From: Silo Contributors
+Subject: [PATCH] fftools: keep failed HLS fragments out of the playlist
+
+An HLS trailer normally publishes the last, possibly short, segment.
+After a conversion error that file can contain just a few frames. A
+player can fetch it before the replacement transcode has started.
+
+With -abort_on partial_hls, discard the tail on scheduler errors,
+termination signals or an empty video stream for local HLS with
+temp_file and separate segments.
+Publish the local fMP4 init only with the first cut, and use a temporary
+file to protect existing streams during a retry. Keep the CLI defaults.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/fftools/ffmpeg.h b/fftools/ffmpeg.h
+--- a/fftools/ffmpeg.h
++++ b/fftools/ffmpeg.h
+@@ -562,6 +562,7 @@
+
+ #define ABORT_ON_FLAG_EMPTY_OUTPUT        (1 <<  0)
+ #define ABORT_ON_FLAG_EMPTY_OUTPUT_STREAM (1 <<  1)
++#define ABORT_ON_FLAG_PARTIAL_HLS         (1 <<  2)
+
+ enum EncStatsType {
+     ENC_STATS_LITERAL = 0,
+@@ -929,7 +930,7 @@
+  */
+ int of_stream_init(OutputFile *of, OutputStream *ost,
+                    const AVCodecContext *enc_ctx);
+-int of_write_trailer(OutputFile *of);
++int of_write_trailer(OutputFile *of, int failed);
+ int of_open(const OptionsContext *o, const char *filename, Scheduler *sch);
+ void of_free(OutputFile **pof);
+
+diff --git a/fftools/ffmpeg_opt.c b/fftools/ffmpeg_opt.c
+--- a/fftools/ffmpeg_opt.c
++++ b/fftools/ffmpeg_opt.c
+@@ -497,6 +497,7 @@
+         { "abort_on"           , NULL, 0, AV_OPT_TYPE_FLAGS, { .i64 = 0 }, INT64_MIN, (double)INT64_MAX,   .unit = "flags" },
+         { "empty_output"       , NULL, 0, AV_OPT_TYPE_CONST, { .i64 = ABORT_ON_FLAG_EMPTY_OUTPUT        }, .unit = "flags" },
+         { "empty_output_stream", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = ABORT_ON_FLAG_EMPTY_OUTPUT_STREAM }, .unit = "flags" },
++        { "partial_hls"        , NULL, 0, AV_OPT_TYPE_CONST, { .i64 = ABORT_ON_FLAG_PARTIAL_HLS         }, .unit = "flags" },
+         { NULL },
+     };
+     static const AVClass class = {
+diff --git a/fftools/ffmpeg.c b/fftools/ffmpeg.c
+--- a/fftools/ffmpeg.c
++++ b/fftools/ffmpeg.c
+@@ -886,7 +886,7 @@
+  */
+ static int transcode(Scheduler *sch)
+ {
+-    int ret = 0;
++    int ret = 0, failed;
+     int64_t timer_start, transcode_ts = 0;
+
+     print_stream_maps();
+@@ -919,10 +919,11 @@
+     }
+
+     ret = sch_stop(sch, &transcode_ts);
++    failed = ret < 0 || received_nb_signals;
+
+     /* write the trailer if needed */
+     for (int i = 0; i < nb_output_files; i++) {
+-        int err = of_write_trailer(output_files[i]);
++        int err = of_write_trailer(output_files[i], failed);
+         ret = err_merge(ret, err);
+     }
+
+diff --git a/fftools/ffmpeg_mux.c b/fftools/ffmpeg_mux.c
+--- a/fftools/ffmpeg_mux.c
++++ b/fftools/ffmpeg_mux.c
+@@ -30,6 +30,7 @@
+ #include "libavutil/intreadwrite.h"
+ #include "libavutil/log.h"
+ #include "libavutil/mem.h"
++#include "libavutil/opt.h"
+ #include "libavutil/time.h"
+ #include "libavutil/timestamp.h"
+
+@@ -559,6 +560,14 @@
+     AVFormatContext *fc = mux->fc;
+     int ret;
+
++    /* Arm this before opening the muxer. A failed replacement must not
++     * truncate the initialization segment of an existing stream. */
++    if ((abort_on_flags & ABORT_ON_FLAG_PARTIAL_HLS) && !strcmp(fc->oformat->name, "hls")) {
++        ret = av_opt_set_int(fc->priv_data, "silo_hls_guard", 1, 0);
++        if (ret < 0)
++            return ret;
++    }
++
+     ret = avformat_write_header(fc, &mux->opts);
+     if (ret < 0) {
+         av_log(mux, AV_LOG_ERROR, "Could not write header (incorrect codec "
+@@ -649,7 +658,7 @@
+     return 0;
+ }
+
+-static int check_written(OutputFile *of)
++static int check_written(OutputFile *of, int protect_hls)
+ {
+     int64_t total_packets_written = 0;
+     int pass1_used = 1;
+@@ -667,7 +676,8 @@
+             pass1_used = 0;
+
+         if (!packets_written &&
+-            (abort_on_flags & ABORT_ON_FLAG_EMPTY_OUTPUT_STREAM)) {
++            ((abort_on_flags & ABORT_ON_FLAG_EMPTY_OUTPUT_STREAM) ||
++             (protect_hls && ost->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO))) {
+             av_log(ost, AV_LOG_FATAL, "Empty output stream\n");
+             ret = err_merge(ret, AVERROR(EINVAL));
+         }
+@@ -754,10 +764,11 @@
+            overhead);
+ }
+
+-int of_write_trailer(OutputFile *of)
++int of_write_trailer(OutputFile *of, int failed)
+ {
+     Muxer *mux = mux_from_of(of);
+     AVFormatContext *fc = mux->fc;
++    int64_t protect_hls = 0;
+     int ret, mux_result = 0;
+
+     if (!mux->header_written) {
+@@ -767,6 +778,23 @@
+         return AVERROR(EINVAL);
+     }
+
++    /* Check before the trailer publishes the tail. Some decoders exit
++     * successfully with audio packets but no decoded pictures. */
++    if ((abort_on_flags & ABORT_ON_FLAG_PARTIAL_HLS) && !strcmp(fc->oformat->name, "hls")) {
++        ret = av_opt_get_int(fc->priv_data, "silo_hls_guard", 0, &protect_hls);
++        if (ret < 0)
++            return ret;
++    }
++    if (protect_hls) {
++        mux_result = check_written(of, 1);
++        if (failed || mux_result < 0) {
++            // Drop interleaved packets as well as the uncommitted tail.
++            ret = av_opt_set_int(fc->priv_data, "silo_hls_guard", 2, 0);
++            if (ret < 0)
++                return ret;
++        }
++    }
++
+     ret = av_write_trailer(fc);
+     if (ret < 0) {
+         av_log(mux, AV_LOG_ERROR, "Error writing trailer: %s\n", av_err2str(ret));
+@@ -786,8 +814,8 @@
+     mux_final_stats(mux);
+
+     // check whether anything was actually written
+-    ret = check_written(of);
+-    mux_result = err_merge(mux_result, ret);
++    if (!protect_hls)
++        mux_result = err_merge(mux_result, check_written(of, 0));
+
+     return mux_result;
+ }
+diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
+--- a/libavformat/hlsenc.c
++++ b/libavformat/hlsenc.c
+@@ -117,6 +117,11 @@
+     SEGMENT_TYPE_FMP4,
+ } SegmentType;
+
++typedef struct PendingHLSFile {
++    char *path;
++    char *backup;
++} PendingHLSFile;
++
+ typedef struct VariantStream {
+     unsigned var_stream_idx;
+     unsigned number;
+@@ -129,6 +134,9 @@
+     int init_range_length;
+     uint8_t *temp_buffer;
+     uint8_t *init_buffer;
++    char *init_tmp;
++    PendingHLSFile pending_init;
++    PendingHLSFile pending_segment;
+
+     AVFormatContext *avf;
+     AVFormatContext *vtt_avf;
+@@ -261,6 +269,8 @@
+     AVIOContext *http_delete;
+     int64_t timeout;
+     int ignore_io_errors;
++    int silo_guard; /* 1: protect local writes, 2: also discard packets during trailer drain */
++    int write_error;
+     char *headers;
+     int has_default_key; /* has DEFAULT field of var_stream_map */
+     int has_video_m3u8; /* has video stream m3u8 list */
+@@ -770,6 +780,45 @@
+     return 0;
+ }
+
++static int local_output(const char *url)
++{
++    const char *proto = url ? avio_find_protocol_name(url) : NULL;
++    return proto && !strcmp(proto, "file");
++}
++
++/* A replacement may share its init file with earlier, playable segments.
++ * Do not truncate that file at startup. For a deferred local init, publish
++ * the complete buffer only after the write and close have both succeeded. */
++static int write_init_buffer(AVFormatContext *s, VariantStream *vs,
++                             const uint8_t *buffer, int size)
++{
++    AVIOContext *out = NULL;
++    char *tmp;
++    int ret;
++
++    if (vs->out) {
++        avio_write(vs->out, buffer, size);
++        return 0;
++    }
++
++    tmp = av_asprintf("%s.tmp", vs->base_output_dirname);
++    if (!tmp)
++        return AVERROR(ENOMEM);
++    ret = hlsenc_io_open(s, &out, tmp, NULL);
++    if (ret >= 0) {
++        avio_write(out, buffer, size);
++        ret = ff_format_io_close(s, &out);
++        if (ret >= 0) {
++            // Hold the init until the first media segment has also succeeded.
++            vs->init_tmp = tmp;
++            return 0;
++        }
++        ffurl_delete(tmp);
++    }
++    av_free(tmp);
++    return ret;
++}
++
+ static int hls_mux_init(AVFormatContext *s, VariantStream *vs)
+ {
+     AVDictionary *options = NULL;
+@@ -853,7 +902,7 @@
+         set_http_options(s, &options, hls);
+         if (byterange_mode) {
+             ret = hlsenc_io_open(s, &vs->out, vs->basename, &options);
+-        } else {
++        } else if (!hls->silo_guard) {
+             ret = hlsenc_io_open(s, &vs->out, vs->base_output_dirname, &options);
+         }
+         av_dict_free(&options);
+@@ -1300,8 +1349,73 @@
+     }
+ }
+
+-static int hls_rename_temp_file(AVFormatContext *s, AVFormatContext *oc)
+-{
++/* Silo retries can reuse file names. Keep a link to the old inode until
++ * the playlist is in place. A fresh cut needs no backup or data copy. */
++static void finish_hls_file(AVFormatContext *s, PendingHLSFile *f, int rollback)
++{
++    if (!f->path)
++        return;
++    if (rollback) {
++        if (f->backup)
++            ff_rename(f->backup, f->path, s);
++        else
++            ffurl_delete(f->path);
++    } else if (f->backup) {
++        ffurl_delete(f->backup);
++    }
++    av_freep(&f->backup);
++    av_freep(&f->path);
++}
++
++static int publish_hls_file(AVFormatContext *s, PendingHLSFile *f,
++                            const char *tmp, const char *path)
++{
++    HLSContext *hls = s->priv_data;
++    int ret;
++
++    // A VOD playlist is written only at the end, not after each cut.
++    if (hls->pl_type == PLAYLIST_TYPE_VOD)
++        return ff_rename(tmp, path, s);
++
++    // A pending file must be committed or rolled back before reuse.
++    if (f->path)
++        return AVERROR(EINVAL);
++    f->path = av_strdup(path);
++    if (!f->path)
++        return AVERROR(ENOMEM);
++    ret = avio_check(path, 0);
++    if (ret >= 0) {
++#if HAVE_UNISTD_H && !defined(_WIN32)
++        const char *file = path;
++        av_strstart(path, "file:", &file);
++        f->backup = av_asprintf("%s.%08x.tmp", file, av_get_random_seed());
++        if (!f->backup) {
++            av_freep(&f->path);
++            return AVERROR(ENOMEM);
++        }
++        if (link(file, f->backup) < 0) {
++            ret = AVERROR(errno);
++            av_freep(&f->backup);
++            av_freep(&f->path);
++            return ret;
++        }
++#else
++        // No POSIX link. Never unlink an existing destination on rollback.
++        av_freep(&f->path);
++#endif
++    } else if (ret != AVERROR(ENOENT)) {
++        av_freep(&f->path);
++        return ret;
++    }
++    ret = ff_rename(tmp, path, s);
++    if (ret < 0)
++        finish_hls_file(s, f, 0);
++    return ret;
++}
++
++static int hls_rename_temp_file(AVFormatContext *s, AVFormatContext *oc, VariantStream *vs)
++{
++    HLSContext *hls = s->priv_data;
+     size_t len = strlen(oc->url);
+     char *final_filename = av_strdup(oc->url);
+     int ret;
+@@ -1309,7 +1423,20 @@
+     if (!final_filename)
+         return AVERROR(ENOMEM);
+     final_filename[len-4] = '\0';
+-    ret = ff_rename(oc->url, final_filename, s);
++    if (hls->silo_guard) {
++        ret = 0;
++        if (vs->init_tmp) {
++            ret = publish_hls_file(s, &vs->pending_init, vs->init_tmp, vs->base_output_dirname);
++            if (ret >= 0)
++                av_freep(&vs->init_tmp);
++        }
++        if (ret >= 0)
++            ret = publish_hls_file(s, &vs->pending_segment, oc->url, final_filename);
++        if (ret < 0)
++            ffurl_delete(oc->url);
++    } else {
++        ret = ff_rename(oc->url, final_filename, s);
++    }
+     oc->url[len-4] = '\0';
+     av_freep(&final_filename);
+     return ret;
+@@ -1659,6 +1786,31 @@
+
+ fail:
+     av_dict_free(&options);
++    if (hls->silo_guard) {
++        int err = ff_format_io_close(s, &vs->out);
++        int sub_err = ff_format_io_close(s, &hls->sub_m3u8_out);
++        if (ret < 0)
++            return ret;
++        if (err < 0 || sub_err < 0) {
++            ffurl_delete(temp_filename);
++            return err < 0 ? err : sub_err;
++        }
++        if (vs->vtt_m3u8_name) {
++            ret = ff_rename(temp_vtt_filename, vs->vtt_m3u8_name, s);
++            if (ret < 0)
++                return ret;
++        }
++        ret = ff_rename(temp_filename, vs->m3u8_name, s);
++        if (ret < 0) {
++            ffurl_delete(temp_filename);
++            return ret;
++        }
++        finish_hls_file(s, &vs->pending_init, 0);
++        finish_hls_file(s, &vs->pending_segment, 0);
++        if (hls->master_pl_name && create_master_playlist(s, vs, last) < 0)
++            av_log(s, AV_LOG_WARNING, "Master playlist creation failed\n");
++        return 0;
++    }
+     ret = hlsenc_io_close(s, byterange_mode ? &hls->m3u8_out : &vs->out, temp_filename);
+     if (ret < 0) {
+         return ret;
+@@ -2369,6 +2521,10 @@
+     AVDictionary *options = NULL;
+     int ret = 0;
+
++    // A local init is already present after the first successful rename.
++    if (hls->silo_guard)
++        return 0;
++
+     set_http_options(s, &options, hls);
+     ret = hlsenc_io_open(s, &vs->out, vs->base_output_dirname, &options);
+     av_dict_free(&options);
+@@ -2411,7 +2567,7 @@
+
+     return ret;
+ }
+-static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
++static int hls_write_packet_internal(AVFormatContext *s, AVPacket *pkt)
+ {
+     HLSContext *hls = s->priv_data;
+     AVFormatContext *oc = NULL;
+@@ -2515,13 +2671,17 @@
+         if (hls->segment_type == SEGMENT_TYPE_FMP4) {
+             if (!vs->init_range_length) {
+                 range_length = avio_close_dyn_buf(oc->pb, &vs->init_buffer);
+-                if (range_length <= 0)
+-                    return AVERROR(EINVAL);
+-                avio_write(vs->out, vs->init_buffer, range_length);
++                oc->pb = NULL;
++                ret = range_length > 0 ? write_init_buffer(s, vs, vs->init_buffer, range_length)
++                                       : AVERROR(EINVAL);
++                if (ret < 0)
++                    return ret;
+                 if (!hls->resend_init_file)
+                     av_freep(&vs->init_buffer);
+                 vs->init_range_length = range_length;
+-                avio_open_dyn_buf(&oc->pb);
++                ret = avio_open_dyn_buf(&oc->pb);
++                if (ret < 0)
++                    return ret;
+                 vs->packets_written = 0;
+                 vs->start_pos = range_length;
+                 if (!byterange_mode) {
+@@ -2590,7 +2750,16 @@
+                     return ret;
+                 }
+                 vs->size = range_length;
+-                ret = hlsenc_io_close(s, &vs->out, filename);
++                if (hls->silo_guard) {
++                    ret = ff_format_io_close(s, &vs->out);
++                    if (ret < 0) {
++                        ffurl_delete(oc->url);
++                        av_dict_free(&options);
++                        av_freep(&filename);
++                        return ret;
++                    }
++                } else
++                    ret = hlsenc_io_close(s, &vs->out, filename);
+                 if (ret < 0) {
+                     av_log(s, AV_LOG_WARNING, "upload segment failed,"
+                            " will retry with a new http session.\n");
+@@ -2606,8 +2775,11 @@
+                 av_freep(&filename);
+             }
+
+-            if (use_temp_file)
+-                hls_rename_temp_file(s, oc);
++            if (use_temp_file) {
++                int err = hls_rename_temp_file(s, oc, vs);
++                if (err < 0 && hls->silo_guard)
++                    return err;
++            }
+         }
+
+         if (ret < 0)
+@@ -2630,6 +2802,10 @@
+         // if we're building a VOD playlist, skip writing the manifest multiple times, and just wait until the end
+         if (hls->pl_type != PLAYLIST_TYPE_VOD) {
+             if ((ret = hls_window(s, 0, vs)) < 0) {
++                if (hls->silo_guard) {
++                    av_free(old_filename);
++                    return ret;
++                }
+                 av_log(s, AV_LOG_WARNING, "upload playlist failed, will retry with a new http session.\n");
+                 ff_format_io_close(s, &vs->out);
+                 if ((ret = hls_window(s, 0, vs)) < 0) {
+@@ -2694,6 +2870,24 @@
+     return ret;
+ }
+
++/* The interleaver can still call write_packet from av_write_trailer.
++ * It must not retry a failed cut or construct another segment after an
++ * encoder failure. The remaining audio and video may have different ends. */
++static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
++{
++    HLSContext *hls = s->priv_data;
++    int ret;
++
++    if (hls->write_error)
++        return hls->write_error;
++    if (hls->silo_guard == 2)
++        return 0;
++    ret = hls_write_packet_internal(s, pkt);
++    if (ret < 0 && hls->silo_guard)
++        hls->write_error = ret;
++    return ret;
++}
++
+ static void hls_deinit(AVFormatContext *s)
+ {
+     HLSContext *hls = s->priv_data;
+@@ -2709,10 +2903,22 @@
+         av_freep(&vs->vtt_basename);
+         av_freep(&vs->vtt_m3u8_name);
+
++        /* An aborted run or a failed init can bypass trailer cleanup. */
++        if (vs->vtt_avf)
++            ff_format_io_close(s, &vs->vtt_avf->pb);
++        if (vs->avf)
++            ffio_free_dyn_buf(&vs->avf->pb);
++        ff_format_io_close(s, &vs->out);
+         avformat_free_context(vs->vtt_avf);
+         avformat_free_context(vs->avf);
+-        if (hls->resend_init_file)
+-            av_freep(&vs->init_buffer);
++        av_freep(&vs->temp_buffer);
++        av_freep(&vs->init_buffer);
++        if (vs->init_tmp) {
++            ffurl_delete(vs->init_tmp);
++            av_freep(&vs->init_tmp);
++        }
++        finish_hls_file(s, &vs->pending_segment, 1);
++        finish_hls_file(s, &vs->pending_init, 1);
+         hls_free_segments(vs->segments);
+         hls_free_segments(vs->old_segments);
+         av_freep(&vs->m3u8_name);
+@@ -2742,11 +2948,20 @@
+     AVDictionary *options = NULL;
+     int range_length, byterange_mode;
+
++    if (hls->write_error)
++        return hls->write_error;
++
+     for (i = 0; i < hls->nb_varstreams; i++) {
+         char *filename = NULL;
+         vs = &hls->var_streams[i];
+         oc = vs->avf;
+         vtt_oc = vs->vtt_avf;
++
++        /* Never publish a failed transcode's uncommitted buffer as a
++         * complete segment. Leave the live playlist at the last cut.
++         * hls_deinit will free the child muxers. */
++        if (hls->silo_guard == 2)
++            continue;
+         old_filename = av_strdup(oc->url);
+         use_temp_file = 0;
+
+@@ -2773,10 +2988,16 @@
+                 av_write_frame(oc, NULL); /* Flush any buffered data */
+
+                 range_length = avio_close_dyn_buf(oc->pb, &buffer);
+-                avio_write(vs->out, buffer, range_length);
++                oc->pb = NULL;
++                ret = range_length > 0 ? write_init_buffer(s, vs, buffer, range_length)
++                                       : AVERROR(EINVAL);
+                 av_freep(&buffer);
++                if (ret < 0)
++                    goto failed;
+                 vs->init_range_length = range_length;
+-                avio_open_dyn_buf(&oc->pb);
++                ret = avio_open_dyn_buf(&oc->pb);
++                if (ret < 0)
++                    goto failed;
+                 vs->packets_written = 0;
+                 vs->start_pos = range_length;
+                 byterange_mode = (hls->flags & HLS_SINGLE_FILE) || (hls->max_seg_size > 0);
+@@ -2801,7 +3022,14 @@
+             goto failed;
+
+         vs->size = range_length;
+-        ret = hlsenc_io_close(s, &vs->out, filename);
++        if (hls->silo_guard) {
++            ret = ff_format_io_close(s, &vs->out);
++            if (ret < 0) {
++                ffurl_delete(oc->url);
++                goto failed;
++            }
++        } else
++            ret = hlsenc_io_close(s, &vs->out, filename);
+         if (ret < 0) {
+             av_log(s, AV_LOG_WARNING, "upload segment failed, will retry with a new http session.\n");
+             ff_format_io_close(s, &vs->out);
+@@ -2825,6 +3053,10 @@
+         av_freep(&vs->temp_buffer);
+         av_dict_free(&options);
+         av_freep(&filename);
++        if (ret < 0 && hls->silo_guard) {
++            av_free(old_filename);
++            return ret;
++        }
+         av_write_trailer(oc);
+         if (oc->url[0]) {
+             proto = avio_find_protocol_name(oc->url);
+@@ -2833,8 +3065,10 @@
+
+         // rename that segment from .tmp to the real one
+         if (use_temp_file && !(hls->flags & HLS_SINGLE_FILE)) {
+-            hls_rename_temp_file(s, oc);
++            int err = hls_rename_temp_file(s, oc, vs);
+             av_freep(&old_filename);
++            if (err < 0 && hls->silo_guard)
++                return err;
+             old_filename = av_strdup(oc->url);
+
+             if (!old_filename) {
+@@ -2854,6 +3088,10 @@
+             ff_format_io_close(s, &vtt_oc->pb);
+         }
+         ret = hls_window(s, 1, vs);
++        if (ret < 0 && hls->silo_guard) {
++            av_free(old_filename);
++            return ret;
++        }
+         if (ret < 0) {
+             av_log(s, AV_LOG_WARNING, "upload playlist failed, will retry with a new http session.\n");
+             ff_format_io_close(s, &vs->out);
+@@ -2890,6 +3128,14 @@
+             pattern += 2;
+     }
+
++    // Limit publication checks to local media and playlists. Pipes and
++    // network protocols retain the normal streaming behavior.
++    if (hls->silo_guard &&
++        (!(hls->flags & HLS_TEMP_FILE) || (hls->flags & HLS_SINGLE_FILE) ||
++         hls->max_seg_size || !local_output(s->url) ||
++         (hls->segment_filename && !local_output(hls->segment_filename)) ||
++         (hls->segment_type == SEGMENT_TYPE_FMP4 && !local_output(hls->fmp4_init_filename))))
++        hls->silo_guard = 0;
+     hls->has_default_key = 0;
+     hls->has_video_m3u8 = 0;
+     ret = update_variant_stream_info(s);
+@@ -3125,6 +3371,8 @@
+ #define OFFSET(x) offsetof(HLSContext, x)
+ #define E AV_OPT_FLAG_ENCODING_PARAM
+ static const AVOption options[] = {
++    /* Set internally by fftools, not an encoding option. */
++    {"silo_hls_guard", NULL, OFFSET(silo_guard), AV_OPT_TYPE_INT, {.i64 = 0}, 0, 2, 0},
+     {"start_number",  "set first number in the sequence",        OFFSET(start_sequence),AV_OPT_TYPE_INT64,  {.i64 = 0},     0, INT64_MAX, E},
+     {"hls_time",      "set segment length",                      OFFSET(time),          AV_OPT_TYPE_DURATION, {.i64 = 2000000}, 0, INT64_MAX, E},
+     {"hls_init_time", "set segment length at init list",         OFFSET(init_time),     AV_OPT_TYPE_DURATION, {.i64 = 0},       0, INT64_MAX, E},

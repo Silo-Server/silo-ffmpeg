@@ -80,6 +80,18 @@ zero. Use a plain decimal index without leading zeros for compatibility
 with other FFmpeg builds. To check selection on an NVIDIA host, run
 `tests/test_cuda_devices.sh /path/to/ffmpeg "$GPU_UUID"` with a visible GPU.
 
+Patch 0012 adds `-abort_on partial_hls` for local HLS with separate media
+segments and `-hls_flags temp_file`. An encoder error, a stop signal
+or an empty video stream leaves the playlist at the last completed cut.
+A successful run still publishes a short final segment. Silo uses this
+when it may retry the same input with a different decoder or compositor.
+
+On Linux and macOS the muxer can roll back a replaced init file or
+segment if publication of the live playlist fails. The output directory
+must support hard links to replace existing files. Each file is renamed
+separately. Readers can observe a change between renames. This option
+does not make a set of files atomic or recover from a killed process.
+
 On Linux amd64, Quick Sync on Gen8 through Gen11 uses the bundled Intel
 Media SDK 22.5.4. [Intel has discontinued this runtime](https://github.com/Intel-Media-SDK/MediaSDK/blob/master/README.rst)
 and no longer provides security fixes. Newer supported GPUs use the Intel
