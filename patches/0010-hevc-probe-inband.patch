@@ -78,10 +78,7 @@ diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
 diff --git a/libavformat/demux.c b/libavformat/demux.c
 --- a/libavformat/demux.c
 +++ b/libavformat/demux.c
-@@ -2271,7 +2271,21 @@
-         got_picture = 0;
-         if (avctx->codec_type == AVMEDIA_TYPE_VIDEO ||
-             avctx->codec_type == AVMEDIA_TYPE_AUDIO) {
+@@ -2274,4 +2274,18 @@ static int try_decode_frame(AVFormatContext *s, AVStream *st,
 -            ret = avcodec_send_packet(avctx, pkt);
 +#if CONFIG_HEVC_DECODER
 +            /* With an empty hvcC, indexed MOV carries its parameter sets

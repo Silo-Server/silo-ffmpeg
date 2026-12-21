@@ -172,7 +172,56 @@ test "$(probe stream=width "$tmp/change.mp4")" = 320
 
 "$ffmpeg" -v error -f lavfi -i testsrc2=size=128x96:rate=24:duration=1 \
     -c:v libx265 -x265-params 'log-level=error:pools=none:frame-threads=1:bframes=4:b-adapt=0' "$tmp/bframes.mp4"
-"$decoder_test" "$tmp/source.mp4" "$tmp/bframes.mp4"
+# Keep the complete key packet for a direct reference-slot and pixel check.
+for size in 1920x1080 320x180; do
+    "$ffmpeg" -v error -f lavfi -i "testsrc2=size=$size:rate=3:duration=1" \
+        -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -lag-in-frames 0 -threads 1 \
+        -row-mt 0 -tile-columns 2 -b:v 2500k -pix_fmt yuv420p "$tmp/$size.ivf"
+done
+"$decoder_test" "$tmp/source.mp4" "$tmp/bframes.mp4" "$tmp/1920x1080.ivf"
+
+# A truncated hidden keyframe must stop superframe decoding before the
+# following picture can replace its dimensions during discovery.
+python3 - "$tmp" <<'PY'
+from pathlib import Path
+import struct, sys
+root = Path(sys.argv[1])
+def first(name):
+    data = (root / name).read_bytes()
+    return data[44:44 + struct.unpack_from('<I', data, 32)[0]]
+key = first('1920x1080.ivf')
+small = first('320x180.ivf')
+assert key[0] == 0x82
+hidden = bytes([key[0] & ~2]) + key[1:]
+for name, frame in [('intact', hidden), ('short', hidden[:len(hidden) * 9 // 10])]:
+    index = b'\xd1' + len(frame).to_bytes(3, 'little') + len(small).to_bytes(3, 'little') + b'\xd1'
+    payload = frame + small + index
+    header = struct.pack('<4sHH4sHHIIII', b'DKIF', 0, 32, b'VP90', 1920, 1080, 3, 1, 1, 0)
+    (root / (name + '.ivf')).write_bytes(header + struct.pack('<IQ', len(payload), 0) + payload)
+PY
+for name in intact short; do
+    "$ffmpeg" -v error -i "$tmp/$name.ivf" -c copy "$tmp/$name.webm"
+done
+test "$(probe stream=width "$tmp/intact.webm")" = 320
+test "$("$ffprobe" -cpucount 8 -v error -show_entries stream=width -of default=nw=1:nk=1 "$tmp/short.webm")" = 1920
+
+# A worker creation failure must not close the codec and lose container data.
+"$ffmpeg" -v error -display_rotation:v 90 -i "$tmp/1920x1080.ivf" -c copy "$tmp/rotation.mp4"
+"$ffmpeg" -v error -i "$tmp/1920x1080.ivf" -c copy -metadata:s:v:0 stereo_mode=left_right "$tmp/stereo.webm"
+python3 - "$ffprobe" "$tmp" <<'PY'
+import json, pathlib, resource, subprocess, sys
+def no_threads():
+    resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
+for name, expected in [('rotation.mp4', 'Display Matrix'), ('stereo.webm', 'Stereo 3D')]:
+    cmd = [sys.argv[1], '-v', 'error', '-cpucount', '8', '-show_streams', '-show_frames',
+           '-read_intervals', '%+#2', '-of', 'json', pathlib.Path(sys.argv[2]) / name]
+    normal = subprocess.check_output(cmd)
+    data = json.loads(normal)
+    assert expected in {s['side_data_type'] for s in data['streams'][0]['side_data_list']}
+    assert len(data['frames']) == 2 and all(f.get('side_data_list') for f in data['frames'])
+    if sys.platform.startswith('linux'):
+        assert subprocess.check_output(cmd, preexec_fn=no_threads) == normal
+PY
 
 # A sample entry with an empty hvcC carries its parameter sets in-band.
 # Keep the box layout intact so the sample offsets do not change.
