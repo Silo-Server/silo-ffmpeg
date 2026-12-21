@@ -232,6 +232,9 @@ RUN chmod +x /build/silo-overlay/scripts/apply-overlay.sh \
 # Configure, compile, run FFmpeg-linked unit tests, and assemble clean runtime prefix
 WORKDIR /build/ffmpeg
 # Declared here so a new commit only invalidates this last build step.
+# Pass the sibling library path directly to the linker. Sending $ORIGIN
+# through configure and Make can expand the dollars into a process ID.
+# Debian Trixie's loader supports compact relative relocations.
 ARG SILO_FFMPEG_COMMIT=
 RUN set -eux; \
     EXTRA_ARCH_FLAGS=""; \
@@ -258,9 +261,13 @@ RUN set -eux; \
       --enable-libzimg --enable-libshaderc --enable-libplacebo \
       --enable-vulkan \
       --extra-cflags="-I/usr/local/include" \
-      --extra-ldflags="-L/usr/local/lib -Wl,-rpath,\$\$ORIGIN/../lib" \
+      --extra-ldflags="-L/usr/local/lib -Wl,-z,pack-relative-relocs" \
       ${EXTRA_ARCH_FLAGS} \
-    && make -j"$(nproc)" install \
+    && LD_RUN_PATH='$ORIGIN/../lib' make -j"$(nproc)" install \
+    && for exe in /opt/silo-ffmpeg/bin/ffmpeg /opt/silo-ffmpeg/bin/ffprobe; do \
+         readelf -d "$exe" | grep -Fq '[$ORIGIN/../lib]' || exit 1; \
+         if [ "$TARGETARCH" = amd64 ]; then readelf -d "$exe" | grep -q '(RELR)' || exit 1; fi; \
+       done \
     && gcc -std=c11 -O2 -flto=auto -Wall -Wextra -Werror -DSILO_UNIT_WITH_FFMPEG \
        -I/opt/silo-ffmpeg/include -I/build/silo-overlay/src/libavfilter \
        /build/silo-overlay/src/libavfilter/silo_color.c \
