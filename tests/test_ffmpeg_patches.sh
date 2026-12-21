@@ -369,6 +369,7 @@ interleaved complete null
 if interleaved interrupted "scale=w='if(gte(n,46),NAN,iw)':h=ih:eval=frame"; then exit 1; fi
 grep -q 'Error when evaluating' "$tmp/interrupted/errors"
 cmp "$tmp/complete/0.m4s" "$tmp/interrupted/0.m4s"
+grep -Fxq '0.m4s' "$tmp/interrupted/out.m3u8"
 # Scheduling can let the entire second segment finish before the error.
 if test -e "$tmp/interrupted/1.m4s"; then
     cmp "$tmp/complete/1.m4s" "$tmp/interrupted/1.m4s"
@@ -387,3 +388,31 @@ grep -q 'Error muxing a packet' "$tmp/blocked.log"
 cmp "$tmp/prior.mp4" "$tmp/hls-short/init.mp4"
 cmp "$tmp/prior.m3u8" "$tmp/hls-short/out.m3u8"
 cmp "$tmp/prior.m4s" "$tmp/hls-short/0.m4s"
+
+# File names can be near NAME_MAX or begin with a protocol name. A
+# failed playlist replacement must restore both the init and the media.
+(
+    if [[ "$ffmpeg" == */* && "$ffmpeg" != /* ]]; then ffmpeg="$PWD/$ffmpeg"; fi
+    cd "$tmp"
+    mkdir 'cache:one'
+    prefix=$(printf '%0240d' 0)
+    relative_hls() {
+        "$ffmpeg" -nostdin -y -v error -abort_on partial_hls \
+            -f lavfi -i "testsrc2=size=$1:rate=10:duration=2.6" \
+            -c:v libx264 -threads:v 1 -g 20 -bf 0 -tune zerolatency \
+            -f hls -hls_segment_type fmp4 -hls_time 2 -hls_flags temp_file \
+            -hls_segment_filename "file:cache:one/$prefix%d.m4s" file:cache:one/out.m3u8
+    }
+    relative_hls 160x96
+    cp cache:one/init.mp4 saved.mp4
+    cp "cache:one/${prefix}0.m4s" saved.m4s
+    mkdir cache:one/out.m3u8.tmp
+    if relative_hls 128x72 2>blocked-relative.log; then exit 1; fi
+    cmp saved.mp4 cache:one/init.mp4
+    cmp saved.m4s "cache:one/${prefix}0.m4s"
+    rmdir cache:one/out.m3u8.tmp
+    relative_hls 128x72
+    if cmp -s saved.mp4 cache:one/init.mp4; then exit 1; fi
+    leftovers=$(find cache:one -name '*.tmp' -print)
+    test -z "$leftovers"
+)
