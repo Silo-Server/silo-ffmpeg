@@ -160,8 +160,8 @@ typedef struct SiloTonemapCUDAContext {
     CUdeviceptr d_tab[4];
     CUfunction cu_func_tab_h_y[3];
     CUfunction cu_func_tab_h_uv;
-    CUfunction cu_func_tab_v_tm[3];
-    CUfunction cu_func_tab_v_tm_lut[3];
+    CUfunction cu_func_tab_v_tm;
+    CUfunction cu_func_tab_v_tm_lut;
     int balanced;                /* quality=balanced: triangle tables + LUT tone map, all source kinds */
     CUdeviceptr d_dovi_rgb;
     CUdeviceptr d_dovi_hrgb;
@@ -979,13 +979,11 @@ static av_cold int config_props(AVFilterLink *outlink)
             snprintf(name, sizeof(name), "silo_tab_h_y_%s", tab_tp_names[i]);
             ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tab_h_y[i], s->cu_module, name));
             if (ret < 0) goto fail_pop;
-            snprintf(name, sizeof(name), "silo_tab_v_tonemap_444_%s", tab_tp_names[i]);
-            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tab_v_tm[i], s->cu_module, name));
-            if (ret < 0) goto fail_pop;
-            snprintf(name, sizeof(name), "silo_tab_v_tonemap_444_lut_%s", tab_tp_names[i]);
-            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tab_v_tm_lut[i], s->cu_module, name));
-            if (ret < 0) goto fail_pop;
         }
+        ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tab_v_tm, s->cu_module, "silo_tab_v_tonemap_444"));
+        if (ret < 0) goto fail_pop;
+        ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tab_v_tm_lut, s->cu_module, "silo_tab_v_tonemap_444_lut"));
+        if (ret < 0) goto fail_pop;
         ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tab_h_uv, s->cu_module, "silo_tab_h_uv_8"));
         if (ret < 0) goto fail_pop;
     }
@@ -1372,9 +1370,9 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                         &s->d_horiz_y, &s->d_horiz_uv,
                         &dst_y, &dst_y_stride, &s->d_tm_uv, &s->d_tab[1], &s->d_tab[3],
                         &ih, &in_ch, &ow, &oh, &dither, &d_params, &gamut_tex,
-                        &tex3d, &lsy, &oy, &lsu, &ou, &lsv, &ov
+                        &tex3d, &lsy, &oy, &lsu, &ou, &lsv, &ov, &s->tab_tp
                     };
-                    ret = CHECK_CU(cu->cuLaunchKernel(lut_eval ? s->cu_func_tab_v_tm_lut[ti] : s->cu_func_tab_v_tm[ti],
+                    ret = CHECK_CU(cu->cuLaunchKernel(lut_eval ? s->cu_func_tab_v_tm_lut : s->cu_func_tab_v_tm,
                                                       DIV_UP(ow, 32), DIV_UP(oh, 8), 1,
                                                       32, 8, 1,
                                                       0, s->hwctx->stream, vtm_args, NULL));

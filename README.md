@@ -184,6 +184,11 @@ checks and thumbnails in a smaller module. The driver can compile
 these conversions without compiling every other format and resize
 algorithm on the first run.
 
+The CUDA tone mapper shares the vertical resize kernel across table
+widths. Run `tests/test_cuda_tonemap.sh /path/to/reference /path/to/ffmpeg 0`
+on the same NVIDIA device to compare pixels at each supported table
+width and on the generic path. Both executables need Silo CUDA filters.
+
 On Linux amd64, Quick Sync on Gen8 through Gen11 uses the bundled Intel
 Media SDK 22.5.4. [Intel has discontinued this runtime](https://github.com/Intel-Media-SDK/MediaSDK/blob/master/README.rst)
 and no longer provides security fixes. Newer supported GPUs use the Intel

@@ -1979,10 +1979,10 @@ extern "C" __global__ void silo_mitchell_v_tonemap_rgb(
  * KERNELS 7: Table-driven separable Mitchell (same filter as kernels 5 & 6)
  *
  * The host precomputes, per output sample, the first source index and the
- * normalised tap weights, zero-padded to a fixed tap count TP. Each kernel is
- * instantiated for fixed TP so the tap loops unroll and the weights stay in
- * registers. Horizontal kernels process SILO_TAB_ROWS source rows per thread
- * so the weights and clamped indices are set up once and reused.
+ * normalised tap weights, zero-padded to a fixed tap count TP. Each horizontal
+ * luma kernel specializes on TP and reuses its weights and clamped indices
+ * across SILO_TAB_ROWS source rows per thread. The vertical kernels take TP
+ * as a launch argument.
  * Table row layout: [start, w0 .. w(TP-1)].
  * ============================================================================ */
 
@@ -2088,8 +2088,10 @@ extern "C" __global__ void silo_tab_h_uv_8(
     }
 }
 
-#define SILO_DEF_TAB_V_TM(NAME, TP, EVAL_LUT)                                                               \
-extern "C" __global__ void NAME(                                                            \
+/* The luma table width is uniform across a launch. Share the tone map
+ * across 8, 12 and 16 taps so the driver compiles it only once. */
+#define SILO_DEF_TAB_V_TM(NAME, EVAL_LUT)                                                      \
+extern "C" __global__ void NAME(                                                               \
     const float * __restrict__ src_hy,                                                         \
     const float2 * __restrict__ src_huv,                                                       \
     unsigned char * __restrict__ dst_y, int dst_y_stride,                                      \
@@ -2099,19 +2101,20 @@ extern "C" __global__ void NAME(                                                
     const SiloColorResolved * __restrict__ params,                                             \
     cudaTextureObject_t gamut_tex,                                                             \
     cudaTextureObject_t lut_tex,                                                               \
-    float lsy, float loy, float lsu, float lou, float lsv, float lov)                          \
+    float lsy, float loy, float lsu, float lou, float lsv, float lov, int taps)                \
 {                                                                                              \
     int ox = blockIdx.x * blockDim.x + threadIdx.x;                                            \
     int oy = blockIdx.y * blockDim.y + threadIdx.y;                                            \
     if (ox >= out_w || oy >= out_h)                                                            \
         return;                                                                                \
-    const float *ty = tab_y + (size_t)oy * (TP + 1);                                           \
+    const float *ty = tab_y + (size_t)oy * (taps + 1);                                         \
     const float *tc = tab_c + (size_t)oy * 9;                                                  \
     const int y0 = (int)ty[0];                                                                 \
     const int c0 = (int)tc[0];                                                                 \
     float y_val = 0.0f, cb_val = 0.0f, cr_val = 0.0f;                                          \
     _Pragma("unroll")                                                                          \
-    for (int k = 0; k < TP; k++) {                                                             \
+    for (int k = 0; k < 16; k++) {                                                             \
+        if (k >= taps) break;                                                                  \
         const int sy = silo_clamp_i(y0 + k, 0, in_h - 1);                                      \
         y_val = silo_fmaf(ty[1 + k], src_hy[(size_t)sy * out_w + ox], y_val);                  \
     }                                                                                          \
@@ -2136,9 +2139,5 @@ extern "C" __global__ void NAME(                                                
     dst_tm_uv[(size_t)oy * out_w + ox]    = make_float2(silo_trunc_half(out_cb) * 255.0f, silo_trunc_half(out_cr) * 255.0f);     \
 }
 
-SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_8,  8,  0)
-SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_12, 12, 0)
-SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_16, 16, 0)
-SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_lut_8,  8,  1)
-SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_lut_12, 12, 1)
-SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_lut_16, 16, 1)
+SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444,     0)
+SILO_DEF_TAB_V_TM(silo_tab_v_tonemap_444_lut, 1)
