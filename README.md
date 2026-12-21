@@ -92,6 +92,19 @@ must support hard links to replace existing files. Each file is renamed
 separately. Readers can observe a change between renames. This option
 does not make a set of files atomic or recover from a killed process.
 
+Patch 0013 adds the input switch `-silo_autorotate_cuda`. It applies
+display orientation to CUDA P010 inputs that feed `silo_scale_cuda`
+directly and keeps applying it if an input switches to NV12. Quarter
+turns and reflections use `transpose_cuda`. Other angles
+use the software `rotate` filter and return the frames to the same device.
+The switch defaults to off. `-noautorotate` disables it.
+
+The AVC decoder also distinguishes an explicit orientation reset from
+a missing message. This applies to both software and hardware decode.
+On a GPU that decodes AVC High 10, run
+`tests/test_cuda_autorotate.sh /path/to/ffmpeg 0`
+to compare changing orientation against software decoding.
+
 On Linux amd64, Quick Sync on Gen8 through Gen11 uses the bundled Intel
 Media SDK 22.5.4. [Intel has discontinued this runtime](https://github.com/Intel-Media-SDK/MediaSDK/blob/master/README.rst)
 and no longer provides security fixes. Newer supported GPUs use the Intel
