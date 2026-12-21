@@ -4,8 +4,9 @@ Subject: [PATCH] ffprobe: read opening metadata before a packet interval
 An interval seek can change stream properties. Allow scanners to
 request the opening JSON data before the interval. Optionally decode
 the buffered first HEVC PQ picture for HDR side data without moving
-the demuxer. Leave ordinary output unchanged. Advertise each option
-only when requested through program_version.
+the demuxer. A tail check can report just the first media timestamp
+in range while still reading the full interval. Leave ordinary output
+unchanged and advertise each option on request.
 
 SPDX-License-Identifier: LGPL-2.1-or-later
 ---
@@ -36,16 +37,46 @@ diff --git a/fftools/ffprobe.c b/fftools/ffprobe.c
  } InputFile;
 
  const char program_name[] = "ffprobe";
-@@ -103,6 +106,8 @@
+@@ -103,6 +106,9 @@
  static int do_show_format  = 0;
  static int do_show_frames  = 0;
  static int do_show_packets = 0;
 +static int silo_metadata_first = 0;
 +static int silo_pq_frame = 0;
++static int silo_tail_packet = 0;
  static int do_show_programs = 0;
  static int do_show_stream_groups = 0;
  static int do_show_stream_group_components = 0;
-@@ -2519,6 +2524,36 @@
+@@ -1596,6 +1602,17 @@
+     av_log(log_ctx, log_level, "\n");
+ }
+
++/* A seek may land thousands of packets before the requested interval.
++ * Keep reading to its end so the scanner still sees any read errors. */
++static int is_tail_packet(const AVStream *st, const AVPacket *pkt,
++                          const ReadInterval *interval, int64_t ts)
++{
++    return pkt->pts != AV_NOPTS_VALUE && ts >= interval->start &&
++           (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO ||
++            (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
++             !(st->disposition & AV_DISPOSITION_ATTACHED_PIC)));
++}
++
+ static int read_interval_packets(AVTextFormatContext *tfc, InputFile *ifile,
+                                  const ReadInterval *interval, int64_t *cur_ts)
+ {
+@@ -1741,7 +1758,9 @@
+             }
+
+             if (do_read_packets) {
+-                if (do_show_packets)
++                if (do_show_packets &&
++                    (!silo_tail_packet || (!i && is_tail_packet(fmt_ctx->streams[pkt->stream_index],
++                                                               pkt, interval, *cur_ts))))
+                     show_packet(tfc, ifile, pkt, i++);
+                 nb_streams_packets[pkt->stream_index]++;
+             }
+@@ -2519,6 +2538,36 @@
      return codec;
  }
 
@@ -82,7 +113,7 @@ diff --git a/fftools/ffprobe.c b/fftools/ffprobe.c
  static int open_input_file(InputFile *ifile, const char *filename,
                             const char *print_filename)
  {
-@@ -2580,6 +2615,9 @@
+@@ -2580,6 +2629,9 @@
          exit(1);
      ifile->nb_streams = fmt_ctx->nb_streams;
 
@@ -92,7 +123,7 @@ diff --git a/fftools/ffprobe.c b/fftools/ffprobe.c
      /* bind a decoder to each input stream */
      for (i = 0; i < fmt_ctx->nb_streams; i++) {
          InputStream *ist = &ifile->streams[i];
-@@ -2618,6 +2656,14 @@
+@@ -2618,6 +2670,14 @@
              av_dict_set(&opts, "flags", "+copy_opaque", AV_DICT_MULTIKEY);
 
              ist->dec_ctx->pkt_timebase = stream->time_base;
@@ -107,7 +138,7 @@ diff --git a/fftools/ffprobe.c b/fftools/ffprobe.c
 
              if (avcodec_open2(ist->dec_ctx, codec, &opts) < 0) {
                  av_log(NULL, AV_LOG_WARNING, "Could not open codec for input stream %d\n",
-@@ -2651,6 +2697,34 @@
+@@ -2651,6 +2711,34 @@
      avformat_close_input(&ifile->fmt_ctx);
  }
 
@@ -142,12 +173,19 @@ diff --git a/fftools/ffprobe.c b/fftools/ffprobe.c
  static int probe_file(AVTextFormatContext *tfc, const char *filename,
                        const char *print_filename)
  {
-@@ -2659,8 +2733,20 @@
+@@ -2659,8 +2747,27 @@
      int section_id;
 
      do_analyze_frames = do_analyze_frames && do_show_streams;
 -    do_read_frames = do_show_frames || do_count_frames || do_analyze_frames;
 +    do_read_frames = (do_show_frames && !silo_pq_frame) || do_count_frames || do_analyze_frames;
++    if (silo_tail_packet && (!silo_metadata_first || read_intervals_nb != 1 ||
++                             !read_intervals[0].has_start || read_intervals[0].start_is_offset ||
++                             !read_intervals[0].has_end || read_intervals[0].end_is_offset ||
++                             read_intervals[0].end <= read_intervals[0].start)) {
++        av_log(NULL, AV_LOG_ERROR, "-silo_tail_packet needs opening metadata and one absolute interval\n");
++        return AVERROR(EINVAL);
++    }
 +    if (silo_pq_frame && (!silo_metadata_first || !do_show_frames || !do_show_streams ||
 +                          stream_specifier || video_codec_name)) {
 +        av_log(NULL, AV_LOG_ERROR, "-silo_pq_frame needs opening streams, frames and unfiltered packets\n");
@@ -164,7 +202,7 @@ diff --git a/fftools/ffprobe.c b/fftools/ffprobe.c
 
      ret = open_input_file(&ifile, filename, print_filename);
      if (ret < 0)
-@@ -2691,7 +2777,7 @@
+@@ -2691,7 +2798,7 @@
              ifile.fmt_ctx->streams[i]->discard = AVDISCARD_ALL;
      }
 
@@ -173,7 +211,7 @@ diff --git a/fftools/ffprobe.c b/fftools/ffprobe.c
          if (do_show_frames && do_show_packets &&
              tfc->formatter->flags & AV_TEXTFORMAT_FLAG_SUPPORTS_MIXED_ARRAY_CONTENT)
              section_id = SECTION_ID_PACKETS_AND_FRAMES;
-@@ -2730,6 +2816,17 @@
+@@ -2730,6 +2837,17 @@
          CHECK_END;
      }
 
@@ -191,7 +229,7 @@ diff --git a/fftools/ffprobe.c b/fftools/ffprobe.c
  end:
      if (ifile.fmt_ctx)
          close_input_file(&ifile);
-@@ -2760,6 +2857,10 @@
+@@ -2760,6 +2878,12 @@
 
      avtext_print_section_header(tfc, NULL, SECTION_ID_PROGRAM_VERSION);
      print_str("version", FFMPEG_VERSION);
@@ -199,13 +237,16 @@ diff --git a/fftools/ffprobe.c b/fftools/ffprobe.c
 +        print_int("silo_metadata_first", 1);
 +    if (av_dict_get(selected_entries[SECTION_ID_PROGRAM_VERSION].entries_to_show, "silo_pq_frame", NULL, 0))
 +        print_int("silo_pq_frame", 1);
++    if (av_dict_get(selected_entries[SECTION_ID_PROGRAM_VERSION].entries_to_show, "silo_tail_packet", NULL, 0))
++        print_int("silo_tail_packet", 1);
      print_fmt("copyright", "Copyright (c) %d-%d the FFmpeg developers",
                program_birth_year, CONFIG_THIS_YEAR);
      print_str("compiler_ident", CC_IDENT);
-@@ -3287,6 +3388,8 @@
+@@ -3287,6 +3411,9 @@
      { "show_streams",          OPT_TYPE_FUNC,        0, { .func_arg = &opt_show_streams }, "show streams info" },
      { "show_chapters",         OPT_TYPE_FUNC,        0, { .func_arg = &opt_show_chapters }, "show chapters info" },
      { "count_frames",          OPT_TYPE_BOOL,        0, { &do_count_frames }, "count the number of frames per stream" },
++    { "silo_tail_packet",  OPT_TYPE_BOOL, OPT_INPUT, { &silo_tail_packet }, "report only the first timed media packet in an absolute interval" },
 +    { "silo_pq_frame",         OPT_TYPE_BOOL,        0, { &silo_pq_frame }, "show the first buffered HEVC PQ picture before seeking" },
 +    { "silo_metadata_first",   OPT_TYPE_BOOL,        0, { &silo_metadata_first }, "print JSON metadata before reading packets" },
      { "count_packets",         OPT_TYPE_BOOL,        0, { &do_count_packets }, "count the number of packets per stream" },
