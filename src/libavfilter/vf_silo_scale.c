@@ -602,12 +602,15 @@ static SILO_SCALE_AVX2 void scale_h_row_avx2(const SiloScalePlan1D *restrict p,
      * first. At 2:1 all eight pairs are already contiguous. */
     if (p->packed) {
         const int stride = p->start[o + 4] - p->start[o];
+        /* The last pair starts two samples before the end of the taps.
+         * Two overlapping 8-sample loads span 14 samples at 3:2. */
+        const int span = (p->pairs - 1) * 2 + (stride == 6 ? 14 : 16);
         const int delta = p->start[o + 1] - p->start[o];
         const __m256i permute = _mm256_broadcastsi128_si256(_mm_setr_epi8(
             0, 1, 2, 3, 2 * delta, 2 * delta + 1, 2 * delta + 2, 2 * delta + 3,
             6, 7, 8, 9, 2 * delta + 6, 2 * delta + 7, 2 * delta + 8, 2 * delta + 9));
         const __m256i round = _mm256_set1_epi32(h_round);
-        for (; o + 8 <= p->safe_end; o += 8) {
+        for (; o + 8 <= p->safe_end && p->start[o] <= p->in_len - span; o += 8) {
             const int16_t *s = src + p->start[o];
             __m256i sum = round;
             if (stride == 6) {
