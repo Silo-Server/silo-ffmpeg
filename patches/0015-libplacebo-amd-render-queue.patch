@@ -1,0 +1,409 @@
+From: Silo Contributors
+Subject: [PATCH] libplacebo: overlap a Radeon render with VAAPI export
+
+Allow one pending render on compatible integrated AMD hardware. Keep
+the mapped source alive until its Vulkan timeline signals. Preserve the
+existing DRM ownership transition, and drain the pending frame before
+FFmpeg replaces a filter graph on a format change. Keep a native P010
+export graph across compatible VAAPI decoder pool changes so the last
+input and the encoder display both survive. Leave the queue off
+unless explicitly requested in a simple linear FFmpeg filter graph
+with a single libplacebo instance.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/fftools/ffmpeg_filter.c b/fftools/ffmpeg_filter.c
+--- a/fftools/ffmpeg_filter.c
++++ b/fftools/ffmpeg_filter.c
+@@ -80,6 +80,8 @@
+ // data that is local to the filter thread and not visible outside of it
+ typedef struct FilterGraphThread {
+     AVFilterGraph   *graph;
++    AVFilterContext *silo_queue;
++    int64_t silo_max_pts;
+
+     AVFrame         *frame;
+
+@@ -2137,6 +2139,7 @@
+     }
+     for (int i = 0; i < fg->nb_inputs; i++)
+         fg->inputs[i]->filter = NULL;
++    fgt->silo_queue = NULL;
+     avfilter_graph_free(&fgt->graph);
+ }
+
+@@ -2164,6 +2167,26 @@
+     return 1;
+ }
+
++// A simple graph can still branch or include several renderers. Only a
++// single linear chain can release one pending output on reconfiguration.
++static AVFilterContext *silo_queue_filter(AVFilterGraph *graph, AVFilterInOut *input)
++{
++    AVFilterContext *f = input ? input->filter_ctx : NULL;
++    AVFilterContext *renderer = NULL;
++
++    for (unsigned i = 0; i < graph->nb_filters; i++) {
++        if (!f || f->nb_inputs != 1 || f->nb_outputs != 1)
++            return NULL;
++        if (!strcmp(f->filter->name, "libplacebo")) {
++            if (renderer)
++                return NULL;
++            renderer = f;
++        }
++        f = f->outputs[0] ? f->outputs[0]->dst : NULL;
++    }
++    return f ? NULL : renderer;
++}
++
+ static int sub2video_frame(InputFilter *ifilter, AVFrame *frame, int buffer);
+
+ static int configure_filtergraph(FilterGraph *fg, FilterGraphThread *fgt)
+@@ -2224,6 +2247,14 @@
+     ret = graph_parse(fg, fgt->graph, graph_desc, &inputs, &outputs, hw_device);
+     if (ret < 0)
+         goto fail;
++
++    if (simple) {
++        AVFilterContext *renderer = silo_queue_filter(fgt->graph, inputs);
++        if (renderer && !avfilter_process_command(renderer, "siloqueue", "", NULL, 0, 0)) {
++            fgt->silo_queue = renderer;
++            fgt->silo_max_pts = AV_NOPTS_VALUE;
++        }
++    }
+
+     for (cur = inputs, i = 0; cur; cur = cur->next, i++)
+         if ((ret = configure_input_filter(fg, fgt->graph, fg->inputs[i], cur)) < 0) {
+@@ -3193,6 +3224,61 @@
+     return str ? str : "unknown";
+ }
+
++// A compatible decoder pool can export each VAAPI surface directly.
++// Rebuilding would discard libplacebo's final input and replace the
++// VAAPI display still used by the encoder.
++static int silo_can_reuse_vaapi(const FilterGraphThread *fgt,
++                                const InputFilterPriv *ifp, const AVFrame *frame)
++{
++    const AVHWFramesContext *prev, *next;
++    AVFilterContext *map = NULL;
++    AVBufferRef *input, *mapped;
++    int64_t enabled;
++    int same;
++
++    if (!fgt->silo_queue || !ifp->hw_frames_ctx || !frame->hw_frames_ctx ||
++        !(ifp->opts.flags & IFILTER_FLAG_REINIT) || frame->format != AV_PIX_FMT_VAAPI ||
++        av_cmp_q(ifp->sample_aspect_ratio, frame->sample_aspect_ratio) ||
++        av_opt_get_int(fgt->silo_queue, "silo_amd_queue", AV_OPT_SEARCH_CHILDREN, &enabled) < 0 || !enabled)
++        return 0;
++
++    // libplacebo drains every queued timestamp up to the last one shown.
++    // Keep the normal reset across a repeat or a backwards jump.
++    if (frame->pts == AV_NOPTS_VALUE || fgt->silo_max_pts == AV_NOPTS_VALUE ||
++        av_rescale_q(frame->pts, frame->time_base, ifp->time_base) <= fgt->silo_max_pts)
++        return 0;
++
++    prev = (const AVHWFramesContext *)ifp->hw_frames_ctx->data;
++    next = (const AVHWFramesContext *)frame->hw_frames_ctx->data;
++    if (prev->device_ctx != next->device_ctx ||
++        prev->format != AV_PIX_FMT_VAAPI || next->format != prev->format ||
++        prev->sw_format != AV_PIX_FMT_P010LE || next->sw_format != prev->sw_format ||
++        prev->width != next->width || prev->height != next->height)
++        return 0;
++
++    for (unsigned i = 0; i < fgt->graph->nb_filters; i++) {
++        AVFilterContext *f = fgt->graph->filters[i];
++        if (!av_match_name(f->filter->name, "buffer,buffersink,format,hwdownload,hwmap,"
++                                            "libplacebo,scale_vaapi,setparams,sidedata"))
++            return 0;
++        if (!strcmp(f->filter->name, "hwmap") && f->inputs[0]->format == AV_PIX_FMT_VAAPI) {
++            if (map || f->outputs[0]->format != AV_PIX_FMT_DRM_PRIME)
++                return 0;
++            map = f;
++        }
++    }
++
++    // A VAAPI scale or format conversion would use its own pool.
++    if (!map || av_opt_get_int(map, "reverse", AV_OPT_SEARCH_CHILDREN, &enabled) < 0 || enabled)
++        return 0;
++    input = avfilter_link_get_hw_frames_ctx(ifp->ifilter.filter->outputs[0]);
++    mapped = avfilter_link_get_hw_frames_ctx(map->inputs[0]);
++    same = input && mapped && input->data == mapped->data;
++    av_buffer_unref(&input);
++    av_buffer_unref(&mapped);
++    return same;
++}
++
+ static int send_frame(FilterGraph *fg, FilterGraphThread *fgt,
+                       InputFilter *ifilter, AVFrame *frame)
+ {
+@@ -3249,6 +3335,14 @@
+         (ifp->hw_frames_ctx && ifp->hw_frames_ctx->data != frame->hw_frames_ctx->data))
+         need_reinit |= HWACCEL_CHANGED;
+
++    if (need_reinit == HWACCEL_CHANGED && silo_can_reuse_vaapi(fgt, ifp, frame)) {
++        ret = av_buffer_replace(&ifp->hw_frames_ctx, frame->hw_frames_ctx);
++        if (ret < 0)
++            return ret;
++        av_log(fg, AV_LOG_VERBOSE, "Keeping queued VAAPI graph at pts %s\n", av_ts2str(frame->pts));
++        need_reinit = 0;
++    }
++
+     if (need_reinit) {
+         ret = ifilter_parameters_from_frame(ifilter, frame);
+         if (ret < 0)
+@@ -3280,7 +3374,9 @@
+             return ret;
+         }
+
+-        ret = fgt->graph ? read_frames(fg, fgt, tmp) : 0;
++        ret = fgt->silo_queue ? avfilter_process_command(fgt->silo_queue, "silodrain", "", NULL, 0, 0) : 0;
++        if (ret >= 0 && fgt->graph)
++            ret = read_frames(fg, fgt, tmp);
+         av_frame_free(&tmp);
+         if (ret < 0)
+             return ret;
+@@ -3327,6 +3423,11 @@
+         }
+     }
+
++    if (fgt->silo_queue) {
++        int64_t pts = av_rescale_q_rnd(frame->pts, frame->time_base, ifp->time_base,
++                                      AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
++        fgt->silo_max_pts = pts == AV_NOPTS_VALUE ? INT64_MAX : FFMAX(fgt->silo_max_pts, pts);
++    }
+     frame->pts       = av_rescale_q(frame->pts,      frame->time_base, ifp->time_base);
+     frame->duration  = av_rescale_q(frame->duration, frame->time_base, ifp->time_base);
+     frame->time_base = ifp->time_base;
+diff --git a/libavfilter/vf_libplacebo.c b/libavfilter/vf_libplacebo.c
+--- a/libavfilter/vf_libplacebo.c
++++ b/libavfilter/vf_libplacebo.c
+@@ -186,6 +186,12 @@
+     LibplaceboInput *inputs;
+     int nb_inputs;
+     int nb_active;
++
++    /* Keep a DRM input alive until its Vulkan render has finished. */
++    int silo_amd_queue;
++    int silo_amd_simple;
++    AVFrame *pending_input;
++    AVFrame *pending_output;
+
+     /* settings */
+     char *out_format_string;
+@@ -816,10 +822,49 @@
+     return err;
+ }
+
++static void discard_pending(LibplaceboContext *s)
++{
++    if (s->pending_output) {
++        /* Downstream stopped or a render failed with GPU work in flight. */
++        pl_gpu_finish(s->gpu);
++        av_frame_free(&s->pending_input);
++        av_frame_free(&s->pending_output);
++    }
++}
++
++static int emit_pending(AVFilterContext *ctx)
++{
++    LibplaceboContext *s = ctx->priv;
++    AVFrame *out = s->pending_output;
++    AVVkFrame *f = (AVVkFrame *)out->data[0];
++    VkSemaphoreWaitInfo wait = {
++        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
++        .semaphoreCount = ff_vk_count_images(f),
++        .pSemaphores = f->sem,
++        .pValues = f->sem_value,
++    };
++    VkResult ret;
++
++    /* pl_unmap_avframe has handed this output back to us. Wait only for
++     * its render, leaving later renders and the normal DRM export alone. */
++    if (!wait.semaphoreCount)
++        return AVERROR_EXTERNAL;
++    ret = s->vkctx.vkfn.WaitSemaphores(s->vkctx.hwctx->act_dev, &wait, UINT64_MAX);
++    if (ret != VK_SUCCESS) {
++        av_log(ctx, AV_LOG_ERROR, "Vulkan render wait failed: %s\n", ff_vk_ret2str(ret));
++        return AVERROR_EXTERNAL;
++    }
++
++    av_frame_free(&s->pending_input);
++    s->pending_output = NULL;
++    return ff_filter_frame(ctx->outputs[0], out);
++}
++
+ static void libplacebo_uninit(AVFilterContext *avctx)
+ {
+     LibplaceboContext *s = avctx->priv;
+
++    discard_pending(s);
+     for (int i = 0; i < FF_ARRAY_ELEMS(s->tex); i++)
+         pl_tex_destroy(s->gpu, &s->tex[i]);
+     for (int i = 0; i < s->num_hooks; i++)
+@@ -856,7 +901,24 @@
+                                       const char *arg, char *res, int res_len,
+                                       int flags)
+ {
++    LibplaceboContext *s = ctx->priv;
+     int err = 0;
++
++    // Only FFmpeg's simple graph path promises to drain before replacement.
++    if (!strcmp(cmd, "siloqueue")) {
++        if (!s->silo_amd_queue)
++            return AVERROR(ENOSYS);
++        s->silo_amd_simple = 1;
++        return 0;
++    }
++
++    // FFmpeg replaces the graph without sending EOF on a format change.
++    if (!strcmp(cmd, "silodrain")) {
++        AVFilterLink *out = ctx->outputs[0];
++        if (s->pending_output && !ff_outlink_get_status(out) && ff_outlink_frame_wanted(out))
++            return emit_pending(ctx);
++        return 0;
++    }
+     RET(ff_filter_process_command(ctx, cmd, arg, res, res_len, flags));
+     RET(update_settings(ctx));
+     return 0;
+@@ -903,7 +965,7 @@
+         s->var_values[VAR_SAR]    = q2d_fallback(inlink->sample_aspect_ratio, 1.0);
+         s->var_values[VAR_IN_T]   = s->var_values[VAR_T]  = image_pts;
+         s->var_values[VAR_OUT_T]  = s->var_values[VAR_OT] = target_pts;
+-        s->var_values[VAR_N]      = outl->frame_count_out;
++        s->var_values[VAR_N]      = outl->frame_count_out + !!s->pending_output;
+
+         /* Clear these explicitly to avoid leaking previous frames' state */
+         s->var_values[VAR_CROP_W] = s->var_values[VAR_CW] = NAN;
+@@ -990,7 +1052,7 @@
+     const double target_pts = TS2T(pts, outlink->time_base);
+     struct pl_frame target;
+     const AVFrame *ref = NULL;
+-    AVFrame *out;
++    AVFrame *out, *held = NULL;
+
+     /* Count the number of visible inputs, by excluding frames which are fully
+      * obscured or which have no frames in the mix */
+@@ -1075,6 +1137,17 @@
+     out->pts = pts;
+     if (s->fps.num)
+         out->duration = 1;
++
++    /* The next pl_queue_update can release this DRM mapping and return the
++     * underlying surface to the decoder while Vulkan is still reading it. */
++    if (s->silo_amd_queue && ref && ref->buf[0] && !s->deinterlace &&
++        s->inputs[0].mix.num_frames == 1) {
++        held = av_frame_clone(ref);
++        if (!held) {
++            err = AVERROR(ENOMEM);
++            goto fail;
++        }
++    }
+
+     /* Map, render and unmap output frame */
+     if (outdesc->flags & AV_PIX_FMT_FLAG_HWACCEL) {
+@@ -1123,7 +1196,13 @@
+         }
+         tmp_params.skip_caching_single_frame = high_fps;
+         update_crops(ctx, in, &target, target_pts);
+-        pl_render_image_mix(in->renderer, &in->mix, &target, &tmp_params);
++        if (!pl_render_image_mix(in->renderer, &in->mix, &target, &tmp_params) &&
++            s->silo_amd_queue) {
++            pl_unmap_avframe(s->gpu, &target);
++            pl_gpu_finish(s->gpu);
++            err = AVERROR_EXTERNAL;
++            goto fail;
++        }
+
+         /* Force straight output and set correct blend operator. This is
+          * required to get correct blending onto YUV target buffers. */
+@@ -1153,9 +1232,27 @@
+         err = AVERROR_EXTERNAL;
+         goto fail;
+     }
++    if (s->silo_amd_queue) {
++        /* A dynamic field or mixer setting may require more than one source. */
++        if (!held)
++            pl_gpu_finish(s->gpu);
++        if (s->pending_output) {
++            err = emit_pending(ctx);
++            if (err < 0) {
++                pl_gpu_finish(s->gpu);
++                goto fail;
++            }
++        } else {
++            ff_filter_set_ready(ctx, 100);
++        }
++        s->pending_output = out;
++        s->pending_input = held;
++        return 0;
++    }
+     return ff_filter_frame(outlink, out);
+
+ fail:
++    av_frame_free(&held);
+     av_frame_free(&out);
+     return err;
+ }
+@@ -1260,6 +1357,8 @@
+     FilterLink *outl      = ff_filter_link(outlink);
+     int64_t pts, out_pts;
+
++    if (s->pending_output && ff_outlink_get_status(outlink))
++        discard_pending(s);
+     FF_FILTER_FORWARD_STATUS_BACK_ALL(outlink, ctx);
+     pl_log_level_update(s->log, get_log_level());
+
+@@ -1328,6 +1427,9 @@
+                 drain_input_pts(&s->inputs[i], out_pts);
+             return output_frame(ctx, out_pts);
+         } else if (s->nb_active == 0) {
++            if (s->pending_output)
++                return emit_pending(ctx);
++
+             /* Forward most recent status */
+             int status = s->inputs[0].status;
+             int64_t status_pts = s->inputs[0].status_pts;
+@@ -1586,8 +1688,10 @@
+     s->var_values[VAR_OHSUB]    = 1 << out_desc->log2_chroma_w;
+     s->var_values[VAR_OVSUB]    = 1 << out_desc->log2_chroma_h;
+
+-    if (outlink->format != AV_PIX_FMT_VULKAN)
++    if (outlink->format != AV_PIX_FMT_VULKAN) {
++        s->silo_amd_queue = 0;
+         return 0;
++    }
+
+     s->vkctx.output_width = outlink->w;
+     s->vkctx.output_height = outlink->h;
+@@ -1601,6 +1705,20 @@
+     hwfc = (AVHWFramesContext *)l->hw_frames_ctx->data;
+     vkfc = hwfc->hwctx;
+     vkfc->usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++
++    /* Restrict the opt-in path to the tested RADV device family and
++     * ordinary frame-for-frame rendering. Other paths keep their timing. */
++    if (s->silo_amd_queue) {
++        const VkPhysicalDeviceProperties *props = &s->vkctx.props.properties;
++        if (!s->silo_amd_simple || !s->have_hwdevice || s->nb_inputs != 1 || s->fps.num ||
++            s->deinterlace || s->opts->params.frame_mixer ||
++            inlink->format != AV_PIX_FMT_DRM_PRIME || hwfc->sw_format != AV_PIX_FMT_NV12 ||
++            !s->vkctx.vkfn.WaitSemaphores || props->vendorID != 0x1002 ||
++            props->deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
++            props->deviceID != 0x1900 || s->vkctx.driver_props.driverID != VK_DRIVER_ID_MESA_RADV)
++            s->silo_amd_queue = 0;
++        av_log(avctx, AV_LOG_VERBOSE, "AMD DRM render queue depth %d\n", s->silo_amd_queue);
++    }
+
+     return 0;
+
+@@ -1833,8 +1951,10 @@
+     { "disable_linear", "Disable linear scaling", OFFSET(disable_linear), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, DYNAMIC },
+     { "disable_builtin", "Disable built-in scalers", OFFSET(disable_builtin), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, DYNAMIC },
+     { "force_dither", "Force dithering", OFFSET(force_dither), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, DYNAMIC },
+     { "disable_fbos", "Force-disable FBOs", OFFSET(disable_fbos), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, DYNAMIC },
++    { "silo_amd_queue", "Overlap one AMD DRM render with Vulkan export in a linear -vf chain",
++      OFFSET(silo_amd_queue), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, .flags = STATIC },
+     { NULL },
+ };
+
+ AVFILTER_DEFINE_CLASS(libplacebo);
