@@ -1,0 +1,98 @@
+From: Silo Contributors
+Subject: [PATCH] nvdec: apply the display window during the CUDA frame copy
+
+The normal hardware crop leaves a top or left offset on the frame.
+A CUDA tone map can then resize the hidden rows along with the picture.
+Start the existing device copy at the first visible sample instead.
+Preserve the allocation size and chroma plane layout for NVENC. Leave
+direct decoder surfaces and explicit uncropped output alone.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/fftools/ffmpeg_dec.c b/fftools/ffmpeg_dec.c
+--- a/fftools/ffmpeg_dec.c
++++ b/fftools/ffmpeg_dec.c
+@@ -1600,9 +1600,16 @@
+     if (o->flags & DECODER_FLAG_BITEXACT)
+         dp->dec_ctx->flags |= AV_CODEC_FLAG_BITEXACT;
+
+-    // we apply cropping ourselves
+-    dp->apply_cropping          = dp->dec_ctx->apply_cropping;
+-    dp->dec_ctx->apply_cropping = 0;
++    // NVDEC can crop as it copies to the CUDA output surface. Keep the
++    // CLI's unaligned crop behavior for any frames decoded in software.
++    dp->apply_cropping = dp->dec_ctx->apply_cropping;
++    if (dp->apply_cropping &&
++        dp->hwaccel_device_type == AV_HWDEVICE_TYPE_CUDA &&
++        dp->hwaccel_output_format == AV_PIX_FMT_CUDA &&
++        (codec->id == AV_CODEC_ID_HEVC || codec->id == AV_CODEC_ID_H264))
++        dp->dec_ctx->flags |= AV_CODEC_FLAG_UNALIGNED;
++    else
++        dp->dec_ctx->apply_cropping = 0;
+
+     if ((ret = avcodec_open2(dp->dec_ctx, codec, NULL)) < 0) {
+         av_log(dp, AV_LOG_ERROR, "Error while opening decoder: %s\n",
+diff --git a/libavcodec/nvdec.c b/libavcodec/nvdec.c
+--- a/libavcodec/nvdec.c
++++ b/libavcodec/nvdec.c
+@@ -55,6 +55,7 @@
+     CuvidFunctions *cvdl;
+
+     int unsafe_output;
++    int apply_cropping;
+ } NVDECDecoder;
+
+ typedef struct NVDECFramePool {
+@@ -430,6 +431,9 @@
+
+     decoder = ctx->decoder;
+     decoder->unsafe_output = unsafe_output;
++    decoder->apply_cropping = avctx->apply_cropping &&
++                              (avctx->codec_id == AV_CODEC_ID_HEVC ||
++                               avctx->codec_id == AV_CODEC_ID_H264);
+     decoder->real_hw_frames_ref = real_hw_frames_ref;
+     real_hw_frames_ref = NULL;
+
+@@ -563,6 +567,30 @@
+
+     if (ret < 0 || decoder->unsafe_output)
+         return ret;
++
++    /* CUDA copies the mapped planes into a writable surface. Use the
++     * visible rectangle for this copy, keeping both planes at the start
++     * of their allocations. A shifted device pointer cannot be passed
++     * directly to NVENC, which locates chroma using the coded height. */
++    if (decoder->apply_cropping && (frame->crop_top || frame->crop_left) &&
++        !((frame->crop_top | frame->crop_left) & 1) &&
++        (hwctx->sw_format == AV_PIX_FMT_NV12 || hwctx->sw_format == AV_PIX_FMT_P010)) {
++        int width, height;
++
++        frame->format = hwctx->sw_format;
++        ret = av_frame_apply_cropping(frame, AV_FRAME_CROP_UNALIGNED);
++        frame->format = AV_PIX_FMT_CUDA;
++        if (ret < 0)
++            return ret;
++
++        width  = frame->width;
++        height = frame->height;
++        ret = av_frame_make_writable(frame);
++        /* av_hwframe_get_buffer sets the dimensions to the pool size. */
++        frame->width  = width;
++        frame->height = height;
++        return ret;
++    }
+
+     return av_frame_make_writable(frame);
+ }
+diff --git a/libavutil/hwcontext_cuda.c b/libavutil/hwcontext_cuda.c
+--- a/libavutil/hwcontext_cuda.c
++++ b/libavutil/hwcontext_cuda.c
+@@ -303,7 +303,7 @@
+ exit:
+     CHECK_CU(cu->cuCtxPopCurrent(&dummy));
+
+-    return 0;
++    return ret;
+ }
+
+ static void cuda_device_uninit(AVHWDeviceContext *device_ctx)

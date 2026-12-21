@@ -28,6 +28,7 @@ jobs:
           bash -n tests/test_cuda_autorotate.sh
           bash -n tests/test_cuda_passthrough.sh
           bash -n tests/test_cuda_tonemap.sh
+          bash -n tests/test_cuda_crop.sh
           bash -n tests/test_amd_queue.sh
           for p in patches/*.patch; do
             test -s "$p"

@@ -189,6 +189,13 @@ widths. Run `tests/test_cuda_tonemap.sh /path/to/reference /path/to/ffmpeg 0`
 on the same NVIDIA device to compare pixels at each supported table
 width and on the generic path. Both executables need Silo CUDA filters.
 
+Patch 0022 copies the visible picture from an AVC or HEVC NVDEC surface
+when the codec crops rows at the top or columns on the left. It handles
+chroma aligned NV12 and P010 windows during the existing CUDA copy.
+Direct decoder surfaces and `-apply_cropping none` keep their previous
+behavior. Run `tests/test_cuda_crop.sh /path/to/ffmpeg 0` to compare
+with software decoding on an NVIDIA device.
+
 On Linux amd64, Quick Sync on Gen8 through Gen11 uses the bundled Intel
 Media SDK 22.5.4. [Intel has discontinued this runtime](https://github.com/Intel-Media-SDK/MediaSDK/blob/master/README.rst)
 and no longer provides security fixes. Newer supported GPUs use the Intel
