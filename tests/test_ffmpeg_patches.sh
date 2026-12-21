@@ -206,7 +206,11 @@ block = 4 * 1024 * 2 * 2
 assert len(pcm) == 4 * block and any(pcm[:block]) and any(pcm[block:2*block])
 assert not any(pcm[2*block:]), "old audio after a declared channel change"
 PY
-    for clip in smooth explicit implicit; do
+    # Round the quiet SBR noise before interleaving. The AArch64 stereo
+    # float converter takes the high bits, turning tiny negatives into -1.
+    "$ffmpeg" -v error -xerror -c:a "$decoder" -i "$tmp/smooth.flv" \
+        -af aformat=sample_fmts=s16p -ac 2 -ar 48000 -f s16le "$tmp/$decoder-smooth.pcm"
+    for clip in explicit implicit; do
         "$ffmpeg" -v error -xerror -c:a "$decoder" -i "$tmp/$clip.flv" -ac 2 -ar 48000 \
             -f s16le "$tmp/$decoder-$clip.pcm"
     done
