@@ -26,6 +26,7 @@ jobs:
           bash -n tests/test_ffmpeg_patches.sh
           bash -n tests/test_opencl_subtitles.sh
           bash -n tests/test_cuda_autorotate.sh
+          bash -n tests/test_cuda_passthrough.sh
           bash -n tests/test_amd_queue.sh
           for p in patches/*.patch; do
             test -s "$p"

@@ -174,6 +174,11 @@ It clears old gain and noise values before SBR smoothing resumes.
 A change to parametric stereo alone leaves the mono element active.
 The separate error resilient decoder keeps its original behavior.
 
+Patch 0020 lets `scale_cuda` forward a matching frame without loading
+a CUDA kernel. Silo can request an output size that tone mapping
+already produced. Run `tests/test_cuda_passthrough.sh /path/to/ffmpeg 0`
+on an NVIDIA host to verify both passthrough and resizing.
+
 On Linux amd64, Quick Sync on Gen8 through Gen11 uses the bundled Intel
 Media SDK 22.5.4. [Intel has discontinued this runtime](https://github.com/Intel-Media-SDK/MediaSDK/blob/master/README.rst)
 and no longer provides security fixes. Newer supported GPUs use the Intel

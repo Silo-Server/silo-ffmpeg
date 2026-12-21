@@ -1,0 +1,28 @@
+From: Silo Contributors
+Subject: [PATCH] avfilter/scale_cuda: skip kernel loading for passthrough
+
+Silo pins the output size after tone mapping and subtitles. When the
+frames already match, scale_cuda forwards them without launching a
+kernel. Keep the format, frames context and aspect ratio checks but
+skip loading and compiling the unused CUDA module.
+
+SPDX-License-Identifier: MIT
+---
+diff --git a/libavfilter/vf_scale_cuda.c b/libavfilter/vf_scale_cuda.c
+--- a/libavfilter/vf_scale_cuda.c
++++ b/libavfilter/vf_scale_cuda.c
+@@ -505,11 +505,10 @@ static av_cold int cudascale_config_props(AVFilterLink *outlink)
+            outlink->w, outlink->h, av_get_pix_fmt_name(s->out_fmt),
+            s->passthrough ? " (passthrough)" : "");
+
+-    ret = cudascale_load_functions(ctx);
+-    if (ret < 0)
+-        return ret;
++    if (s->passthrough)
++        return 0;
+
+-    return 0;
++    return cudascale_load_functions(ctx);
+
+ fail:
+     return ret;
