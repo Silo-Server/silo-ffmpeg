@@ -56,6 +56,30 @@ done
 test -s "$tmp/mp4.raw"
 cmp "$tmp/mp4.raw" "$tmp/mkv.raw"
 
+test "$("$ffprobe" -v error -show_entries program_version=silo_metadata_first -of default=nk=1:nw=1)" = 1
+if "$ffprobe" -v error -show_program_version -of json | grep -q silo_metadata_first; then exit 1; fi
+
+# An AC3 parser can change its bitrate on a seek. Keep the opening
+# stream facts and match every packet from the separate interval probe.
+for rate in 192 384; do
+    "$ffmpeg" -v error -f lavfi -i sine=sample_rate=48000:duration=6 \
+        -ac 2 -c:a ac3 -b:a "${rate}k" "$tmp/$rate.ac3"
+done
+cat "$tmp/192.ac3" "$tmp/384.ac3" > "$tmp/rates.ac3"
+"$ffmpeg" -v error -i "$tmp/rates.ac3" -c copy "$tmp/rates.mkv"
+stream=(-show_streams -show_format -show_chapters)
+tail=(-read_intervals 7%8 -show_entries packet=stream_index,pts_time,dts_time,duration_time)
+"$ffprobe" -v error -of json "${stream[@]}" "$tmp/rates.mkv" > "$tmp/open.json"
+"$ffprobe" -v error -of json "${tail[@]}" "$tmp/rates.mkv" > "$tmp/tail.json"
+"$ffprobe" -v error -of json -silo_metadata_first "${tail[@]}" "${stream[@]}" "$tmp/rates.mkv" > "$tmp/both.json"
+python3 - "$tmp" <<'PY'
+import json, pathlib, sys
+opening, tail, both = (json.loads((pathlib.Path(sys.argv[1]) / (name + '.json')).read_bytes())
+                       for name in ('open', 'tail', 'both'))
+assert opening['streams'][0]['bit_rate'] == '192000'
+assert tail['packets'] and both == {**opening, **tail}
+PY
+
 # A delayed audio track needs more packets after the AVC probe. The IDR
 # supplied parameters only, so the following P frames have no reference.
 "$ffmpeg" -v error -i "$tmp/source.mp4" -itsoffset 1.28 -f lavfi \

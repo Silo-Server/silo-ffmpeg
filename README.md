@@ -105,6 +105,17 @@ On a GPU that decodes AVC High 10, run
 `tests/test_cuda_autorotate.sh /path/to/ffmpeg 0`
 to compare changing orientation against software decoding.
 
+Patch 0014 adds `-silo_metadata_first` to FFprobe. When a scanner asks
+for JSON metadata and a packet interval, this option reports the initial
+stream properties before seeking. That preserves the opening audio
+bitrate on files where it changes later. The option requires packet
+output and does not support frame reports or counts. To check support,
+run the following command and look for a value of 1.
+
+```bash
+ffprobe -v error -show_entries program_version=silo_metadata_first -of json
+```
+
 On Linux amd64, Quick Sync on Gen8 through Gen11 uses the bundled Intel
 Media SDK 22.5.4. [Intel has discontinued this runtime](https://github.com/Intel-Media-SDK/MediaSDK/blob/master/README.rst)
 and no longer provides security fixes. Newer supported GPUs use the Intel
