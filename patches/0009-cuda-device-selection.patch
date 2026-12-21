@@ -4,7 +4,8 @@ Subject: [PATCH] avutil/hwcontext_cuda: honor CUDA indices and GPU UUIDs
 Silo can pass a device as cuda:N or the GPU UUID from nvidia-smi.
 Parsing only a numeric prefix silently sent both to device zero. Match
 UUIDs against visible CUDA devices and require a complete, in-range
-index. Keep base detection for bare FFmpeg ordinals.
+index. Keep base detection for bare FFmpeg ordinals. Keep running other
+names, such as a render node, on device zero, but say so.
 
 SPDX-License-Identifier: LGPL-2.1-or-later
 ---
@@ -30,7 +31,7 @@ diff --git a/libavutil/hwcontext_cuda.c b/libavutil/hwcontext_cuda.c
 
  typedef struct CUDAFramesContext {
      int shift_width, shift_height;
-@@ -437,20 +442,75 @@
+@@ -437,20 +442,81 @@
      return 0;
  }
 
@@ -99,7 +100,13 @@ diff --git a/libavutil/hwcontext_cuda.c b/libavutil/hwcontext_cuda.c
 +
 +        errno = 0;
 +        ordinal = strtol(number, &end, base);
-+        if (errno == ERANGE || end == number || *end || ordinal < 0 || ordinal > INT_MAX) {
++        if (end == device) {
++            /* FFmpeg runs a name without a number, such as a render node, on
++             * the default device. Existing configurations rely on that. */
++            av_log(device_ctx, AV_LOG_WARNING,
++                   "\"%s\" does not name a CUDA device. Using device 0.\n", device);
++            ordinal = 0;
++        } else if (errno == ERANGE || end == number || *end || ordinal < 0 || ordinal > INT_MAX) {
 +            av_log(device_ctx, AV_LOG_ERROR, "Invalid CUDA device index.\n");
 +            return AVERROR(EINVAL);
 +        }
@@ -108,7 +115,7 @@ diff --git a/libavutil/hwcontext_cuda.c b/libavutil/hwcontext_cuda.c
 
      ret = cuda_device_init(device_ctx);
      if (ret < 0)
-@@ -462,7 +522,10 @@
+@@ -462,7 +528,10 @@
      if (ret < 0)
          goto error;
 
@@ -120,7 +127,7 @@ diff --git a/libavutil/hwcontext_cuda.c b/libavutil/hwcontext_cuda.c
      if (ret < 0)
          goto error;
 
-@@ -482,11 +545,11 @@
+@@ -482,11 +551,11 @@
                                int flags) {
      AVCUDADeviceContext *hwctx = device_ctx->hwctx;
      CudaFunctions *cu;
@@ -134,14 +141,15 @@ diff --git a/libavutil/hwcontext_cuda.c b/libavutil/hwcontext_cuda.c
 
      ret = cuda_flags_from_opts(device_ctx, opts, &flags);
      if (ret < 0)
-@@ -536,33 +599,9 @@
+@@ -536,34 +605,10 @@
      if (ret < 0)
          goto error;
 
 -    ret = CHECK_CU(cu->cuDeviceGetCount(&device_count));
--    if (ret < 0)
--        goto error;
--
++    ret = cuda_device_by_uuid(device_ctx, src_uuid);
+     if (ret < 0)
+         goto error;
+
 -    hwctx->internal->cuda_device = -1;
 -    for (i = 0; i < device_count; i++) {
 -        CUdevice dev;
@@ -165,9 +173,7 @@ diff --git a/libavutil/hwcontext_cuda.c b/libavutil/hwcontext_cuda.c
 -        av_log(device_ctx, AV_LOG_ERROR, "Could not derive CUDA device.\n");
 -        goto error;
 -    }
-+    ret = cuda_device_by_uuid(device_ctx, src_uuid);
-+    if (ret < 0)
-+        goto error;
-
+-
      ret = cuda_context_init(device_ctx, flags);
      if (ret < 0)
+         goto error;

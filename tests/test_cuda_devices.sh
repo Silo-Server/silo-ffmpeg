@@ -16,6 +16,10 @@ upload() {
 for device in 0 00 0x0 cuda:0 cuda:00 "$CUDA_VISIBLE_DEVICES"; do
     upload "$device"
 done
+# Names FFmpeg never parsed have always run on the default device.
+for device in /dev/dri/renderD128 MIG-example; do
+    upload "$device" 2>/dev/null
+done
 for device in 1 cuda:1 08 0junk 4294967296 cuda: GPU-not-a-uuid GPU-00000000-0000-0000-0000-000000000000; do
     if upload "$device" 2>/dev/null; then
         echo "CUDA accepted an invalid or unavailable device ($device)" >&2

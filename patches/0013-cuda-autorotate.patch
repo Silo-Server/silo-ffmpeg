@@ -80,7 +80,7 @@ diff --git a/fftools/ffmpeg_filter.c b/fftools/ffmpeg_filter.c
      int32_t             displaymatrix[9];
 
      int                 downmixinfo_present;
-@@ -1846,6 +1847,89 @@
+@@ -1859,6 +1860,109 @@
      ifp->sub2video.initialize = 1;
  }
 
@@ -167,10 +167,30 @@ diff --git a/fftools/ffmpeg_filter.c b/fftools/ffmpeg_filter.c
 +    return insert_filter(last, pad_idx, "transpose_cuda", dir);
 +}
 +
++/* An orientation reset is an identity matrix (see decode_display_orientation).
++ * It only changes the picture after a rotation. A stream can repeat it on
++ * every IDR, and rebuilding the graph there drops the frames filters hold. */
++static int displaymatrix_changed(const InputFilterPriv *ifp, const AVFrameSideData *sd)
++{
++    static const int32_t none[9];
++    static const int32_t identity[9] = { 1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30 };
++    const size_t size = sizeof(ifp->displaymatrix);
++
++    if (!sd)
++        return ifp->displaymatrix_present &&
++               memcmp(ifp->displaymatrix, identity, size);
++    /* A frame without a matrix leaves the last one applied. */
++    if (!memcmp(sd->data, identity, size))
++        return memcmp(ifp->displaymatrix, identity, size) &&
++               memcmp(ifp->displaymatrix, none, size);
++    return !ifp->displaymatrix_present ||
++           memcmp(sd->data, ifp->displaymatrix, size);
++}
++
  static int configure_input_video_filter(FilterGraph *fg, AVFilterGraph *graph,
                                          InputFilter *ifilter, AVFilterInOut *in)
  {
-@@ -1913,7 +1997,12 @@
+@@ -1926,7 +2030,12 @@
 
      // TODO: insert hwaccel enabled filters like transpose_vaapi into the graph
      ifp->displaymatrix_applied = 0;
@@ -184,6 +204,20 @@ diff --git a/fftools/ffmpeg_filter.c b/fftools/ffmpeg_filter.c
          !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
          int32_t *displaymatrix = ifp->displaymatrix;
          double theta;
+@@ -3132,11 +3241,8 @@
+         break;
+     }
+
+-    if (sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX)) {
+-        if (!ifp->displaymatrix_present ||
+-            memcmp(sd->data, ifp->displaymatrix, sizeof(ifp->displaymatrix)))
+-            need_reinit |= MATRIX_CHANGED;
+-    } else if (ifp->displaymatrix_present)
++    sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX);
++    if (displaymatrix_changed(ifp, sd))
+         need_reinit |= MATRIX_CHANGED;
+
+     if (sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DOWNMIX_INFO)) {
 diff --git a/libavcodec/h2645_sei.c b/libavcodec/h2645_sei.c
 --- a/libavcodec/h2645_sei.c
 +++ b/libavcodec/h2645_sei.c

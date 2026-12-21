@@ -679,7 +679,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
          av_freep(&vs->temp_buffer);
          av_dict_free(&options);
          av_freep(&filename);
-+        if (ret < 0 && hls->silo_guard) {
++        if (ret < 0 && (hls->silo_guard || !oc->pb)) {
 +            av_free(old_filename);
 +            return ret;
 +        }
