@@ -463,15 +463,16 @@ cmp "$tmp/sets.md5" "$tmp/inband.md5"
 "$ffmpeg" -v error -i "$tmp/sets.mp4" -c copy "$tmp/pq.mkv"
 test "$("$ffprobe" -v error -show_entries program_version=silo_pq_frame -of default=nw=1:nk=1)" = 1
 frame_fields=frame=media_type,stream_index,color_range,pkt_pos:frame_side_data=side_data_type
-"$ffprobe" -v error -of json -show_streams -show_format -show_chapters "$tmp/pq.mkv" > "$tmp/opening.json"
-"$ffprobe" -v error -of json -read_intervals '%+#1' -select_streams 0 -show_entries "$frame_fields" \
-    "$tmp/pq.mkv" > "$tmp/frame.json"
-"$ffprobe" -v error -of json -read_intervals '0.5%0.8' -show_entries packet=stream_index,pts_time,pos \
-    "$tmp/pq.mkv" > "$tmp/seek.json"
-"$ffprobe" -v error -of json -read_intervals '0.5%0.8' -silo_metadata_first -silo_pq_frame \
-    -show_entries "packet=stream_index,pts_time,pos:$frame_fields" -show_streams -show_format -show_chapters \
-    "$tmp/pq.mkv" > "$tmp/joint.json"
-python3 - "$tmp" <<'PY'
+for clip in pq.mkv sets.mp4 inband.mp4; do
+    "$ffprobe" -v error -of json -show_streams -show_format -show_chapters "$tmp/$clip" > "$tmp/opening.json"
+    "$ffprobe" -v error -of json -read_intervals '%+#1' -select_streams 0 -show_entries "$frame_fields" \
+        "$tmp/$clip" > "$tmp/frame.json"
+    "$ffprobe" -v error -of json -read_intervals '0.5%0.8' -show_entries packet=stream_index,pts_time,pos \
+        "$tmp/$clip" > "$tmp/seek.json"
+    "$ffprobe" -v error -of json -read_intervals '0.5%0.8' -silo_metadata_first -silo_pq_frame \
+        -show_entries "packet=stream_index,pts_time,pos:$frame_fields" -show_streams -show_format -show_chapters \
+        "$tmp/$clip" > "$tmp/joint.json"
+    python3 - "$tmp" <<'PY'
 import json, pathlib, sys
 opening, frame, tail, joint = (json.loads((pathlib.Path(sys.argv[1]) / (name + '.json')).read_bytes())
                                for name in ('opening', 'frame', 'seek', 'joint'))
@@ -479,6 +480,7 @@ assert len(frame['frames']) == 1 and frame['frames'][0]['color_range'] == 'tv'
 assert int(frame['frames'][0]['pkt_pos']) < int(tail['packets'][0]['pos'])
 assert joint == {**opening, **frame, **tail}
 PY
+done
 
 # One sample containing two pictures must use the first picture's SPS.
 "$ffmpeg" -v error -f lavfi -i testsrc2=size=128x96:rate=24:duration=1 \

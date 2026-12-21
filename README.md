@@ -121,8 +121,8 @@ still reads through that interval and reports at most one audio or video
 packet with a presentation timestamp in range. It excludes cover art.
 An empty packet list alone cannot establish whether a file is damaged.
 
-For indexed Matroska, add `-silo_pq_frame` to request a single HEVC PQ
-picture from the opening packet buffer. Include stream and frame fields in
+For indexed Matroska or MP4, add `-silo_pq_frame` to request one HEVC
+PQ picture from the opening packet buffer. Include stream and frame fields in
 the JSON request and leave the streams unfiltered. When the first video
 packet cannot establish the frame, run the normal frame probe. Check for
 each option individually by requesting the corresponding version fields.

@@ -85,7 +85,7 @@ diff --git a/fftools/ffprobe.c b/fftools/ffprobe.c
 + * run its ordinary first-frame probe. */
 +static const AVPacket *silo_opening_packet(AVFormatContext *ic)
 +{
-+    if (!av_match_name("matroska", ic->iformat->name) ||
++    if ((!av_match_name("matroska", ic->iformat->name) && !av_match_name("mov", ic->iformat->name)) ||
 +        ic->flags & (AVFMT_FLAG_GENPTS | AVFMT_FLAG_NOBUFFER))
 +        return NULL;
 +
