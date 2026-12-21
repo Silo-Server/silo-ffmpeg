@@ -7,7 +7,7 @@ High-performance FFmpeg distribution for [Silo](https://siloserver.org), structu
 - **Clean overlay on `jellyfin-ffmpeg`:** Upstream `jellyfin-ffmpeg` is fetched at the pinned tag in [`UPSTREAM.env`](UPSTREAM.env), its Debian patch series is applied, and [`scripts/apply-overlay.sh`](scripts/apply-overlay.sh) overlays Silo's filters, registers them in `configure`, `libavfilter/Makefile`, and `libavfilter/allfilters.c`, and idempotently applies the FFmpeg patches in [`patches/`](patches/).
 - **Pure-SDR scaling & 10-bit→8-bit dithering ([`src/libavfilter/silo_scale_common.h`](src/libavfilter/silo_scale_common.h)):** Anti-aliased separable polyphase scalers (`lanczos`, `mitchell`, `catmull`, `spline36`, `bicubic`, `bilinear`) with exact 4:2:0 chroma siting preservation (`AVCHROMA_LOC_LEFT`/`TOPLEFT`/`CENTER`), active-crop clamping for 16px-padded hardware decoder surfaces, ordered Bayer dithering on 10-bit→8-bit downconversion, and zero-copy 1:1 passthrough across CPU SIMD, CUDA, OpenCL, and Apple Metal VideoToolbox.
 - **Static PGO+LTO `libx264` (Linux release builds):** Built from pinned upstream `x264` (8-bit 4:2:0, `-fno-stack-protector`, `-mpreferred-stack-boundary=4` on x86_64 for safe GCC 14 LTO alignment on 16-byte pthreads), profile-guided on streaming ladders and LTO-linked directly into `ffmpeg` (+3.3% to +7.2% 1080p encoding throughput with zero external `libx264.so` runtime dependency).
-- **Probing and decoding:** The H.264 probe reads stream parameters from headers in indexed MOV or MP4 with a known start time, frame count and AVC configuration. It can also skip picture reconstruction in Matroska when the first keyframe has a presentation timestamp and its progressive sequence header declares a positive reorder depth. Other H.264 streams keep the normal probe so relative seeks honor the stream start time. For HEVC in indexed MP4, an empty hvcC record can put the parameter sets in the first key sample. The probe reads that sample’s slice header and color information without decoding the picture. The HEVC decoder discards delayed pictures when flushed. During hardware decoding it keeps the reference lists required by the hardware and allocates motion vectors and reconstruction tables only if software decoding is selected.
+- **Probing and decoding:** The H.264 probe reads stream parameters from headers in indexed MOV or MP4 with a known start time, frame count and AVC configuration. It can also skip picture reconstruction in Matroska when the first keyframe has a presentation timestamp and its progressive sequence header declares a positive reorder depth. Other H.264 streams keep the normal probe so relative seeks honor the stream start time. For HEVC in indexed MP4, an empty hvcC record can put the parameter sets in the first key sample. The probe reads that sample’s slice header and color information without decoding the picture. The HEVC decoder discards delayed pictures when flushed. During hardware decoding it keeps the reference lists required by the hardware and allocates motion vectors and reconstruction tables only if software decoding is selected. Each coding tree block needs one pointer into the slice’s reference list table. The decoder allocates only that pointer for the mapping.
 - **Media sampling:** An ffconcat list can put `#silo-reuse-input` after the version line when all samples read one immutable file. Silo FFmpeg can then seek between adjacent ranges of the same MP4 without opening it again. This requires one AVC or HEVC video track and a fixed sample table. The demuxer rechecks the URL and input restrictions at every boundary. Matroska, fragmented MP4, extra video or subtitle tracks and multiple sample descriptions still open each range separately. Other FFmpeg builds ignore the comment.
 - **AVX2 color conversion:** The NV12 and NV21 paths in libswscale use the same chroma dither order as scalar C, including the final partial SIMD block.
 - **Targeted hardware encoder patches ([`patches/`](patches/)):**
@@ -111,16 +111,64 @@ stream properties before seeking. That preserves the opening audio
 bitrate on files where it changes later. The option requires packet
 output. It does not support counts or normal frame reports.
 
+To check that indexed media reaches a timestamp, add `-silo_tail_packet`
+with a single absolute interval such as `-read_intervals 7%8`. FFprobe
+still reads through that interval and reports at most one audio or video
+packet with a presentation timestamp in range. It excludes cover art.
+An empty packet list alone cannot establish whether a file is damaged.
+
 For indexed Matroska, add `-silo_pq_frame` to request a single HEVC PQ
 picture from the opening packet buffer. Include stream and frame fields in
 the JSON request and leave the streams unfiltered. When the first video
 packet cannot establish the frame, run the normal frame probe. Check for
-both options individually by requesting the corresponding version fields.
+each option individually by requesting the corresponding version fields.
 A value of 1 means the option is available.
 
 ```bash
-ffprobe -v error -show_entries program_version=silo_metadata_first,silo_pq_frame -of json
+ffprobe -v error -show_entries program_version=silo_metadata_first,silo_pq_frame,silo_tail_packet -of json
 ```
+
+Patch 0015 adds `silo_amd_queue=1` to `libplacebo`. On a compatible
+integrated Radeon using Mesa RADV, FFmpeg can render the next frame
+while exporting the previous one to VAAPI. The filter keeps one extra
+input and output alive. It requires DRM PRIME input, NV12 Vulkan output
+and a linear `-vf` chain with a single renderer. It stays off for complex
+graphs, frame mixing, frame rate conversion and deinterlacing.
+
+Test the path on a Radeon 780M with
+`tests/test_amd_queue.sh /path/to/ffmpeg /dev/dri/renderD128`.
+The test switches a Main 10 stream from PQ to HLG and back. It compares
+all 24 frames and timestamps with three separate renders. When only the
+VAAPI decoder pool changes, a compatible P010 export can keep the
+encoder display and the buffered picture. A repeated or earlier timestamp,
+a change of size, a new pixel format or a different device still replaces
+the graph.
+
+Patch 0016 lets the native VP9 decoder inspect the first visible key
+picture in Matroska or MP4 without reconstructing pixels. It still reads
+the encoded blocks and coefficients. Large tiled pictures can use up to
+four threads during discovery. Superframes, hardware decode and packets
+with extra side data keep the usual path.
+
+Patch 0017 counts spectral bits when the AAC encoder compares codebooks
+and chooses the coarse steps of the fast quantizer. The final step still
+evaluates distortion. Each encoder caches the cube roots of possible
+escape values in 32 KiB.
+
+Patch 0018 defers unused transforms on AAC LC tracks with 1,024 samples
+per frame. It also initializes the filter banks for spectral band replication
+when a stream first needs them. This reduces the work of opening a file
+with multiple AAC tracks.
+
+For AAC channel configuration 2, patch 0019 silences the right channel
+when a frame carries only a single channel element. A complete pair
+keeps both channels even if another element follows. For AAC LC, HE-AAC, Main and LTP,
+the decoder discards saved audio when an element returns after a gap
+in this mapping. It also handles declared switches between mono and
+stereo when the core object type, sample rate and frame length match.
+It clears old gain and noise values before SBR smoothing resumes.
+A change to parametric stereo alone leaves the mono element active.
+The separate error resilient decoder keeps its original behavior.
 
 On Linux amd64, Quick Sync on Gen8 through Gen11 uses the bundled Intel
 Media SDK 22.5.4. [Intel has discontinued this runtime](https://github.com/Intel-Media-SDK/MediaSDK/blob/master/README.rst)
