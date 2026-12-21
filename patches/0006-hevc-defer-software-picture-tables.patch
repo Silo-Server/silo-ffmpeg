@@ -5,13 +5,24 @@ Adapted from timsoret's Deckard FFmpeg 4b83a9b0a79ccb7fc68d6d0d09bf4d6cda57678f.
 Only software reconstruction requires the per-layer scratch arrays, motion
 vectors and per-CTB reference list mapping. Keep the per-slice lists for
 hardware backends. Re-evaluate the choice on each frame so a format change
-or hardware setup failure can select software decoding.
+or hardware setup failure can select software decoding. The mapping
+stores one pointer per coding tree block. Allocate the per-slice lists
+separately, without reserving a full list for each pointer.
 
 SPDX-License-Identifier: LGPL-2.1-or-later
 ---
 diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
 --- a/libavcodec/hevc/hevcdec.c
 +++ b/libavcodec/hevc/hevcdec.c
+@@ -142,7 +142,7 @@
+         goto fail;
+
+     l->tab_mvf_pool = av_refstruct_pool_alloc(min_pu_size * sizeof(MvField), 0);
+-    l->rpl_tab_pool = av_refstruct_pool_alloc(ctb_count   * sizeof(RefPicListTab), 0);
++    l->rpl_tab_pool = av_refstruct_pool_alloc(ctb_count   * sizeof(RefPicListTab *), 0);
+     if (!l->tab_mvf_pool || !l->rpl_tab_pool)
+         goto fail;
+
 @@ -770,34 +770,21 @@
      return 0;
  }

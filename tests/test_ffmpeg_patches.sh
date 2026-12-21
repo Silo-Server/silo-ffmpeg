@@ -271,6 +271,14 @@ test "$(probe stream=color_transfer "$tmp/two-pictures.mp4")" = smpte2084
 "$ffprobe" -v debug -f concat -safe 0 -show_packets "$tmp/list" > /dev/null 2> "$tmp/short.log"
 test "$(grep -Fc "Opening 'file:$tmp/short.mp4' for reading" "$tmp/short.log")" = 2
 
+# Each 16 × 16 coding tree block needs one pointer to the slice lists.
+# The largest plane fits in 2.75 MiB. Storing 8192 full tables exceeds 3 MiB
+# even with 32 bit pointers.
+"$ffmpeg" -v error -f lavfi -i color=size=2048x1024:rate=1:duration=1 \
+    -c:v libx265 -x265-params 'ctu=16:log-level=error:pools=none:frame-threads=1' "$tmp/ctu16.mkv"
+"$ffmpeg" -v error -xerror -abort_on empty_output -max_alloc 2883584 \
+    -threads 1 -i "$tmp/ctu16.mkv" -f null -
+
 # Changing SPS must recreate the software tables in every frame worker.
 # Decode each segment separately to obtain the expected sequence of pixels.
 for size in 320x192 448x256; do
