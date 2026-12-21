@@ -297,7 +297,52 @@ for ext in mp4 mkv; do
         test -s "$tmp/blocked"
         test "$(wc -l < "$tmp/blocked")" -lt "$(wc -l < "$tmp/packets.0")"
     fi
+
+    # Two nearby ranges seek inside the same input buffer. An interrupt
+    # after the first packet must still stop the second range.
+    {
+        printf 'ffconcat version 1.0\n#silo-reuse-input\n'
+        for start in 10 11; do
+            printf "file 'file:%s'\ninpoint %d.%d\noutpoint %d.2\n" "$tmp/reorder.$ext" "$offset" "$start" "$offset"
+        done
+    } > "$tmp/list"
+    "$decoder_test" interrupt "$tmp/list"
 done
+
+# A forward seek may reuse a Matroska input whose video index still
+# matches its Cues. The last, backward seek must reopen it.
+for reuse in 0 1; do
+    {
+        printf 'ffconcat version 1.0\n'
+        if ((reuse)); then printf '#silo-reuse-input\n'; fi
+        for sample in 5 6 7 5; do
+            printf "file 'file:%s'\nfile_packet_meta sample %d\n" "$tmp/reorder.mkv" "$sample"
+            printf 'inpoint %d.1\noutpoint %d.6\n' "$sample" "$sample"
+        done
+    } > "$tmp/list"
+    "$ffprobe" -v debug -f concat -safe 0 -show_packets -show_data_hash sha256 \
+        -of compact "$tmp/list" > "$tmp/packets.$reuse" 2> "$tmp/log.$reuse"
+done
+test -s "$tmp/packets.0"
+cmp "$tmp/packets.0" "$tmp/packets.1"
+opened="Opening 'file:$tmp/reorder.mkv' for reading"
+test "$(grep -Fc "$opened" "$tmp/log.0")" = 4
+test "$(grep -Fc "$opened" "$tmp/log.1")" = 2
+
+# Seek on the audio track across a gap at the second range boundary.
+"$ffmpeg" -v error -i "$tmp/source.mp4" -f lavfi -i sine=sample_rate=32000:duration=4 \
+    -af "aselect='not(between(t,1.85,2.2))'" -c:v copy -c:a aac "$tmp/gap.mkv"
+for reuse in 0 1; do
+    {
+        printf 'ffconcat version 1.0\n'
+        if ((reuse)); then printf '#silo-reuse-input\n'; fi
+        for sample in 1 2; do
+            printf "file 'file:%s'\ninpoint %d\noutpoint %d.5\n" "$tmp/gap.mkv" "$sample" "$sample"
+        done
+    } > "$tmp/list"
+    "$decoder_test" audio-seek "$tmp/list" > "$tmp/audio.$reuse"
+done
+cmp "$tmp/audio.0" "$tmp/audio.1"
 
 # Probing through a late audio start must preserve the first video dimensions.
 for size in 320x180 640x360; do

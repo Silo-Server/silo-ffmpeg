@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // Exercise codec state transitions that the CLI alone cannot observe.
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 #include <libavcodec/avcodec.h>
@@ -132,8 +133,56 @@ static int check_decoder(const char *path, enum AVCodecID id)
     return 0;
 }
 
+static int interrupted(void *opaque)
+{
+    return *(const int *)opaque;
+}
+
+static int check_sample(const char *path, int cancel)
+{
+    AVFormatContext *input = avformat_alloc_context();
+    AVDictionary *options = NULL;
+    AVPacket *packet = av_packet_alloc();
+    int stop = 0, ret;
+
+    CHECK(input && packet);
+    input->interrupt_callback = (AVIOInterruptCB){ interrupted, &stop };
+    CHECK(av_dict_set(&options, "safe", "0", 0) == 0);
+    CHECK(avformat_open_input(&input, path, NULL, &options) == 0);
+    av_dict_free(&options);
+    if (cancel) {
+        CHECK(av_read_frame(input, packet) == 0);
+        stop = 1;
+        do {
+            av_packet_unref(packet);
+            ret = av_read_frame(input, packet);
+        } while (ret == 0);
+        CHECK(ret == AVERROR_EXIT);
+    } else {
+        /* After audio resumes in the second range, seek back to its start.
+         * A stale audio index can select a packet from the first range. */
+        CHECK(input->nb_streams == 2 && input->streams[1]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO);
+        int64_t start = av_rescale_q(1, (AVRational){ 1, 2 }, input->streams[1]->time_base);
+        do {
+            av_packet_unref(packet);
+            CHECK(av_read_frame(input, packet) == 0);
+        } while (packet->stream_index != 1 || packet->pts < start);
+        av_packet_unref(packet);
+        CHECK(avformat_seek_file(input, 1, INT64_MIN, start, start, 0) == 0);
+        CHECK(av_read_frame(input, packet) == 0 && packet->pos >= 0);
+        printf("%d %" PRId64 " %" PRId64 "\n", packet->stream_index, packet->pos, packet->pts);
+    }
+    av_packet_free(&packet);
+    avformat_close_input(&input);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 3 && !strcmp(argv[1], "interrupt"))
+        return check_sample(argv[2], 1);
+    if (argc == 3 && !strcmp(argv[1], "audio-seek"))
+        return check_sample(argv[2], 0);
     CHECK(argc == 4);
     return check_decoder(argv[1], AV_CODEC_ID_H264) ||
            check_decoder(argv[2], AV_CODEC_ID_HEVC) ||

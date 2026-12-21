@@ -2,15 +2,26 @@ From: Silo Contributors
 Subject: [PATCH] avformat/concat: allow repeated seeks in a sampling list
 
 In a list marked #silo-reuse-input, consecutive ranges of one immutable
-MP4 can share the open demuxer. Check the input and its options before
-every seek. Other ffconcat readers ignore the comment.
+input can share the open demuxer. Check the URL and options before each
+seek. Accept fixed MP4 sample tables and forward seeks in local AVC
+Matroska with a video index that still matches its original Cues.
+Reset the audio index between ranges and honor interrupts on buffered
+seeks. Other ffconcat readers ignore the comment.
 
 SPDX-License-Identifier: LGPL-2.1-or-later
 ---
 diff --git a/libavformat/concatdec.c b/libavformat/concatdec.c
 --- a/libavformat/concatdec.c
 +++ b/libavformat/concatdec.c
-@@ -27,12 +27,14 @@
+@@ -18,6 +18,7 @@
+  * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+
++#include "config_components.h"
+ #include "libavutil/attributes_internal.h"
+ #include "libavutil/avstring.h"
+ #include "libavutil/avassert.h"
+@@ -27,12 +28,15 @@
  #include "libavutil/opt.h"
  #include "libavutil/parseutils.h"
  #include "libavutil/timestamp.h"
@@ -22,10 +33,11 @@ diff --git a/libavformat/concatdec.c b/libavformat/concatdec.c
  #include "demux.h"
  #include "internal.h"
 +#include "isom.h"
++#include "matroska.h"
  #include "url.h"
 
  typedef enum ConcatMatchMode {
-@@ -43,6 +45,7 @@
+@@ -43,6 +47,7 @@
  typedef struct ConcatStream {
      AVBSFContext *bsf;
      int out_stream_index;
@@ -33,7 +45,7 @@ diff --git a/libavformat/concatdec.c b/libavformat/concatdec.c
  } ConcatStream;
 
  typedef struct {
-@@ -73,6 +76,8 @@
+@@ -73,6 +78,8 @@
      ConcatMatchMode stream_match_mode;
      unsigned auto_convert;
      int segment_time_metadata;
@@ -42,7 +54,7 @@ diff --git a/libavformat/concatdec.c b/libavformat/concatdec.c
      int recursion_depth;
  } ConcatContext;
 
-@@ -302,6 +307,7 @@
+@@ -302,6 +309,7 @@
 
      for (i = cat->cur_file->nb_streams; i < cat->avf->nb_streams; i++) {
          map[i].out_stream_index = -1;
@@ -50,7 +62,7 @@ diff --git a/libavformat/concatdec.c b/libavformat/concatdec.c
          if ((ret = detect_stream_specific(avf, i)) < 0)
              return ret;
      }
-@@ -334,13 +340,84 @@
+@@ -334,13 +342,99 @@
      return AV_NOPTS_VALUE;
  }
 
@@ -61,7 +73,7 @@ diff --git a/libavformat/concatdec.c b/libavformat/concatdec.c
 +/* A sampling list can seek repeatedly in a single, immutable source. The
 + * child must still get the same options (including the input whitelists)
 + * and each entry needs its own timestamp shift, metadata and filters. */
-+static int can_reuse_input(ConcatContext *cat, const ConcatFile *file)
++static int can_reuse_input(ConcatContext *cat, const ConcatFile *file, int64_t *pos)
 +{
 +    const AVDictionaryEntry *a = NULL, *b = NULL;
 +    const AVFormatContext *in = cat->avf;
@@ -75,13 +87,34 @@ diff --git a/libavformat/concatdec.c b/libavformat/concatdec.c
 +        cat->cur_file->inpoint == AV_NOPTS_VALUE ||
 +        cat->cur_file->outpoint == AV_NOPTS_VALUE ||
 +        strcmp(file->url, cat->cur_file->url) ||
-+        !av_match_name("mov", in->iformat->name) ||
 +        cat->cur_file->nb_streams != in->nb_streams)
 +        return 0;
 +
++    do {
++        a = av_dict_iterate(cat->cur_file->options, a);
++        b = av_dict_iterate(file->options, b);
++        if (!a || !b)
++            break;
++    } while (!strcmp(a->key, b->key) && !strcmp(a->value, b->value));
++    if (a || b)
++        return 0;
++
++#if CONFIG_MATROSKA_DEMUXER
++    if (av_match_name("matroska", in->iformat->name)) {
++        if (strncmp(file->url, "file:", 5) || in->pb->eof_reached ||
++            file->inpoint <= cat->cur_file->inpoint || file->outpoint <= file->inpoint)
++            return 0;
++        for (unsigned i = 0; i < in->nb_streams; i++)
++            if (in->streams[i]->codecpar->sample_rate != cat->cur_file->streams[i].sample_rate)
++                return 0;
++        *pos = ff_matroska_prepare_sample(cat->avf, file->inpoint);
++        return *pos >= 0;
++    }
++#endif
 +    /* Only reuse a fixed MOV sample table. A seek can retain a previous
-+     * sample description or miss a palette delivered on the first packet.
-+     * Matroska builds and prunes its seek index while reading. */
++     * sample description or miss a palette delivered on the first packet. */
++    if (!av_match_name("mov", in->iformat->name))
++        return 0;
 +    mov = in->priv_data;
 +    if (mov->trex_count || mov->frag_index.nb_items || !mov->seek_individually)
 +        return 0;
@@ -120,13 +153,7 @@ diff --git a/libavformat/concatdec.c b/libavformat/concatdec.c
 +        return 0;
 +    cat->checked_timing = 1;
 +
-+    do {
-+        a = av_dict_iterate(cat->cur_file->options, a);
-+        b = av_dict_iterate(file->options, b);
-+        if (!a || !b)
-+            return !a && !b;
-+    } while (!strcmp(a->key, b->key) && !strcmp(a->value, b->value));
-+    return 0;
++    return 1;
 +}
 +
 +static int open_input(AVFormatContext *avf, ConcatFile *file)
@@ -139,7 +166,18 @@ diff --git a/libavformat/concatdec.c b/libavformat/concatdec.c
      if (cat->avf)
          avformat_close_input(&cat->avf);
 
-@@ -377,6 +454,33 @@
+@@ -371,12 +465,53 @@
+         avformat_close_input(&cat->avf);
+         return ret;
+     }
++#if CONFIG_MATROSKA_DEMUXER
++    if (cat->reuse_input && !strncmp(file->url, "file:", 5) &&
++        av_match_name("matroska", cat->avf->iformat->name))
++        ff_matroska_save_sample_index(cat->avf);
++#endif
+     av_dict_set(&options, "recursion_depth", NULL, 0);
+     if (options) {
+         av_log(avf, AV_LOG_WARNING, "Unused options for '%s'.\n", file->url);
          /* TODO log unused options once we have a proper string API */
          av_dict_free(&options);
      }
@@ -150,9 +188,15 @@ diff --git a/libavformat/concatdec.c b/libavformat/concatdec.c
 +{
 +    ConcatContext *cat = avf->priv_data;
 +    ConcatFile *file = &cat->files[fileno];
++    int64_t pos = -1;
 +    int reused = 0, ret;
 +
-+    if (can_reuse_input(cat, file)) {
++    /* Buffered seeks can otherwise skip the interrupt callback entirely. */
++    if (cat->reuse_input && cat->avf &&
++        ((cat->avf->pb && cat->avf->pb->error == AVERROR_EXIT) ||
++         ff_check_interrupt(&avf->interrupt_callback)))
++        return AVERROR_EXIT;
++    if (can_reuse_input(cat, file, &pos)) {
 +        /* detect_stream_specific put the converted extradata on the
 +         * input stream. Restore the original before building a fresh
 +         * h264_mp4toannexb so in-band parameter sets cannot leak. */
@@ -163,9 +207,12 @@ diff --git a/libavformat/concatdec.c b/libavformat/concatdec.c
 +                return ret;
 +        }
 +        ret = avformat_seek_file(cat->avf, -1, INT64_MIN, file->inpoint, file->inpoint, 0);
-+        if (ret == AVERROR_EXIT)
-+            return ret;
++        if (ret == AVERROR_EXIT || cat->avf->pb->error == AVERROR_EXIT)
++            return AVERROR_EXIT;
 +        reused = ret >= 0;
++        /* matroska_read_seek can succeed despite a failed avio_seek. */
++        if (pos >= 0 && (cat->avf->pb->error || avio_tell(cat->avf->pb) != pos))
++            reused = 0;
 +    }
 +    if (!reused && (ret = open_input(avf, file)) < 0)
 +        return ret;
@@ -173,7 +220,7 @@ diff --git a/libavformat/concatdec.c b/libavformat/concatdec.c
      cat->cur_file = file;
      file->start_time = !fileno ? 0 :
                         cat->files[fileno - 1].start_time +
-@@ -393,7 +497,7 @@
+@@ -393,7 +528,7 @@
 
      if ((ret = match_streams(avf)) < 0)
          return ret;
@@ -182,7 +229,7 @@ diff --git a/libavformat/concatdec.c b/libavformat/concatdec.c
         if ((ret = avformat_seek_file(cat->avf, -1, INT64_MIN, file->inpoint, file->inpoint, 0)) < 0)
             return ret;
      }
-@@ -488,6 +592,9 @@
+@@ -488,6 +623,9 @@
          line++;
          cursor = bp.str;
          keyword = get_keyword(&cursor);
@@ -192,3 +239,161 @@ diff --git a/libavformat/concatdec.c b/libavformat/concatdec.c
          if (!*keyword || *keyword == '#')
              continue;
          for (dir = syntax; dir < syntax + FF_ARRAY_ELEMS(syntax); dir++)
+diff --git a/libavformat/matroska.h b/libavformat/matroska.h
+--- a/libavformat/matroska.h
++++ b/libavformat/matroska.h
+@@ -438,4 +438,10 @@
+
+ #define DVCC_DVVC_BLOCK_TYPE_NAME "Dolby Vision configuration"
+
++/* Preserve the audio index from stream discovery for marked sample lists. */
++void ff_matroska_save_sample_index(AVFormatContext *s);
++
++/* Restore the audio index and return the expected video position, or -1. */
++int64_t ff_matroska_prepare_sample(AVFormatContext *s, int64_t inpoint);
++
+ #endif /* AVFORMAT_MATROSKA_H */
+diff --git a/libavformat/matroskadec.c b/libavformat/matroskadec.c
+--- a/libavformat/matroskadec.c
++++ b/libavformat/matroskadec.c
+@@ -51,6 +51,7 @@
+ #include "libavutil/time_internal.h"
+ #include "libavutil/spherical.h"
+
++#include "libavcodec/avcodec.h"
+ #include "libavcodec/bytestream.h"
+ #include "libavcodec/defs.h"
+ #include "libavcodec/flac.h"
+@@ -424,6 +425,9 @@
+
+     /* File has a CUES element, but we defer parsing until it is needed. */
+     int cues_parsing_deferred;
++
++    AVIndexEntry *sample_audio_index;
++    int nb_sample_audio_entries;
+
+     /* Level1 elements and whether they were read yet */
+     MatroskaLevel1Element level1_elems[64];
+@@ -4338,6 +4342,114 @@
+     return 0;
+ }
+
++/* Called once after stream discovery. Matroska also indexes audio packets
++ * as it reads. An explicit seek on the audio stream must not find packets
++ * left in its index by earlier sample ranges. */
++void ff_matroska_save_sample_index(AVFormatContext *s)
++{
++    MatroskaDemuxContext *m = s->priv_data;
++
++    if (s->nb_streams != 2)
++        return;
++    for (unsigned i = 0; i < 2; i++) {
++        const FFStream *sti = cffstream(s->streams[i]);
++        const AVCodecParameters *p = sti->pub.codecpar;
++        size_t size = sti->nb_index_entries * sizeof(AVIndexEntry);
++
++        if ((p->codec_id != AV_CODEC_ID_AAC && p->codec_id != AV_CODEC_ID_AC3) ||
++            s->streams[1 - i]->codecpar->codec_id != AV_CODEC_ID_H264)
++            continue;
++        m->nb_sample_audio_entries = sti->nb_index_entries;
++        if (size && size <= s->max_index_size)
++            m->sample_audio_index = av_memdup(sti->index_entries, size);
++        return;
++    }
++}
++
++/* A marked concat list may reuse a seek only when the current video
++ * index is still exactly the one built from the original Cues. A new
++ * keyframe can insert an entry or replace one at the same timestamp.
++ * ff_reduce_index retains at least half the limit when pruning, so a
++ * smaller table cannot have lost extra entries to pruning. */
++int64_t ff_matroska_prepare_sample(AVFormatContext *s, int64_t inpoint)
++{
++    const MatroskaDemuxContext *m = s->priv_data;
++    const MatroskaTrack *tracks = m->tracks.elem;
++    const MatroskaIndex *cues = m->index.elem;
++    const FFStream *video = NULL;
++    FFStream *audio = NULL;
++    uint64_t track_num = 0;
++    int64_t ts;
++    int k;
++
++    if (m->done || m->cues_parsing_deferred || m->index.nb_elem < 2 ||
++        m->levels[0].length == EBML_UNKNOWN_LENGTH || s->seek2any ||
++        (s->flags & ~(AVFMT_FLAG_AUTO_BSF | AVFMT_FLAG_NONBLOCK)) || s->nb_streams != m->tracks.nb_elem ||
++        s->nb_streams > 2 || m->index.nb_elem >= s->max_index_size / sizeof(AVIndexEntry) / 2 ||
++        cues[1].time > 1E14 / m->time_scale)
++        return -1;
++    for (unsigned i = 0; i < s->nb_streams; i++) {
++        const MatroskaTrack *t = &tracks[i];
++        AVStream *st = s->streams[i];
++        FFStream *sti = ffstream(st);
++        const AVCodecParameters *p = st->codecpar;
++        if (!t->num || (i && t->num == tracks[0].num) || t->stream != st ||
++            t->ms_compat || t->has_palette || sti->request_probe > 0 ||
++            t->time_scale != 1.0 || t->needs_decoding || !t->codec_id ||
++            sti->first_dts == AV_NOPTS_VALUE || sti->avctx->codec_id != p->codec_id ||
++            sti->avctx->has_b_frames != p->video_delay || sti->need_context_update)
++            return -1;
++        if (p->codec_type == AVMEDIA_TYPE_AUDIO) {
++            audio = sti;
++            if (sti->skip_to_keyframe ||
++                !((p->codec_id == AV_CODEC_ID_AAC && !strcmp(t->codec_id, "A_AAC")) ||
++                  (p->codec_id == AV_CODEC_ID_AC3 && !strcmp(t->codec_id, "A_AC3"))))
++                return -1;
++            continue;
++        }
++        /* A native AVC track supplies PTS. Reject parser timing changes
++         * and any DTS history that ff_read_frame_flush does not reset. */
++        if (video || t->codec_delay || p->codec_id != AV_CODEC_ID_H264 ||
++            strcmp(t->codec_id, "V_MPEG4/ISO/AVC") || sti->avctx->extradata_size < 7 ||
++            sti->avctx->extradata[0] != 1 || sti->dts_misordered || sti->dts_ordered ||
++            (st->disposition & AV_DISPOSITION_ATTACHED_PIC) ||
++            av_cmp_q(sti->avctx->framerate, p->framerate) ||
++            sti->nb_index_entries != m->index.nb_elem || av_find_default_stream_index(s) != i)
++            return -1;
++        for (unsigned j = 0; j < FF_ARRAY_ELEMS(sti->pts_reorder_error_count); j++)
++            if (sti->pts_reorder_error_count[j])
++                return -1;
++        video = sti;
++        track_num = t->num;
++    }
++    if (!video)
++        return -1;
++    for (unsigned i = 0; i < m->index.nb_elem; i++) {
++        const MatroskaIndexPos *pos = cues[i].pos.elem;
++        const AVIndexEntry *e = &video->index_entries[i];
++        if (cues[i].pos.nb_elem != 1 || pos->track != track_num ||
++            e->timestamp < 0 || e->timestamp != cues[i].time ||
++            e->pos <= m->segment_start || e->pos - m->segment_start != pos->pos ||
++            pos->pos >= m->levels[0].length || e->flags != AVINDEX_KEYFRAME)
++            return -1;
++    }
++    /* The last entry can force a scan to extend the index. */
++    ts = av_rescale_q(inpoint, AV_TIME_BASE_Q, video->pub.time_base);
++    k = ff_index_search_timestamp(video->index_entries, video->nb_index_entries, ts, AVSEEK_FLAG_BACKWARD);
++    if (k < 0 || k == video->nb_index_entries - 1)
++        return -1;
++    if (audio) {
++        if (m->nb_sample_audio_entries) {
++            if (!m->sample_audio_index || audio->nb_index_entries < m->nb_sample_audio_entries)
++                return -1;
++            memcpy(audio->index_entries, m->sample_audio_index,
++                   m->nb_sample_audio_entries * sizeof(AVIndexEntry));
++        }
++        audio->nb_index_entries = m->nb_sample_audio_entries;
++    }
++    return video->index_entries[k].pos;
++}
++
+ static int matroska_read_seek(AVFormatContext *s, int stream_index,
+                               int64_t timestamp, int flags)
+ {
+@@ -4417,6 +4529,7 @@
+     for (n = 0; n < matroska->tracks.nb_elem; n++)
+         if (tracks[n].type == MATROSKA_TRACK_TYPE_AUDIO)
+             av_freep(&tracks[n].audio.buf);
++    av_freep(&matroska->sample_audio_index);
+     ebml_free(matroska_segment, matroska);
+
+     return 0;
