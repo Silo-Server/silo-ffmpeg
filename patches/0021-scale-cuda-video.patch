@@ -1,0 +1,152 @@
+From: Silo Contributors
+Subject: [PATCH] avfilter/scale_cuda: split common video conversions into a small module
+
+On a cold driver cache, compiling all 416 kernels can take longer than
+the hardware deinterlace probe. Group the bicubic conversions that
+deinterlacing and bitmap subtitles use with the bilinear conversions
+used for thumbnails. Keep every other conversion in the original module.
+
+SPDX-License-Identifier: MIT
+---
+diff --git a/libavfilter/Makefile b/libavfilter/Makefile
+--- a/libavfilter/Makefile
++++ b/libavfilter/Makefile
+@@ -490,7 +490,12 @@
+ OBJS-$(CONFIG_SCALE_D3D11_FILTER)            += vf_scale_d3d11.o scale_eval.o d3d11/scale.o d3d11_filter.o
+ OBJS-$(CONFIG_SCALE_D3D12_FILTER)            += vf_scale_d3d12.o scale_eval.o
+ OBJS-$(CONFIG_SCALE_CUDA_FILTER)             += vf_scale_cuda.o scale_eval.o \
+-                                                vf_scale_cuda.ptx.o cuda/load_helper.o
++                                                vf_scale_cuda.ptx.o vf_scale_cuda_video.ptx.o cuda/load_helper.o
++
++libavfilter/vf_scale_cuda_video.ptx: override NVCCFLAGS += -DSCALE_CUDA_VIDEO
++libavfilter/vf_scale_cuda_video.ptx: libavfilter/vf_scale_cuda.cu $(SRC_PATH)/compat/cuda/cuda_runtime.h
++	$(COMPILE_NVCC)
++
+ OBJS-$(CONFIG_SCALE_NPP_FILTER)              += vf_scale_npp.o scale_eval.o
+ OBJS-$(CONFIG_SCALE_OPENCL_FILTER)           += vf_scale_opencl.o opencl.o opencl/scale.o scale_eval.o
+ OBJS-$(CONFIG_SCALE_QSV_FILTER)              += vf_vpp_qsv.o
+diff --git a/libavfilter/vf_scale_cuda.c b/libavfilter/vf_scale_cuda.c
+--- a/libavfilter/vf_scale_cuda.c
++++ b/libavfilter/vf_scale_cuda.c
+@@ -22,6 +22,7 @@
+
+ #include <float.h>
+ #include <stdio.h>
++#include <string.h>
+
+ #include "libavutil/avassert.h"
+ #include "libavutil/common.h"
+@@ -385,6 +386,9 @@
+
+     extern const unsigned char ff_vf_scale_cuda_ptx_data[];
+     extern const unsigned int ff_vf_scale_cuda_ptx_len;
++    extern const unsigned char ff_vf_scale_cuda_video_ptx_data[];
++    extern const unsigned int ff_vf_scale_cuda_video_ptx_len;
++    int video = 0;
+
+     switch(s->interp_algo) {
+     case INTERP_ALGO_NEAREST:
+@@ -393,12 +397,14 @@
+         s->interp_as_integer = 1;
+         break;
+     case INTERP_ALGO_BILINEAR:
++        video = !strcmp(out_fmt_name, "semiplanar8") || !strcmp(out_fmt_name, "semiplanar10");
+         function_infix = "Bilinear";
+         s->interp_use_linear = 1;
+         s->interp_as_integer = 1;
+         break;
+     case INTERP_ALGO_DEFAULT:
+     case INTERP_ALGO_BICUBIC:
++        video = !strcmp(out_fmt_name, "planar8") || !strcmp(out_fmt_name, "semiplanar8");
+         function_infix = "Bicubic";
+         s->interp_use_linear = 0;
+         s->interp_as_integer = 0;
+@@ -418,7 +424,8 @@
+         return ret;
+
+     ret = ff_cuda_load_module(ctx, s->hwctx, &s->cu_module,
+-                              ff_vf_scale_cuda_ptx_data, ff_vf_scale_cuda_ptx_len);
++                              video ? ff_vf_scale_cuda_video_ptx_data : ff_vf_scale_cuda_ptx_data,
++                              video ? ff_vf_scale_cuda_video_ptx_len  : ff_vf_scale_cuda_ptx_len);
+     if (ret < 0)
+         goto fail;
+
+diff --git a/libavfilter/vf_scale_cuda.cu b/libavfilter/vf_scale_cuda.cu
+--- a/libavfilter/vf_scale_cuda.cu
++++ b/libavfilter/vf_scale_cuda.cu
+@@ -1284,6 +1284,7 @@
+     NEAREST_KERNEL_RAW(rgba_ ## C)  \
+     NEAREST_KERNEL_RAW(bgra_ ## C)  \
+
++#ifndef SCALE_CUDA_VIDEO
+ NEAREST_KERNELS(planar8)
+ NEAREST_KERNELS(planar10)
+ NEAREST_KERNELS(planar16)
+@@ -1295,6 +1296,7 @@
+ NEAREST_KERNELS_RGB(bgr0)
+ NEAREST_KERNELS_RGB(rgba)
+ NEAREST_KERNELS_RGB(bgra)
++#endif
+
+ #define BILINEAR_KERNEL(C, S) \
+     __global__ void Subsample_Bilinear_##C##S(                      \
+@@ -1324,17 +1326,20 @@
+     BILINEAR_KERNEL_RAW(rgba_ ## C) \
+     BILINEAR_KERNEL_RAW(bgra_ ## C)
+
++#ifdef SCALE_CUDA_VIDEO
++BILINEAR_KERNELS(semiplanar8)
++BILINEAR_KERNELS(semiplanar10)
++#else
+ BILINEAR_KERNELS(planar8)
+ BILINEAR_KERNELS(planar10)
+ BILINEAR_KERNELS(planar16)
+-BILINEAR_KERNELS(semiplanar8)
+-BILINEAR_KERNELS(semiplanar10)
+ BILINEAR_KERNELS(semiplanar16)
+
+ BILINEAR_KERNELS_RGB(rgb0)
+ BILINEAR_KERNELS_RGB(bgr0)
+ BILINEAR_KERNELS_RGB(rgba)
+ BILINEAR_KERNELS_RGB(bgra)
++#endif
+
+ #define BICUBIC_KERNEL(C, S) \
+     __global__ void Subsample_Bicubic_##C##S(                                        \
+@@ -1364,10 +1369,12 @@
+     BICUBIC_KERNEL_RAW(rgba_ ## C)  \
+     BICUBIC_KERNEL_RAW(bgra_ ## C)
+
++#ifdef SCALE_CUDA_VIDEO
+ BICUBIC_KERNELS(planar8)
++BICUBIC_KERNELS(semiplanar8)
++#else
+ BICUBIC_KERNELS(planar10)
+ BICUBIC_KERNELS(planar16)
+-BICUBIC_KERNELS(semiplanar8)
+ BICUBIC_KERNELS(semiplanar10)
+ BICUBIC_KERNELS(semiplanar16)
+
+@@ -1375,6 +1382,7 @@
+ BICUBIC_KERNELS_RGB(bgr0)
+ BICUBIC_KERNELS_RGB(rgba)
+ BICUBIC_KERNELS_RGB(bgra)
++#endif
+
+ #define LANCZOS_KERNEL(C, S) \
+     __global__ void Subsample_Lanczos_##C##S(                                        \
+@@ -1404,6 +1412,7 @@
+     LANCZOS_KERNEL_RAW(rgba_ ## C)  \
+     LANCZOS_KERNEL_RAW(bgra_ ## C)
+
++#ifndef SCALE_CUDA_VIDEO
+ LANCZOS_KERNELS(planar8)
+ LANCZOS_KERNELS(planar10)
+ LANCZOS_KERNELS(planar16)
+@@ -1415,4 +1424,5 @@
+ LANCZOS_KERNELS_RGB(bgr0)
+ LANCZOS_KERNELS_RGB(rgba)
+ LANCZOS_KERNELS_RGB(bgra)
+-}
++#endif
++}

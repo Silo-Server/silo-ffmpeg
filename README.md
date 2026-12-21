@@ -179,6 +179,11 @@ a CUDA kernel. Silo can request an output size that tone mapping
 already produced. Run `tests/test_cuda_passthrough.sh /path/to/ffmpeg 0`
 on an NVIDIA host to verify both passthrough and resizing.
 
+Patch 0021 groups the CUDA kernels for bitmap subtitles, deinterlace
+checks and thumbnails in a smaller module. The driver can compile
+these conversions without compiling every other format and resize
+algorithm on the first run.
+
 On Linux amd64, Quick Sync on Gen8 through Gen11 uses the bundled Intel
 Media SDK 22.5.4. [Intel has discontinued this runtime](https://github.com/Intel-Media-SDK/MediaSDK/blob/master/README.rst)
 and no longer provides security fixes. Newer supported GPUs use the Intel

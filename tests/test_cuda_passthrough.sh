@@ -23,3 +23,11 @@ cmp "$tmp/reference" "$tmp/pinned"
 # Changing size still requires the scaler.
 frame ",scale_cuda=w=96:h=54" >"$tmp/resized"
 test "$(wc -c < "$tmp/resized")" -eq $((96 * 54 * 3 / 2))
+
+# Bitmap overlays convert NV12 to planar video and back.
+frame ",scale_cuda=format=yuv420p,scale_cuda=format=nv12" >"$tmp/overlay"
+cmp "$tmp/reference" "$tmp/overlay"
+
+# Force copies through both modules at the same size.
+frame ",scale_cuda=interp_algo=bilinear:passthrough=0,scale_cuda=interp_algo=nearest:passthrough=0" >"$tmp/copied"
+cmp "$tmp/reference" "$tmp/copied"
