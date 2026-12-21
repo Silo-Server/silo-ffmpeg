@@ -365,7 +365,7 @@ RUN set -eux; \
         test -s /opt/silo-ffmpeg/share/licenses/silo-ffmpeg/intel-media-sdk/LICENSE; \
     fi; \
     FILTERS="$(/opt/silo-ffmpeg/bin/ffmpeg -hide_banner -filters)"; \
-    for f in silo_tonemap silo_tonemap_cuda silo_tonemap_opencl silo_subtitles_cuda \
+    for f in silo_tonemap silo_tonemap_cuda silo_tonemap_opencl silo_subtitles_cuda silo_subtitles_opencl \
              silo_scale silo_scale_cuda silo_scale_opencl \
              tonemapx tonemap_cuda tonemap_opencl scale_opencl overlay_opencl scale_cuda overlay_cuda subtitles zscale; do \
         echo "$FILTERS" | grep -qw "$f"; \

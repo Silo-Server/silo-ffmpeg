@@ -1,0 +1,275 @@
+From: Silo Contributors
+Subject: [PATCH] avfilter: burn text subtitles on OpenCL NV12 frames
+
+Keep the stock subtitle loader, renderer and blend arithmetic. Transfer
+the bounding rectangle of the current cue instead of every video frame.
+The input allocator forwards the reverse VAAPI mapping to the tone mapper.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/configure b/configure
+--- a/configure
++++ b/configure
+@@ -4257,6 +4257,7 @@
+ sr_filter_select="dnn"
+ stereo3d_filter_deps="gpl"
+ subtitles_filter_deps="avformat avcodec libass"
++silo_subtitles_opencl_filter_deps="opencl subtitles_filter"
+ super2xsai_filter_deps="gpl"
+ pixfmts_super2xsai_test_deps="super2xsai_filter"
+ tinterlace_filter_deps="gpl"
+diff --git a/libavfilter/allfilters.c b/libavfilter/allfilters.c
+--- a/libavfilter/allfilters.c
++++ b/libavfilter/allfilters.c
+@@ -501,6 +501,7 @@
+ extern const FFFilter ff_vf_stereo3d;
+ extern const FFFilter ff_vf_streamselect;
+ extern const FFFilter ff_vf_subtitles;
++extern const FFFilter ff_vf_silo_subtitles_opencl;
+ extern const FFFilter ff_vf_super2xsai;
+ extern const FFFilter ff_vf_swaprect;
+ extern const FFFilter ff_vf_swapuv;
+diff --git a/libavfilter/vf_subtitles.c b/libavfilter/vf_subtitles.c
+--- a/libavfilter/vf_subtitles.c
++++ b/libavfilter/vf_subtitles.c
+@@ -189,11 +189,11 @@
+                                   ff_draw_supported_pixel_formats(0));
+ }
+
+-static int config_input(AVFilterLink *inlink)
++static int config_input_format(AVFilterLink *inlink, enum AVPixelFormat format)
+ {
+     AVFilterContext *ctx = inlink->dst;
+     AssContext *ass = ctx->priv;
+-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(inlink->format);
++    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(format);
+     int draw_flags = ass->alpha ? FF_DRAW_PROCESS_ALPHA : 0;
+     int ret;
+
+@@ -209,7 +209,7 @@
+             draw_flags |= FF_DRAW_MASK_UNPREMUL_RGB32;
+     }
+
+-    ret = ff_draw_init2(&ass->draw, inlink->format,
++    ret = ff_draw_init2(&ass->draw, format,
+                         (desc->flags & AV_PIX_FMT_FLAG_RGB) ? inlink->colorspace :
+                         ass_get_color_space(ass->track->YCbCrMatrix, inlink->colorspace),
+                         (desc->flags & AV_PIX_FMT_FLAG_RGB) ? inlink->color_range :
+@@ -234,6 +234,11 @@
+     ass->max_pts = ass->max_ts_ms / (av_q2d(inlink->time_base) * 1000);
+
+     return 0;
++}
++
++static int config_input(AVFilterLink *inlink)
++{
++    return config_input_format(inlink, inlink->format);
+ }
+
+ /* libass stores an RGBA color in the format RRGGBBTT, where TT is the transparency level */
+@@ -257,6 +262,10 @@
+     }
+ }
+
++#if CONFIG_SILO_SUBTITLES_OPENCL_FILTER
++static int overlay_opencl(AVFilterContext *ctx, AVFrame *frame, const ASS_Image *image);
++#endif
++
+ static int filter_frame(AVFilterLink *inlink, AVFrame *picref)
+ {
+     AVFilterContext *ctx = inlink->dst;
+@@ -280,7 +289,17 @@
+     if (detect_change)
+         av_log(ctx, AV_LOG_DEBUG, "Change happened at time ms:%"PRId64"\n", time_ms);
+
+-    overlay_ass_image(ass, picref, image);
++#if CONFIG_SILO_SUBTITLES_OPENCL_FILTER
++    if (picref->format == AV_PIX_FMT_OPENCL) {
++        int ret = overlay_opencl(ctx, picref, image);
++        if (ret < 0) {
++            av_log(ctx, AV_LOG_ERROR, "Cannot composite OpenCL subtitles: %s\n", av_err2str(ret));
++            av_frame_free(&picref);
++            return ret;
++        }
++    } else
++#endif
++        overlay_ass_image(ass, picref, image);
+
+     return ff_filter_frame(outlink, picref);
+ }
+@@ -611,3 +630,175 @@
+     FILTER_QUERY_FUNC2(query_formats),
+ };
+ #endif
++
++#if CONFIG_SILO_SUBTITLES_OPENCL_FILTER
++/*
++ * Keep vf_subtitles' decoder, ASS renderer and integer blender. Let the
++ * preceding filter write into the next filter's OpenCL surface, then move
++ * only the area touched by the current subtitle between the device and CPU.
++ */
++#define CL_USE_DEPRECATED_OPENCL_1_2_APIS
++#include "libavutil/hwcontext.h"
++#include "libavutil/hwcontext_opencl.h"
++
++typedef struct SubtitleOpenCLContext {
++    AssContext ass;
++    cl_command_queue queue;
++    AVFrame *staging;
++} SubtitleOpenCLContext;
++
++static void uninit_opencl(AVFilterContext *ctx)
++{
++    SubtitleOpenCLContext *s = ctx->priv;
++    if (s->queue)
++        clReleaseCommandQueue(s->queue);
++    av_frame_free(&s->staging);
++    uninit(ctx);
++}
++
++static int config_opencl(AVFilterLink *link)
++{
++    AVFilterContext *ctx = link->dst;
++    SubtitleOpenCLContext *s = ctx->priv;
++    const FilterLink *in = ff_filter_link(link);
++    const AVHWFramesContext *frames;
++    const AVOpenCLDeviceContext *device;
++    cl_int err;
++
++    /* A writable mapping can still alias a shared decoder surface.
++     * Only accept the tone mapper, which allocates a fresh output
++     * through our input pad and finishes its queue before forwarding. */
++    if (strcmp(link->src->filter->name, "silo_tonemap_opencl")) {
++        av_log(ctx, AV_LOG_ERROR, "Expected fresh silo_tonemap_opencl output.\n");
++        return AVERROR(EINVAL);
++    }
++    if (!in->hw_frames_ctx || ((link->w | link->h) & 1))
++        return AVERROR(EINVAL);
++    frames = (const AVHWFramesContext *)in->hw_frames_ctx->data;
++    if (frames->format != AV_PIX_FMT_OPENCL || frames->sw_format != AV_PIX_FMT_NV12)
++        return AVERROR(EINVAL);
++
++    device = frames->device_ctx->hwctx;
++    if (s->queue)
++        clReleaseCommandQueue(s->queue);
++    av_frame_free(&s->staging);
++    s->queue = clCreateCommandQueue(device->context, device->device_id, 0, &err);
++    if (!s->queue || err != CL_SUCCESS)
++        return AVERROR(EIO);
++    return config_input_format(link, AV_PIX_FMT_NV12);
++}
++
++static int overlay_opencl(AVFilterContext *ctx, AVFrame *frame, const ASS_Image *image)
++{
++    SubtitleOpenCLContext *s = ctx->priv;
++    const FilterLink *out = ff_filter_link(ctx->outputs[0]);
++    int x0 = frame->width, y0 = frame->height, x1 = 0, y1 = 0;
++    AVFrame *tmp;
++
++    /* Do not forward a fallback allocation if reverse mapping failed. */
++    if (!out->hw_frames_ctx || !frame->hw_frames_ctx ||
++        out->hw_frames_ctx->data != frame->hw_frames_ctx->data ||
++        !av_frame_is_writable(frame))
++        return AVERROR(EINVAL);
++
++    for (const ASS_Image *i = image; i; i = i->next) {
++        if (i->w <= 0 || i->h <= 0)
++            continue;
++        x0 = FFMIN(x0, FFMAX(0, i->dst_x));
++        y0 = FFMIN(y0, FFMAX(0, i->dst_y));
++        x1 = FFMAX(x1, FFMIN((int64_t)i->dst_x + i->w, frame->width));
++        y1 = FFMAX(y1, FFMIN((int64_t)i->dst_y + i->h, frame->height));
++    }
++    if (x0 >= x1 || y0 >= y1)
++        return 0;
++
++    /* Align both plane offsets. On Arc an even luma offset alone can
++     * shift the interleaved chroma samples in a partial image transfer. */
++    x0 &= ~63;
++    y0 &= ~3;
++    x1 = FFMIN(FFALIGN(x1, 64), frame->width);
++    y1 = FFMIN(FFALIGN(y1, 4), frame->height);
++
++    /* Keep the full canvas coordinates for libass clipping and chroma
++     * sampling. Allocate once, only when the first cue becomes visible. */
++    if (!s->staging) {
++        int ret;
++        tmp = av_frame_alloc();
++        if (!tmp)
++            return AVERROR(ENOMEM);
++        tmp->format = AV_PIX_FMT_NV12;
++        tmp->width = frame->width;
++        tmp->height = frame->height;
++        ret = av_frame_get_buffer(tmp, 32);
++        if (ret < 0) {
++            av_frame_free(&tmp);
++            return ret;
++        }
++        s->staging = tmp;
++    }
++    tmp = s->staging;
++    if (frame->width != tmp->width || frame->height != tmp->height)
++        return AVERROR(EINVAL);
++    for (int p = 0; p < 2; p++) {
++        cl_mem mem = (cl_mem)frame->data[p];
++        cl_mem_flags flags;
++        size_t size;
++        if (!mem || clGetMemObjectInfo(mem, CL_MEM_FLAGS, sizeof(flags), &flags, NULL) != CL_SUCCESS ||
++            (flags & (CL_MEM_READ_ONLY | CL_MEM_WRITE_ONLY)) ||
++            clGetImageInfo(mem, CL_IMAGE_ELEMENT_SIZE, sizeof(size), &size, NULL) != CL_SUCCESS ||
++            size != (1U << p))
++            return AVERROR(EINVAL);
++    }
++
++    for (int write = 0; write < 2; write++) {
++        for (int p = 0; p < 2; p++) {
++            const size_t origin[] = { x0 >> p, y0 >> p, 0 };
++            const size_t region[] = { (x1 - x0) >> p, (y1 - y0) >> p, 1 };
++            cl_mem mem = (cl_mem)frame->data[p];
++            const size_t pitch = tmp->linesize[p];
++            uint8_t *data = tmp->data[p] + pitch * origin[1] + x0;
++            cl_event event;
++            cl_int err, status;
++
++            /* Wait before reusing staging, then check the command itself.
++             * A successful queue drain can hide a failed plane transfer. */
++            err = write ? clEnqueueWriteImage(s->queue, mem, CL_TRUE, origin, region,
++                                              pitch, 0, data, 0, NULL, &event)
++                        : clEnqueueReadImage(s->queue, mem, CL_TRUE, origin, region,
++                                             pitch, 0, data, 0, NULL, &event);
++            if (err != CL_SUCCESS)
++                return AVERROR(EIO);
++            err = clGetEventInfo(event, CL_EVENT_COMMAND_EXECUTION_STATUS,
++                                 sizeof(status), &status, NULL);
++            if (clReleaseEvent(event) != CL_SUCCESS || err != CL_SUCCESS || status != CL_COMPLETE)
++                return AVERROR(EIO);
++        }
++        if (!write)
++            overlay_ass_image(&s->ass, tmp, image);
++    }
++    return 0;
++}
++
++static const AVFilterPad subtitles_opencl_inputs[] = {
++    {
++        .name             = "default",
++        .type             = AVMEDIA_TYPE_VIDEO,
++        .flags            = AVFILTERPAD_FLAG_NEEDS_WRITABLE,
++        .get_buffer.video = ff_null_get_video_buffer,
++        .filter_frame     = filter_frame,
++        .config_props     = config_opencl,
++    },
++};
++
++const FFFilter ff_vf_silo_subtitles_opencl = {
++    .p.name        = "silo_subtitles_opencl",
++    .p.description = NULL_IF_CONFIG_SMALL("Render text subtitles on fresh silo_tonemap_opencl NV12 output."),
++    .p.priv_class  = &subtitles_class,
++    .priv_size     = sizeof(SubtitleOpenCLContext),
++    .init          = init_subtitles,
++    .uninit        = uninit_opencl,
++    FILTER_INPUTS(subtitles_opencl_inputs),
++    FILTER_OUTPUTS(ff_video_default_filterpad),
++    FILTER_SINGLE_PIXFMT(AV_PIX_FMT_OPENCL),
++};
++#endif

@@ -24,6 +24,7 @@ jobs:
           bash -n scripts/build-linux.sh
           bash -n scripts/build-macos.sh
           bash -n tests/test_ffmpeg_patches.sh
+          bash -n tests/test_opencl_subtitles.sh
           for p in patches/*.patch; do
             test -s "$p"
             grep -q '^--- a/' "$p"
