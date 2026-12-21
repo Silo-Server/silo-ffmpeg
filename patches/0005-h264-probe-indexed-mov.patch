@@ -6,6 +6,10 @@ Keep the MOV checks. In Matroska only use the first key packet when the
 parser found an explicit positive reorder depth in its progressive SPS.
 The decoder then establishes the delay from the same header before the
 demuxer assigns DTS. Streams needing a decoded frame keep the usual probe.
+Keep an ordinary decode for wide Matroska AVC when Silo downloads
+the full VAAPI frame for software filtering before a QSV encode.
+Skipping this probe slowed four concurrent resizes on Arc A310.
+Hardware scalers still use the header shortcut.
 
 SPDX-License-Identifier: LGPL-2.1-or-later
 ---
@@ -139,11 +143,12 @@ diff --git a/libavcodec/h264_parser.c b/libavcodec/h264_parser.c
 diff --git a/libavformat/demux.h b/libavformat/demux.h
 --- a/libavformat/demux.h
 +++ b/libavformat/demux.h
-@@ -205,6 +205,7 @@
+@@ -205,6 +205,8 @@
       * <0 -> decoder with codec_id == -found_decoder has not been found
       */
      int found_decoder;
 +    int h264_probed_from_headers;
++    int h264_frame_probe;
 
      int64_t last_duration;
 
@@ -206,7 +211,7 @@ diff --git a/libavformat/demux.c b/libavformat/demux.c
 +    /* Matroska carries PTS but may need decoded frames to infer the
 +     * reorder delay. A positive value in the active SPS satisfies
 +     * has_decode_delay_been_guessed() without reconstructing a picture. */
-+    if (av_match_name("matroska", s->iformat->name) &&
++    if (!sti->info->h264_frame_probe && av_match_name("matroska", s->iformat->name) &&
 +        pkt->pts != AV_NOPTS_VALUE && (pkt->flags & AV_PKT_FLAG_KEY) &&
 +        !(pkt->flags & (AV_PKT_FLAG_CORRUPT | AV_PKT_FLAG_DISCARD)) &&
 +        !av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, NULL)) {
@@ -250,3 +255,141 @@ diff --git a/libavformat/demux.c b/libavformat/demux.c
 +            sti->info->h264_probed_from_headers = 1;
          avctx->skip_frame = skip_frame;
      }
+@@ -2679,6 +2749,11 @@
+         ret = avcodec_parameters_to_context(avctx, st->codecpar);
+         if (ret < 0)
+             goto find_stream_info_err;
++        if (options && av_dict_get(options[i], "silo_avc_frame_probe", NULL, 0)) {
++            sti->info->h264_frame_probe = 1;
++            av_dict_set(&options[i], "silo_avc_frame_probe", NULL, 0);
++        }
++
+         if (sti->request_probe <= 0)
+             sti->avctx_inited = 1;
+
+diff --git a/fftools/ffmpeg.h b/fftools/ffmpeg.h
+--- a/fftools/ffmpeg.h
++++ b/fftools/ffmpeg.h
+@@ -171,6 +171,7 @@
+     int thread_queue_size;
+     int input_sync_ref;
+     int find_stream_info;
++    int download_first;
+
+     SpecifierOptList ts_scale;
+     SpecifierOptList dump_attachment;
+diff --git a/fftools/ffmpeg_opt.c b/fftools/ffmpeg_opt.c
+--- a/fftools/ffmpeg_opt.c
++++ b/fftools/ffmpeg_opt.c
+@@ -1442,10 +1442,36 @@
+     [GROUP_DECODER] = { "loopback decoder", "dec", OPT_DECODER },
+ };
+
+-static int open_files(OptionGroupList *l, const char *inout, Scheduler *sch,
++/* Stream discovery precedes output setup. Recognize only a simple
++ * graph that starts by downloading the full decoded frame. */
++static int download_first(const OptionParseContext *ctx)
++{
++    const OptionGroup *out;
++    const char *filter = NULL;
++
++    if (ctx->groups[GROUP_INFILE].nb_groups != 1 ||
++        ctx->groups[GROUP_OUTFILE].nb_groups != 1)
++        return 0;
++
++    out = &ctx->groups[GROUP_OUTFILE].groups[0];
++    for (int i = 0; i < out->nb_opts; i++) {
++        const Option *opt = &out->opts[i];
++        if (strcmp(opt->opt->name, "vf") && strcmp(opt->opt->name, "filter"))
++            continue;
++        if (filter || (strcmp(opt->key, "vf") && strcmp(opt->key, "filter:v")))
++            return 0;
++        filter = opt->val;
++    }
++    return filter && av_strstart(filter, "hwdownload,", NULL) &&
++           strstr(filter, ",hwmap=derive_device=qsv,format=qsv");
++}
++
++static int open_files(OptionParseContext *ctx, enum OptGroup group,
++                      const char *inout, Scheduler *sch,
+                       int (*open_file)(const OptionsContext*, const char*,
+                                        Scheduler*))
+ {
++    OptionGroupList *l = &ctx->groups[group];
+     int i, ret;
+
+     for (i = 0; i < l->nb_groups; i++) {
+@@ -1454,6 +1480,7 @@
+
+         init_options(&o);
+         o.g = g;
++        o.download_first = group == GROUP_INFILE && download_first(ctx);
+
+         ret = parse_optgroup(&o, g, options);
+         if (ret < 0) {
+@@ -1513,21 +1540,21 @@
+     }
+
+     /* open input files */
+-    ret = open_files(&octx.groups[GROUP_INFILE], "input", sch, ifile_open);
++    ret = open_files(&octx, GROUP_INFILE, "input", sch, ifile_open);
+     if (ret < 0) {
+         errmsg = "opening input files";
+         goto fail;
+     }
+
+     /* open output files */
+-    ret = open_files(&octx.groups[GROUP_OUTFILE], "output", sch, of_open);
++    ret = open_files(&octx, GROUP_OUTFILE, "output", sch, of_open);
+     if (ret < 0) {
+         errmsg = "opening output files";
+         goto fail;
+     }
+
+     /* create loopback decoders */
+-    ret = open_files(&octx.groups[GROUP_DECODER], "decoder", sch, dec_create);
++    ret = open_files(&octx, GROUP_DECODER, "decoder", sch, dec_create);
+     if (ret < 0) {
+         errmsg = "creating loopback decoders";
+         goto fail;
+diff --git a/fftools/ffmpeg_demux.c b/fftools/ffmpeg_demux.c
+--- a/fftools/ffmpeg_demux.c
++++ b/fftools/ffmpeg_demux.c
+@@ -2150,8 +2150,35 @@
+         if (ret < 0)
+             return ret;
+
+-        /* If not enough info to get the stream parameters, we decode the
+-           first frames to get it. (used in mpeg case for example) */
++        /* A full 4K download followed by a QSV upload can stall under
++         * contention on Arc without the normal AVC discovery decode. */
++        if (o->download_first && o->hwaccels.nb_opt &&
++            av_match_name("matroska", ic->iformat->name) &&
++            hw_device_get_by_type(AV_HWDEVICE_TYPE_QSV)) {
++            AVStream *video = NULL;
++            const char *hwaccel = NULL;
++
++            /* Do not decode an unselected angle during discovery. */
++            for (int i = 0; i < orig_nb_streams; i++) {
++                AVStream *st = ic->streams[i];
++                if (st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
++                    st->disposition & AV_DISPOSITION_ATTACHED_PIC)
++                    continue;
++                if (video) {
++                    video = NULL;
++                    break;
++                }
++                video = st;
++            }
++            if (video && video->codecpar->codec_id == AV_CODEC_ID_H264 &&
++                video->codecpar->width >= 3840) {
++                opt_match_per_stream_str(ic, &o->hwaccels, ic, video, &hwaccel);
++                if (hwaccel && !strcmp(hwaccel, "vaapi") &&
++                    av_dict_set(&opts[video->index], "silo_avc_frame_probe", "1", 0) < 0)
++                    av_log(d, AV_LOG_WARNING, "Could not request a full AVC probe\n");
++            }
++        }
++
+         ret = avformat_find_stream_info(ic, opts);
+
+         for (int i = 0; i < orig_nb_streams; i++)
