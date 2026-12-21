@@ -97,6 +97,141 @@ if test -s "$tmp/late.log"; then
     exit 1
 fi
 
+# Opening ordinary AAC LC should not build the 960 sample transforms.
+"$ffprobe" -v trace -show_entries stream=codec_name "$tmp/late.mp4" > /dev/null 2> "$tmp/aac.log"
+grep -q 'For transform of length 1024, inverse, mdct_float' "$tmp/aac.log"
+if grep -q 'For transform of length 960, inverse, mdct_float' "$tmp/aac.log"; then
+    echo "AAC LC initialized an unused 960 sample transform" >&2
+    exit 1
+fi
+
+# FLV can change the AAC config between packets. Keep one decoder open
+# through 1024, 960 and SBR frames, then return to the original config.
+python3 - "$tmp" <<'PY'
+import pathlib, struct, sys
+
+def flv(name, groups):
+    out = bytearray(b'FLV\x01\x04\x00\x00\x00\x09\0\0\0\0')
+    def tag(time, payload):
+        out.extend(b'\x08' + len(payload).to_bytes(3, 'big') + time.to_bytes(3, 'big'))
+        out.extend(b'\0\0\0\0' + payload + struct.pack('>I', 11 + len(payload)))
+    time = 0
+    for config, frames in groups:
+        tag(time, b'\xaf\x00' + bytes.fromhex(config))
+        for frame in frames:
+            tag(time, b'\xaf\x01' + frame)
+            time += 23 if config in ('1188', '1190', '1194') else 43
+    (pathlib.Path(sys.argv[1]) / name).write_bytes(out)
+
+silent = bytes.fromhex('2110 0460 8c1c')
+he = '2b118800'
+flv('switch.flv', [(cfg, [silent] * 3) for cfg in ('1190', '1194', '1190', he, '1190')])
+
+# A single nonzero spectral coefficient on the left, silence on the right.
+tone = bytes.fromhex('2100 45a0 8420 c801 1c')
+# Stereo USAC with SBR and one independent frame.
+usac = ('f9460362040b20', [bytes.fromhex('800000000001') + bytes(11)])
+flv('continuous.flv', [(he, [tone]), (he, [tone] * 3)])
+flv('interrupted.flv', [(he, [tone]), usac, (he, [tone] * 3)])
+
+# Supply the same two tones as separate SCEs and as a CPE. The
+# second SCE drops out and returns silent. An extra SCE after a
+# complete CPE must not replace either output channel.
+both = bytes.fromhex('0168 0084 2100 3580 0842 10e0')
+left = bytes.fromhex('0168 0084 210e')
+quiet_right = bytes.fromhex('0168 0084 2100 2c80 0070')
+pair = bytes.fromhex('20b4 0042 1085 6002 1084 38')
+extra = bytes.fromhex('20b4 0042 1085 6002 1084 00d1 8021 0843 80')
+blocks = (both, left, quiet_right, pair, extra, quiet_right, silent)
+frames = [packet for packet in blocks for _ in range(4)]
+flv('missing-sce.flv', [(cfg, frames) for cfg in ('1190', '1194', he)])
+
+# Explicit stereo and mono declarations alternate. Each stream returns
+# with encoded silence, so neither should replay its earlier tone.
+silent_mono = bytes.fromhex('00c8 0007')
+flv('declared.flv', [('1190', [pair] * 4), ('1188', [left] * 4),
+                     ('1190', [silent] * 4), ('1188', [silent_mono] * 4)])
+
+# Silent 24 kHz cores with independent SBR envelopes. The loud pair
+# gets its signal from the noise floor. Smoothing resumes immediately
+# after the first gap and one frame later after the second.
+he_pair, he_mono = '131056e59d4800', '130856e59d4800'
+noise = bytes.fromhex('20640001 90000de0 3bf6037d 40000000 c0001800 0102001c')
+quiet_pair = bytes.fromhex('20640001 90000de0 3bf6037d 40000000 00000000 078f001c')
+quiet_mono = bytes.fromhex('00c80006 adfb01be a0000000 07800e')
+unsmoothed = bytes.fromhex('20640001 90000ddb f6027800 00000000 000001e3 c01c')
+# Sixteen pair frames bring the noise sequence back to its first phase.
+flv('smooth.flv', [(he_pair, [noise]), (he_mono, [quiet_mono]),
+                   (he_pair, [quiet_pair, noise]), (he_mono, [quiet_mono]),
+                   (he_pair, [unsmoothed] + [quiet_pair] * 12),
+                   (he_mono, [quiet_mono]), (he_pair, [noise])])
+
+# Identical payloads switch LC to HE and back. Only the declarations
+# change. Both returning frames carry silence.
+he_tone = bytes.fromhex('20b40042 10856002 10843780 efd80df5 00000000 00000000 1e3c0070')
+for name, up, down in [('explicit', he_pair, '131056e500'), ('implicit', '1310', '1310')]:
+    flv(name + '.flv', [('1310', [pair]), ('1308', [silent_mono]),
+                        (up, [quiet_pair, he_tone]), (he_mono, [quiet_mono]),
+                        (down, [silent])])
+PY
+for decoder in aac aac_fixed; do
+    "$ffmpeg" -v error -xerror -c:a "$decoder" -i "$tmp/switch.flv" -f s16le "$tmp/$decoder.pcm"
+    "$ffmpeg" -v error -xerror -c:a "$decoder" -i "$tmp/missing-sce.flv" -f s16le "$tmp/$decoder-sce.pcm"
+    "$ffmpeg" -v error -xerror -c:a "$decoder" -i "$tmp/declared.flv" -ac 2 -f s16le "$tmp/$decoder-declared.pcm"
+    python3 - "$tmp/$decoder.pcm" "$tmp/$decoder-sce.pcm" "$tmp/$decoder-declared.pcm" <<'PY'
+import pathlib, sys
+samples = 3 * (1024 + 960 + 1024 + 2048 + 1024)
+assert pathlib.Path(sys.argv[1]).read_bytes() == bytes(samples * 2 * 2)
+
+pcm = memoryview(pathlib.Path(sys.argv[2]).read_bytes()).cast('h')
+for width in (1024, 960, 2048):
+    # Each block holds four stereo frames. After two frames the
+    # overlap and SBR synthesis have settled into the repeated tone.
+    block = 4 * width * 2
+    half = block // 2
+    both, lone, quiet, pair, extra, again, silent = [
+        pcm[i:i + block] for i in range(0, 7 * block, block)]
+    assert len(silent) == block and any(both[::2]) and any(both[1::2])
+    assert lone[:half:2] == lone[half::2] == both[half::2] and lone[::2] == quiet[::2]
+    assert not any(lone[1::2]) and not any(quiet[1::2]), "stale right SCE"
+    assert pair == both, "stereo pair did not resume"
+    assert extra[:half] == extra[half:] == pair[half:], "extra SCE changed the pair"
+    assert again[::2] == both[::2] and not any(again[1::2]), "stale SCE after pair"
+    assert not any(silent), "stale stereo pair after SCEs"
+    pcm = pcm[7 * block:]
+assert not pcm
+
+pcm = pathlib.Path(sys.argv[3]).read_bytes()
+block = 4 * 1024 * 2 * 2
+assert len(pcm) == 4 * block and any(pcm[:block]) and any(pcm[block:2*block])
+assert not any(pcm[2*block:]), "old audio after a declared channel change"
+PY
+    for clip in smooth explicit implicit; do
+        "$ffmpeg" -v error -xerror -c:a "$decoder" -i "$tmp/$clip.flv" -ac 2 -ar 48000 \
+            -f s16le "$tmp/$decoder-$clip.pcm"
+    done
+    python3 - "$tmp/$decoder-smooth.pcm" "$tmp/$decoder-explicit.pcm" "$tmp/$decoder-implicit.pcm" <<'PY'
+import pathlib, sys
+smooth, explicit, implicit = [pathlib.Path(path).read_bytes() for path in sys.argv[1:]]
+frame = 2048 * 2 * 2
+assert len(smooth) == 20 * frame and any(smooth[:frame]) and any(smooth[3*frame:4*frame])
+assert not any(smooth[frame:3*frame]), "old SBR envelope after a gap"
+assert not any(smooth[4*frame:-frame]), "old SBR envelope when smoothing resumes"
+assert smooth[-frame:] == smooth[:frame], "wrong SBR gain on the returning signal"
+assert explicit == implicit and any(explicit), "SBR signalling changed the samples"
+assert not any(explicit[-frame:]), "old audio when returning to AAC LC"
+PY
+done
+
+# The fixed decoder rejects USAC. Keep the SBR filter history intact
+# so the following HE-AAC samples match uninterrupted playback.
+for clip in continuous interrupted; do
+    "$ffmpeg" -v warning -c:a aac_fixed -i "$tmp/$clip.flv" -f s32le "$tmp/$clip.pcm" 2>"$tmp/$clip.log"
+done
+grep -q 'AAC USAC fixed-point' "$tmp/interrupted.log"
+test "$(wc -c < "$tmp/interrupted.pcm")" -eq $((4 * 2048 * 2 * 4))
+cmp "$tmp/continuous.pcm" "$tmp/interrupted.pcm"
+
 # The active SPS declares the reorder depth. Probing the headers must still
 # preserve the stream offset and the decoded frame at a relative seek.
 "$ffmpeg" -v error -f lavfi -i testsrc2=size=320x180:rate=10:duration=4 \

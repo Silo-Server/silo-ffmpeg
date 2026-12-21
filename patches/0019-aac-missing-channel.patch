@@ -1,0 +1,247 @@
+From: Silo Contributors
+Subject: [PATCH] avcodec/aac: preserve stereo output across single channel elements
+
+Silence the right plane only when a stereo frame supplies one single
+channel element (SCE) alone. A channel pair (CPE) with an extra SCE
+already provides both channels. Restore the output mapping when the
+stream returns to a CPE without a new configuration header.
+
+A gap in the temporary stereo SCE mapping must not replay an old
+overlap. Reset the interrupted element before its next output, keeping
+the continuous element intact. Clear the SBR filter samples while
+preserving the SBR header and differential coding state.
+
+Handle declared mono and stereo switches with the same AAC core
+object type, rate and frame length. SBR signalling may arrive before
+or after the core. Reset its gain and noise history, including when
+smoothing resumes later. Clear the parametric stereo delay and energy
+buffers without discarding the coded spatial parameters.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/libavcodec/aac/aacdec.c b/libavcodec/aac/aacdec.c
+--- a/libavcodec/aac/aacdec.c
++++ b/libavcodec/aac/aacdec.c
+@@ -60,6 +60,7 @@
+ #include "libavutil/macros.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
++#include "libavutil/samplefmt.h"
+ #include "libavutil/tx.h"
+ #include "libavutil/version.h"
+ #include "libavutil/refstruct.h"
+@@ -640,14 +641,18 @@
+     if (!ac->oc[1].m4ac.chan_config) {
+         return ac->tag_che_map[type][elem_id];
+     }
+-    // Allow single CPE stereo files to be signalled with mono configuration.
++    /* A CPE can follow a mono configuration or the temporary stereo
++     * SCE layout below without a new configuration header. */
+     if (!ac->tags_mapped && type == TYPE_CPE &&
+-        ac->oc[1].m4ac.chan_config == 1) {
++        (ac->oc[1].m4ac.chan_config == 1 ||
++         (ac->oc[1].m4ac.chan_config == 2 &&
++          ac->oc[1].layout_map[0][0] == TYPE_SCE))) {
+         uint8_t layout_map[MAX_ELEM_ID*4][3];
+         int layout_map_tags;
+         push_output_configuration(ac);
+
+-        av_log(ac->avctx, AV_LOG_DEBUG, "mono with CPE\n");
++        av_log(ac->avctx, AV_LOG_DEBUG, "%s with CPE\n",
++               ac->oc[1].m4ac.chan_config == 1 ? "mono" : "stereo SCE layout");
+
+         if (ff_aac_set_default_channel_config(ac, ac->avctx, layout_map,
+                                               &layout_map_tags, 2) < 0)
+@@ -2053,11 +2058,30 @@
+     }
+ }
+
++static bool declared_element(int config, int type)
++{
++    return (config == 1 && type == TYPE_SCE) ||
++           (config == 2 && type == TYPE_CPE);
++}
++
++/* An implicit SBR extension follows the core. Base the overlap
++ * decision on the same core properties with either signalling mode. */
++static bool same_aac_core(const ChannelElement *che, const MPEG4AudioConfig *cfg)
++{
++    return che->last_aot == cfg->object_type &&
++           che->last_sampling_index == cfg->sampling_index &&
++           che->last_short_frame == cfg->frame_length_short;
++}
++
+ /**
+  * Convert spectral data to samples, applying all supported tools as appropriate.
+  */
+-static void spectral_to_sample(AACDecContext *ac, int samples)
+-{
++static void spectral_to_sample(AACDecContext *ac, int samples, int declared_config)
++{
++    const MPEG4AudioConfig *cfg = &ac->oc[1].m4ac;
++    const int first_type = ac->oc[1].layout_map[0][0];
++    const bool direct = ac->tags_mapped == 1 && declared_config == cfg->chan_config &&
++                        declared_element(declared_config, first_type);
+     int i, type;
+     void (*imdct_and_window)(AACDecContext *ac, SingleChannelElement *sce);
+     switch (ac->oc[1].m4ac.object_type) {
+@@ -2114,7 +2138,26 @@
+                     apply_channel_coupling(ac, che, type, i, AFTER_IMDCT, ac->dsp.apply_independent_coupling);
+                 ac->dsp.clip_output(ac, che, type, samples);
+                 che->present = 0;
++                che->last_aot = direct && type == first_type ? cfg->object_type : 0;
++                if (che->last_aot) {
++                    che->last_sampling_index = cfg->sampling_index;
++                    che->last_short_frame = cfg->frame_length_short;
++                }
++                /* An extra SCE after a pair is decoded into an internal
++                 * buffer. It did not contribute to the stereo output. */
++                che->stereo_sce = type == TYPE_SCE && ac->oc[1].m4ac.chan_config == 2;
++                che->output_gap = che->stereo_sce && che->ch[0].output == che->ch[0].ret_buf;
+             } else if (che) {
++                if (samples) {
++                    che->output_gap = true;
++                    /* Only carry a declared mono/stereo switch through
++                     * frames with the same core type, rate and length. */
++                    if (!direct || !same_aac_core(che, cfg))
++                        che->last_aot = 0;
++                    if (type == TYPE_CPE && !i && ac->oc[1].m4ac.chan_config == 2 &&
++                        ac->oc[1].layout_map[0][0] == TYPE_SCE)
++                        che->stereo_sce = true;
++                }
+                 av_log(ac->avctx, AV_LOG_VERBOSE, "ChannelElement %d.%d missing \n", type, i);
+             }
+         }
+@@ -2240,7 +2283,7 @@
+             return err;
+     }
+
+-    spectral_to_sample(ac, samples);
++    spectral_to_sample(ac, samples, 0);
+
+     if (!ac->frame->data[0] && samples) {
+         av_log(avctx, AV_LOG_ERROR, "no frame data found\n");
+@@ -2254,6 +2297,21 @@
+
+     skip_bits_long(gb, get_bits_left(gb));
+     return 0;
++}
++
++/* A dormant stereo element must not replay its old overlap. Keep the
++ * other element's history if it played throughout the gap. */
++static void reset_stereo_history(ChannelElement *che, int type)
++{
++    int channels = type == TYPE_CPE ? 2 : 1;
++
++    for (int ch = 0; ch < channels; ch++) {
++        SingleChannelElement *sce = &che->ch[ch];
++        memset(&sce->ics, 0, sizeof(sce->ics));
++        memset(sce->saved, 0, sizeof(sce->saved));
++        memset(sce->ltp_state, 0, sizeof(sce->ltp_state));
++    }
++    che->reset_sbr_history = true;
+ }
+
+ static int decode_frame_ga(AVCodecContext *avctx, AACDecContext *ac,
+@@ -2268,6 +2326,7 @@
+     int samples = 0, multiplier, audio_found = 0, pce_found = 0, sce_count = 0;
+     AVFrame *frame = ac->frame;
+
++    const int declared_config = ac->oc[1].m4ac.chan_config;
+     int payload_alignment = get_bits_count(gb);
+     // parse
+     while ((elem_type = get_bits(gb, 3)) != TYPE_END) {
+@@ -2294,6 +2353,14 @@
+                        elem_type, elem_id);
+                 return AVERROR_INVALIDDATA;
+             }
++            if (che->output_gap && che->ch[0].output != che->ch[0].ret_buf) {
++                const MPEG4AudioConfig *cfg = &ac->oc[1].m4ac;
++                if (che->stereo_sce || (elem_type == TYPE_SCE && cfg->chan_config == 2) ||
++                    (declared_config == cfg->chan_config && declared_element(declared_config, elem_type) &&
++                     same_aac_core(che, cfg)))
++                    reset_stereo_history(che, elem_type);
++            }
++
+             samples = ac->oc[1].m4ac.frame_length_short ? 960 : 1024;
+             che->present = 1;
+         }
+@@ -2394,7 +2461,7 @@
+     multiplier = (ac->oc[1].m4ac.sbr == 1) ? ac->oc[1].m4ac.ext_sample_rate > ac->oc[1].m4ac.sample_rate : 0;
+     samples <<= multiplier;
+
+-    spectral_to_sample(ac, samples);
++    spectral_to_sample(ac, samples, declared_config);
+
+     if (ac->oc[1].status && audio_found) {
+         avctx->sample_rate = ac->oc[1].m4ac.sample_rate << multiplier;
+@@ -2414,6 +2481,12 @@
+     }
+
+     if (samples) {
++        /* A lone SCE fills only the left plane. A CPE followed by a
++         * redundant SCE has already supplied both output channels. */
++        if (sce_count == 1 && ac->tags_mapped == 1 &&
++            ac->oc[1].m4ac.chan_config == 2 && frame->ch_layout.nb_channels == 2)
++            av_samples_set_silence(frame->extended_data + 1, 0, samples, 1, frame->format);
++
+         ac->frame->nb_samples = samples;
+         ac->frame->sample_rate = avctx->sample_rate;
+         ac->frame->flags |= AV_FRAME_FLAG_KEY;
+diff --git a/libavcodec/aac/aacdec.h b/libavcodec/aac/aacdec.h
+--- a/libavcodec/aac/aacdec.h
++++ b/libavcodec/aac/aacdec.h
+@@ -293,6 +293,12 @@
+     uint8_t max_sfb_ste;      ///< (USAC) Maximum of both max_sfb values
+     uint8_t ms_mask[128];     ///< Set if mid/side stereo is used for each scalefactor window band
+     // shared
++    bool output_gap;          ///< Did not contribute to the last audio frame
++    bool stereo_sce;          ///< Stereo SCE mapping at last output or during the gap
++    bool reset_sbr_history;   ///< Discard filter samples on next use
++    uint8_t last_aot;         ///< Direct mono or stereo output, zero after a core change
++    uint8_t last_sampling_index;
++    bool last_short_frame;
+     SingleChannelElement ch[2];
+     // CCE specific
+     ChannelCoupling coup;
+diff --git a/libavcodec/aacsbr_template.c b/libavcodec/aacsbr_template.c
+--- a/libavcodec/aacsbr_template.c
++++ b/libavcodec/aacsbr_template.c
+@@ -1706,6 +1706,37 @@
+     int nch = (id_aac == TYPE_CPE) ? 2 : 1;
+     int err;
+
++    /* Keep the SBR header and differential coding state across a gap,
++     * but never play filter samples from before the gap. */
++    if (che->reset_sbr_history) {
++        /* Seed the gain and noise smoothing rows from this envelope. */
++        sbr->reset = 1;
++        for (ch = 0; ch < 2; ch++) {
++            SBRData *data = &sbr->data[ch];
++            memset(data->analysis_filterbank_samples, 0,
++                   sizeof(data->analysis_filterbank_samples));
++            memset(data->synthesis_filterbank_samples, 0,
++                   sizeof(data->synthesis_filterbank_samples));
++            memset(data->W, 0, sizeof(data->W));
++            memset(data->Y, 0, sizeof(data->Y));
++            /* Unsmoothed frames leave the old smoothing rows intact. */
++            memset(data->g_temp, 0, sizeof(data->g_temp));
++            memset(data->q_temp, 0, sizeof(data->q_temp));
++        }
++        /* Parametric stereo has its own delay lines. Keep the coded
++         * spatial parameters but drop the old waveform and energy. */
++        if (sbr->ps.common.start) {
++            PSContext *ps = &sbr->ps;
++            memset(ps->in_buf, 0, sizeof(ps->in_buf));
++            memset(ps->delay, 0, sizeof(ps->delay));
++            memset(ps->ap_delay, 0, sizeof(ps->ap_delay));
++            memset(ps->peak_decay_nrg, 0, sizeof(ps->peak_decay_nrg));
++            memset(ps->power_smooth, 0, sizeof(ps->power_smooth));
++            memset(ps->peak_decay_diff_smooth, 0, sizeof(ps->peak_decay_diff_smooth));
++        }
++        che->reset_sbr_history = false;
++    }
++
+     if (id_aac != sbr->id_aac) {
+         av_log(ac->avctx, id_aac == TYPE_LFE ? AV_LOG_VERBOSE : AV_LOG_WARNING,
+             "element type mismatch %d != %d\n", id_aac, sbr->id_aac);
