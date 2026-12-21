@@ -1,0 +1,103 @@
+From: Silo Contributors
+Subject: [PATCH] avcodec/hevc: read stream parameters from an in-band slice header
+
+The MOV demuxer can supply an empty hvcC when the first sample carries
+the parameter sets. Use the native decoder to parse the active slice
+header and SEI, skipping pixel reconstruction during discovery.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/libavcodec/internal.h b/libavcodec/internal.h
+--- a/libavcodec/internal.h
++++ b/libavcodec/internal.h
+@@ -193,4 +193,6 @@
+  */
+ int64_t ff_guess_coded_bitrate(AVCodecContext *avctx);
+
++int avpriv_hevc_probe_packet(AVCodecContext *avctx, const AVPacket *pkt);
++
+ #endif /* AVCODEC_INTERNAL_H */
+diff --git a/libavcodec/hevc/hevcdec.h b/libavcodec/hevc/hevcdec.h
+--- a/libavcodec/hevc/hevcdec.h
++++ b/libavcodec/hevc/hevcdec.h
+@@ -534,6 +534,7 @@
+     // The first slice of the current picture was skipped (undecodable RASL
+     // or avctx->skip_frame), so drop its remaining slices too
+     int skipping_frame;
++    int probe_headers;
+
+     HEVCPredContext hpc;
+     HEVCDSPContext hevcdsp;
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -3587,6 +3587,18 @@
+         return ret;
+     }
+
++    /* The active PPS identifies the SPS, even with several parameter
++     * sets in the first packet. Multilayer output needs get_format(). */
++    if (s->probe_headers && !s->nuh_layer_id && s->sh.first_slice_in_pic_flag && IS_IRAP(s)) {
++        const HEVCSPS *sps = s->ps.pps_list[s->sh.pps_id]->sps;
++
++        if (sps->vps->nb_layers == 1) {
++            s->skipping_frame = 1;
++            export_stream_params(s, sps);
++            return export_stream_params_from_sei(s);
++        }
++    }
++
+     if ((s->avctx->skip_frame >= AVDISCARD_BIDIR && s->sh.slice_type == HEVC_SLICE_B) ||
+         (s->avctx->skip_frame >= AVDISCARD_NONINTRA && s->sh.slice_type != HEVC_SLICE_I) ||
+         (s->avctx->skip_frame >= AVDISCARD_NONKEY && !IS_IRAP(s)) ||
+@@ -4323,3 +4335,24 @@
+                                NULL
+                            },
+ };
++
++/* Stream discovery uses a synchronous decoder. Only its first key
++ * packet may skip reconstruction. Keep public skip_frame semantics. */
++int avpriv_hevc_probe_packet(AVCodecContext *avctx, const AVPacket *pkt)
++{
++    HEVCContext *s = avctx->priv_data;
++    int ret;
++
++    if (avctx->codec != &ff_hevc_decoder.p || avctx->active_thread_type ||
++        avctx->hwaccel || avctx->skip_frame != AVDISCARD_DEFAULT)
++        return avcodec_send_packet(avctx, pkt);
++
++    s->probe_headers = 1;
++    ret = avcodec_send_packet(avctx, pkt);
++    s->probe_headers = 0;
++    if (s->skipping_frame) {
++        ff_hevc_reset_sei(&s->sei);
++        av_buffer_unref(&s->rpu_buf);
++    }
++    return ret;
++}
+diff --git a/libavformat/demux.c b/libavformat/demux.c
+--- a/libavformat/demux.c
++++ b/libavformat/demux.c
+@@ -2271,7 +2271,21 @@
+         got_picture = 0;
+         if (avctx->codec_type == AVMEDIA_TYPE_VIDEO ||
+             avctx->codec_type == AVMEDIA_TYPE_AUDIO) {
+-            ret = avcodec_send_packet(avctx, pkt);
++#if CONFIG_HEVC_DECODER
++            /* With an empty hvcC, indexed MOV carries its parameter sets
++             * in the first key sample. Container timing is already known. */
++            if (avctx->codec_id == AV_CODEC_ID_HEVC && !sti->codec_info_nb_frames &&
++                avctx->extradata_size == 23 && avctx->extradata[0] == 1 && !avctx->extradata[22] &&
++                av_match_name("mov", s->iformat->name) && st->start_time != AV_NOPTS_VALUE &&
++                st->nb_frames > 0 && sti->nb_index_entries > 0 &&
++                pkt->pts != AV_NOPTS_VALUE && (pkt->flags & AV_PKT_FLAG_KEY) &&
++                !(pkt->flags & (AV_PKT_FLAG_CORRUPT | AV_PKT_FLAG_DISCARD)) &&
++                !av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, NULL) &&
++                single_key_picture(pkt, (avctx->extradata[21] & 3) + 1, 1))
++                ret = avpriv_hevc_probe_packet(avctx, pkt);
++            else
++#endif
++                ret = avcodec_send_packet(avctx, pkt);
+             if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF)
+                 break;
+             if (ret >= 0)

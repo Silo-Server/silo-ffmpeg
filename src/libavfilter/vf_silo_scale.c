@@ -61,7 +61,18 @@ enum SiloScaleSimd {
     SILO_SCALE_SIMD_NEON,
 };
 
+#if defined(SILO_SCALE_HAVE_X86)
+typedef struct SiloScalePair {
+    int16_t index[32];
+    int16_t weight[32];
+} SiloScalePair;
+#endif
+
 typedef struct SiloScalePlan1D {
+#if defined(SILO_SCALE_HAVE_X86)
+    SiloScalePair *packed;
+    int pairs, pair_stride, span;
+#endif
     int in_len;
     int out_len;
     int max_taps;   /* padded multiple of 8 (>= 8) */
@@ -160,8 +171,54 @@ static void plan1d_free(SiloScalePlan1D **pp)
     av_freep(&p->count);
     av_freep(&p->w_q14);
     av_freep(&p->indices);
+#if defined(SILO_SCALE_HAVE_X86)
+    av_freep(&p->packed);
+#endif
     av_freep(pp);
 }
+
+#if defined(SILO_SCALE_HAVE_X86)
+/* Each vpmaddwd lane computes two taps of one output. Permute the
+ * samples into those pairs instead of horizontally reducing each pixel.
+ * A 16-pixel block spans at most two registers for scales up to 3:1.
+ * If the block advances a whole number of source pixels, every block
+ * uses the same coefficients and relative indices. */
+static void prepare_paired_taps(SiloScalePlan1D *p, double scale)
+{
+    int blocks = (p->safe_end - p->safe_start) / 16;
+    int max_taps = 0, span = 0;
+
+    if (!blocks || scale < 1.5 || scale > 3.0)
+        return;
+    if (scale * 16 == (int)(scale * 16))
+        blocks = 1;
+    for (int i = p->safe_start; i < p->safe_end; i++)
+        max_taps = FFMAX(max_taps, p->count[i]);
+    p->pairs = (max_taps + 1) / 2;
+    p->pair_stride = blocks == 1 ? 0 : p->pairs;
+    p->packed = av_calloc((size_t)blocks * p->pairs, sizeof(*p->packed));
+    if (!p->packed)
+        return; /* The original row kernel needs no extra storage. */
+
+    for (int b = 0; b < blocks; b++) {
+        int first = p->safe_start + b * 16;
+        SiloScalePair *packed = p->packed + b * p->pairs;
+        for (int i = 0; i < 16; i++) {
+            int o = first + i;
+            int offset = p->start[o] - p->start[first];
+            span = FFMAX(span, offset + p->count[o]);
+            for (int k = 0; k < p->count[o]; k++) {
+                int lane = 2 * i + (k & 1);
+                packed[k / 2].index[lane] = offset + k;
+                packed[k / 2].weight[lane] = p->w_q14[(size_t)o * p->max_taps + k];
+            }
+        }
+    }
+    if (span > 64)
+        av_freep(&p->packed);
+    p->span = span <= 32 ? 32 : 64;
+}
+#endif
 
 static SiloScalePlan1D *plan1d_create(int in_len, int out_len, double scale,
                                       enum SiloScaleAlgo algo, double shift)
@@ -403,6 +460,56 @@ static inline void scale_h_edge_scalar(const SiloScalePlan1D *restrict p,
 }
 
 #if defined(SILO_SCALE_HAVE_X86)
+/* Accumulate each group of four adjacent outputs before reducing the
+ * lanes. The same layout covers wide filters on AVX2 and AVX-512. */
+static SILO_SCALE_AVX2 inline __m256i scale_h_dot(const int16_t *src,
+                                                 const int16_t *w, int mt)
+{
+    __m256i sum = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)src),
+                                    _mm256_loadu_si256((const __m256i *)w));
+    int k = 16;
+    for (; k + 16 <= mt; k += 16)
+        sum = _mm256_add_epi32(sum, _mm256_madd_epi16(
+            _mm256_loadu_si256((const __m256i *)(src + k)),
+            _mm256_loadu_si256((const __m256i *)(w + k))));
+    if (k < mt) {
+        __m128i tail = _mm_madd_epi16(_mm_loadu_si128((const __m128i *)(src + k)),
+                                     _mm_loadu_si128((const __m128i *)(w + k)));
+        sum = _mm256_add_epi32(sum, _mm256_zextsi128_si256(tail));
+    }
+    return sum;
+}
+
+static SILO_SCALE_AVX2 inline int scale_h_wide(const SiloScalePlan1D *p, const int16_t *src,
+                                              int16_t *dst, int o, int mt, __m128i rnd, __m128i sh)
+{
+    for (; o + 4 <= p->safe_end; o += 4) {
+        const int16_t *w = p->w_q14 + (size_t)o * mt;
+        __m256i p0 = scale_h_dot(src + p->start[o],     w,          mt);
+        __m256i p1 = scale_h_dot(src + p->start[o + 1], w + mt,     mt);
+        __m256i p2 = scale_h_dot(src + p->start[o + 2], w + 2 * mt, mt);
+        __m256i p3 = scale_h_dot(src + p->start[o + 3], w + 3 * mt, mt);
+        __m256i s01 = _mm256_hadd_epi32(p0, p1);
+        __m256i s23 = _mm256_hadd_epi32(p2, p3);
+        __m256i s4 = _mm256_hadd_epi32(s01, s23);
+        __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(s4), _mm256_extracti128_si256(s4, 1));
+        sum = _mm_sra_epi32(_mm_add_epi32(sum, rnd), sh);
+        _mm_storel_epi64((__m128i *)(dst + o), _mm_packs_epi32(sum, sum));
+    }
+    return o;
+}
+
+static SILO_SCALE_AVX2 int scale_h_wide_rows(const SiloScalePlan1D *p, const int16_t *src,
+                                            int16_t *dst, int o, __m128i rnd, __m128i sh)
+{
+    switch (p->max_taps) {
+    case 24: return scale_h_wide(p, src, dst, o, 24, rnd, sh);
+    case 32: return scale_h_wide(p, src, dst, o, 32, rnd, sh);
+    case 40: return scale_h_wide(p, src, dst, o, 40, rnd, sh);
+    default: return scale_h_wide(p, src, dst, o, p->max_taps, rnd, sh);
+    }
+}
+
 static SILO_SCALE_AVX512 void scale_h_row_avx512(const SiloScalePlan1D *restrict p,
                                                  const int16_t *restrict src,
                                                  int16_t *restrict dst,
@@ -415,6 +522,33 @@ static SILO_SCALE_AVX512 void scale_h_row_avx512(const SiloScalePlan1D *restrict
     scale_h_edge_scalar(p, src, dst, 0, p->safe_start, h_shift, h_round);
 
     int o = p->safe_start;
+    if (p->packed) {
+        const SiloScalePair *packed = p->packed;
+        const __m512i round = _mm512_set1_epi32(h_round);
+        for (; o + 16 <= p->safe_end && p->start[o] + p->span <= p->in_len; o += 16, packed += p->pair_stride) {
+            const int16_t *block = src + p->start[o];
+            __m512i lo = _mm512_loadu_si512(block);
+            __m512i sum = round;
+            if (p->span == 32) {
+                for (int k = 0; k < p->pairs; k++) {
+                    __m512i idx = _mm512_loadu_si512(packed[k].index);
+                    __m512i wt = _mm512_loadu_si512(packed[k].weight);
+                    __m512i pair = _mm512_permutexvar_epi16(idx, lo);
+                    sum = _mm512_add_epi32(sum, _mm512_madd_epi16(pair, wt));
+                }
+            } else {
+                __m512i hi = _mm512_loadu_si512(block + 32);
+                for (int k = 0; k < p->pairs; k++) {
+                    __m512i idx = _mm512_loadu_si512(packed[k].index);
+                    __m512i wt = _mm512_loadu_si512(packed[k].weight);
+                    __m512i pair = _mm512_permutex2var_epi16(lo, idx, hi);
+                    sum = _mm512_add_epi32(sum, _mm512_madd_epi16(pair, wt));
+                }
+            }
+            sum = _mm512_sra_epi32(sum, v_sh);
+            _mm256_storeu_si256((__m256i *)(dst + o), _mm512_cvtsepi32_epi16(sum));
+        }
+    }
     if (mt == 8) {
         for (; o + 4 <= p->safe_end; o += 4) {
             const int16_t *wp = p->w_q14 + (size_t)o * 8;
@@ -442,35 +576,8 @@ static SILO_SCALE_AVX512 void scale_h_row_avx512(const SiloScalePlan1D *restrict
             sum = _mm_sra_epi32(_mm_add_epi32(sum, v_rnd), v_sh);
             _mm_storel_epi64((__m128i *)(dst + o), _mm_packs_epi32(sum, sum));
         }
-    } else if (mt == 32) {
-        for (; o < p->safe_end; o++) {
-            const int16_t *sp = src + p->start[o];
-            const int16_t *wp = p->w_q14 + (size_t)o * 32;
-            __m512i pr = _mm512_madd_epi16(_mm512_loadu_si512((const __m512i *)sp),
-                                           _mm512_loadu_si512((const __m512i *)wp));
-            int32_t acc = _mm512_reduce_add_epi32(pr) + h_round;
-            dst[o] = (int16_t)(acc >> h_shift);
-        }
     } else {
-        for (; o < p->safe_end; o++) {
-            const int16_t *sp = src + p->start[o];
-            const int16_t *wp = p->w_q14 + (size_t)o * (size_t)mt;
-            __m512i acc512 = _mm512_setzero_si512();
-            int k = 0;
-            for (; k + 32 <= mt; k += 32) {
-                acc512 = _mm512_add_epi32(acc512,
-                    _mm512_madd_epi16(_mm512_loadu_si512((const __m512i *)(sp + k)),
-                                      _mm512_loadu_si512((const __m512i *)(wp + k))));
-            }
-            int32_t acc = _mm512_reduce_add_epi32(acc512) + h_round;
-            for (; k + 8 <= mt; k += 8) {
-                __m128i pr = _mm_madd_epi16(_mm_loadu_si128((const __m128i *)(sp + k)),
-                                            _mm_loadu_si128((const __m128i *)(wp + k)));
-                __m128i s2 = _mm_add_epi32(pr, _mm_unpackhi_epi64(pr, pr));
-                acc += _mm_cvtsi128_si32(s2) + _mm_extract_epi32(s2, 1);
-            }
-            dst[o] = (int16_t)(acc >> h_shift);
-        }
+        o = scale_h_wide_rows(p, src, dst, o, v_rnd, v_sh);
     }
 
     if (o < p->safe_end)
@@ -490,6 +597,40 @@ static SILO_SCALE_AVX2 void scale_h_row_avx2(const SiloScalePlan1D *restrict p,
     scale_h_edge_scalar(p, src, dst, 0, p->safe_start, h_shift, h_round);
 
     int o = p->safe_start;
+    /* For a 3:2 reduction each group of four outputs advances six
+     * samples. The second pair starts one or two samples after the
+     * first. At 2:1 all eight pairs are already contiguous. */
+    if (p->packed) {
+        const int stride = p->start[o + 4] - p->start[o];
+        const int delta = p->start[o + 1] - p->start[o];
+        const __m256i permute = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+            0, 1, 2, 3, 2 * delta, 2 * delta + 1, 2 * delta + 2, 2 * delta + 3,
+            6, 7, 8, 9, 2 * delta + 6, 2 * delta + 7, 2 * delta + 8, 2 * delta + 9));
+        const __m256i round = _mm256_set1_epi32(h_round);
+        for (; o + 8 <= p->safe_end; o += 8) {
+            const int16_t *s = src + p->start[o];
+            __m256i sum = round;
+            if (stride == 6) {
+                for (int k = 0; k < p->pairs; k++) {
+                    const int16_t *sp = s + k * 2;
+                    __m256i line = _mm256_set_m128i(_mm_loadu_si128((const __m128i *)(sp + 6)),
+                                                    _mm_loadu_si128((const __m128i *)sp));
+                    __m256i pairs = _mm256_shuffle_epi8(line, permute);
+                    __m256i w = _mm256_loadu_si256((const __m256i *)p->packed[k].weight);
+                    sum = _mm256_add_epi32(sum, _mm256_madd_epi16(pairs, w));
+                }
+            } else {
+                for (int k = 0; k < p->pairs; k++) {
+                    __m256i pairs = _mm256_loadu_si256((const __m256i *)(s + k * 2));
+                    __m256i w = _mm256_loadu_si256((const __m256i *)p->packed[k].weight);
+                    sum = _mm256_add_epi32(sum, _mm256_madd_epi16(pairs, w));
+                }
+            }
+            sum = _mm256_sra_epi32(sum, v_sh);
+            __m128i out = _mm_packs_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
+            _mm_storeu_si128((__m128i *)(dst + o), out);
+        }
+    }
     if (mt == 8) {
         for (; o + 4 <= p->safe_end; o += 4) {
             const int16_t *wp = p->w_q14 + (size_t)o * 8;
@@ -518,26 +659,7 @@ static SILO_SCALE_AVX2 void scale_h_row_avx2(const SiloScalePlan1D *restrict p,
             _mm_storel_epi64((__m128i *)(dst + o), _mm_packs_epi32(sum, sum));
         }
     } else {
-        for (; o < p->safe_end; o++) {
-            const int16_t *sp = src + p->start[o];
-            const int16_t *wp = p->w_q14 + (size_t)o * (size_t)mt;
-            __m256i accv = _mm256_setzero_si256();
-            int k = 0;
-            for (; k + 16 <= mt; k += 16) {
-                accv = _mm256_add_epi32(accv,
-                    _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)(sp + k)),
-                                      _mm256_loadu_si256((const __m256i *)(wp + k))));
-            }
-            __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(accv), _mm256_extracti128_si256(accv, 1));
-            for (; k + 8 <= mt; k += 8) {
-                s4 = _mm_add_epi32(s4,
-                    _mm_madd_epi16(_mm_loadu_si128((const __m128i *)(sp + k)),
-                                   _mm_loadu_si128((const __m128i *)(wp + k))));
-            }
-            __m128i s2 = _mm_add_epi32(s4, _mm_unpackhi_epi64(s4, s4));
-            int32_t acc = _mm_cvtsi128_si32(s2) + _mm_extract_epi32(s2, 1) + h_round;
-            dst[o] = (int16_t)(acc >> h_shift);
-        }
+        o = scale_h_wide_rows(p, src, dst, o, v_rnd, v_sh);
     }
 
     if (o < p->safe_end)
@@ -1319,6 +1441,16 @@ static int ensure_scale_plans(SiloScaleContext *s, int src_w, int src_h,
         plan1d_free(&new_vc);
         return AVERROR(ENOMEM);
     }
+
+#if defined(SILO_SCALE_HAVE_X86)
+    if (s->simd == SILO_SCALE_SIMD_AVX512 ||
+        (s->simd == SILO_SCALE_SIMD_AVX2 && (scale_x == 1.5 || scale_x == 2.0) &&
+         new_hc->max_taps == 16 && (!new_hy || new_hy->max_taps == 16))) {
+        if (new_hy)
+            prepare_paired_taps(new_hy, scale_x);
+        prepare_paired_taps(new_hc, scale_x);
+    }
+#endif
 
     const SiloScalePlan1D *vy_eff = rebuild_luma ? new_vy : s->plan_vy;
     int req_y_ring_h = next_pow2(vy_eff->max_taps);

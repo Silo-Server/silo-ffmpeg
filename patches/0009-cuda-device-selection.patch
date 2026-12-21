@@ -1,0 +1,173 @@
+From: Silo Contributors
+Subject: [PATCH] avutil/hwcontext_cuda: honor CUDA indices and GPU UUIDs
+
+Silo can pass a device as cuda:N or the GPU UUID from nvidia-smi.
+Parsing only a numeric prefix silently sent both to device zero. Match
+UUIDs against visible CUDA devices and require a complete, in-range
+index. Keep base detection for bare FFmpeg ordinals.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/libavutil/hwcontext_cuda.c b/libavutil/hwcontext_cuda.c
+--- a/libavutil/hwcontext_cuda.c
++++ b/libavutil/hwcontext_cuda.c
+@@ -16,6 +16,10 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+
++#include <errno.h>
++#include <limits.h>
++
++#include "avstring.h"
+ #include "buffer.h"
+ #include "common.h"
+ #include "hwcontext.h"
+@@ -29,6 +33,7 @@
+ #include "pixdesc.h"
+ #include "pixfmt.h"
+ #include "imgutils.h"
++#include "uuid.h"
+
+ typedef struct CUDAFramesContext {
+     int shift_width, shift_height;
+@@ -437,20 +442,75 @@
+     return 0;
+ }
+
++static int cuda_device_by_uuid(AVHWDeviceContext *device_ctx, const uint8_t *wanted)
++{
++    AVCUDADeviceContext *hwctx = device_ctx->hwctx;
++    CudaFunctions *cu = hwctx->internal->cuda_dl;
++    int ret, count;
++
++    ret = CHECK_CU(cu->cuDeviceGetCount(&count));
++    if (ret < 0)
++        return ret;
++
++    for (int i = 0; i < count; i++) {
++        CUdevice dev;
++        CUuuid uuid;
++
++        ret = CHECK_CU(cu->cuDeviceGet(&dev, i));
++        if (ret < 0)
++            return ret;
++
++        ret = CHECK_CU(cu->cuDeviceGetUuid(&uuid, dev));
++        if (ret < 0)
++            return ret;
++
++        if (!memcmp(wanted, uuid.bytes, sizeof(uuid.bytes))) {
++            hwctx->internal->cuda_device = dev;
++            return 0;
++        }
++    }
++
++    av_log(device_ctx, AV_LOG_ERROR, "No visible CUDA device matches the requested UUID.\n");
++    return AVERROR(ENODEV);
++}
++
+ static int cuda_device_create(AVHWDeviceContext *device_ctx,
+                               const char *device,
+                               AVDictionary *opts, int flags)
+ {
+     AVCUDADeviceContext *hwctx = device_ctx->hwctx;
+     CudaFunctions *cu;
++    AVUUID requested_uuid;
++    const char *uuid = NULL;
+     int ret, device_idx = 0;
+
+     ret = cuda_flags_from_opts(device_ctx, opts, &flags);
+     if (ret < 0)
+         goto error;
+
+-    if (device)
+-        device_idx = strtol(device, NULL, 0);
++    if (device && av_stristart(device, "GPU-", &uuid)) {
++        if (av_uuid_parse(uuid, requested_uuid) || uuid[8] != '-' ||
++            uuid[13] != '-' || uuid[18] != '-' || uuid[23] != '-') {
++            av_log(device_ctx, AV_LOG_ERROR, "Invalid CUDA device UUID.\n");
++            return AVERROR(EINVAL);
++        }
++    } else if (device && *device) {
++        /* Preserve FFmpeg's base detection for bare ordinals. Silo's
++         * cuda:N selector names a decimal index. Never accept a prefix
++         * or truncate an overflowing index to device zero. */
++        const char *number = device;
++        int base = av_stristart(device, "cuda:", &number) ? 10 : 0;
++        char *end;
++        long ordinal;
++
++        errno = 0;
++        ordinal = strtol(number, &end, base);
++        if (errno == ERANGE || end == number || *end || ordinal < 0 || ordinal > INT_MAX) {
++            av_log(device_ctx, AV_LOG_ERROR, "Invalid CUDA device index.\n");
++            return AVERROR(EINVAL);
++        }
++        device_idx = (int)ordinal;
++    }
+
+     ret = cuda_device_init(device_ctx);
+     if (ret < 0)
+@@ -462,7 +522,10 @@
+     if (ret < 0)
+         goto error;
+
+-    ret = CHECK_CU(cu->cuDeviceGet(&hwctx->internal->cuda_device, device_idx));
++    if (uuid)
++        ret = cuda_device_by_uuid(device_ctx, requested_uuid);
++    else
++        ret = CHECK_CU(cu->cuDeviceGet(&hwctx->internal->cuda_device, device_idx));
+     if (ret < 0)
+         goto error;
+
+@@ -482,11 +545,11 @@
+                               int flags) {
+     AVCUDADeviceContext *hwctx = device_ctx->hwctx;
+     CudaFunctions *cu;
+-    const char *src_uuid = NULL;
++    const uint8_t *src_uuid = NULL;
+ #if CONFIG_VULKAN
+     VkPhysicalDeviceIDProperties vk_idp;
+ #endif
+-    int ret, i, device_count;
++    int ret;
+
+     ret = cuda_flags_from_opts(device_ctx, opts, &flags);
+     if (ret < 0)
+@@ -536,33 +599,9 @@
+     if (ret < 0)
+         goto error;
+
+-    ret = CHECK_CU(cu->cuDeviceGetCount(&device_count));
+-    if (ret < 0)
+-        goto error;
+-
+-    hwctx->internal->cuda_device = -1;
+-    for (i = 0; i < device_count; i++) {
+-        CUdevice dev;
+-        CUuuid uuid;
+-
+-        ret = CHECK_CU(cu->cuDeviceGet(&dev, i));
+-        if (ret < 0)
+-            goto error;
+-
+-        ret = CHECK_CU(cu->cuDeviceGetUuid(&uuid, dev));
+-        if (ret < 0)
+-            goto error;
+-
+-        if (memcmp(src_uuid, uuid.bytes, sizeof (uuid.bytes)) == 0) {
+-            hwctx->internal->cuda_device = dev;
+-            break;
+-        }
+-    }
+-
+-    if (hwctx->internal->cuda_device == -1) {
+-        av_log(device_ctx, AV_LOG_ERROR, "Could not derive CUDA device.\n");
+-        goto error;
+-    }
++    ret = cuda_device_by_uuid(device_ctx, src_uuid);
++    if (ret < 0)
++        goto error;
+
+     ret = cuda_context_init(device_ctx, flags);
+     if (ret < 0)

@@ -23,8 +23,9 @@ Deckard FFmpeg (LGPL-2.1-or-later)
   https://github.com/timsoret/deckard-ffmpeg/tree/deckard-9.1-p3
   Patch 0004 backports timsoret's standalone AVX2 chroma correction.
   Patch 0005 adapts the H.264 probing idea from f22117c895 to FFmpeg 8.1,
-  reusing the existing slice header setup and restricting it to indexed
-  AVC in the MOV demuxer with known start times.
+  reusing the existing slice header setup for indexed AVC in MOV with
+  known start times. Silo also uses it for Matroska when the stream
+  declares the frame reorder depth needed to derive timestamps.
   Patch 0006 adapts the hardware decoding portion of timsoret's HEVC
   allocation changes in 4b83a9b0a7 to the FFmpeg 8.1 decoder.
 

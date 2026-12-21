@@ -20,6 +20,7 @@
 #include "libavutil/hdr_dynamic_metadata.h"
 #include "libavutil/log.h"
 #include "libavutil/mastering_display_metadata.h"
+#include "libavutil/mathematics.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/pixfmt.h"
@@ -154,7 +155,7 @@ static inline int silo_ff_resolve_scale_dims(int in_w, int in_h,
                                              int opt_w, int opt_h,
                                              int *out_w, int *out_h)
 {
-    int w = opt_w, h = opt_h;
+    int64_t w = opt_w, h = opt_h;
     if (in_w <= 0 || in_h <= 0)
         return AVERROR(EINVAL);
     if (w < -2 || h < -2)
@@ -172,16 +173,14 @@ static inline int silo_ff_resolve_scale_dims(int in_w, int in_h,
     } else if (h == 0 && w > 0) {
         h = in_h;
     } else if (w < 0 && h > 0) {
-        int align = (w == -2) ? 2 : 1;
-        w = (int)(((int64_t)in_w * h + in_h / 2) / in_h);
-        if (align > 1)
-            w = ((w + align / 2) / align) * align;
+        /* Match scale=-2 by rounding in units of two pixels. Rounding
+         * to a whole pixel first can exceed the requested frame size. */
+        int64_t align = -w;
+        w = av_rescale(h, in_w, in_h * align) * align;
         if (w < 2) w = 2;
     } else if (h < 0 && w > 0) {
-        int align = (h == -2) ? 2 : 1;
-        h = (int)(((int64_t)in_h * w + in_w / 2) / in_w);
-        if (align > 1)
-            h = ((h + align / 2) / align) * align;
+        int64_t align = -h;
+        h = av_rescale(w, in_h, in_w * align) * align;
         if (h < 2) h = 2;
     }
 

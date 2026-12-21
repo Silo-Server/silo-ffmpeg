@@ -1,0 +1,194 @@
+From: Silo Contributors
+Subject: [PATCH] avformat/concat: allow repeated seeks in a sampling list
+
+In a list marked #silo-reuse-input, consecutive ranges of one immutable
+MP4 can share the open demuxer. Check the input and its options before
+every seek. Other ffconcat readers ignore the comment.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/libavformat/concatdec.c b/libavformat/concatdec.c
+--- a/libavformat/concatdec.c
++++ b/libavformat/concatdec.c
+@@ -27,12 +27,14 @@
+ #include "libavutil/opt.h"
+ #include "libavutil/parseutils.h"
+ #include "libavutil/timestamp.h"
++#include "libavcodec/avcodec.h"
+ #include "libavcodec/codec_desc.h"
+ #include "libavcodec/bsf.h"
+ #include "avformat.h"
+ #include "avio_internal.h"
+ #include "demux.h"
+ #include "internal.h"
++#include "isom.h"
+ #include "url.h"
+
+ typedef enum ConcatMatchMode {
+@@ -43,6 +45,7 @@
+ typedef struct ConcatStream {
+     AVBSFContext *bsf;
+     int out_stream_index;
++    int sample_rate;
+ } ConcatStream;
+
+ typedef struct {
+@@ -73,6 +76,8 @@
+     ConcatMatchMode stream_match_mode;
+     unsigned auto_convert;
+     int segment_time_metadata;
++    int reuse_input;
++    int checked_timing;
+     int recursion_depth;
+ } ConcatContext;
+
+@@ -302,6 +307,7 @@
+
+     for (i = cat->cur_file->nb_streams; i < cat->avf->nb_streams; i++) {
+         map[i].out_stream_index = -1;
++        map[i].sample_rate = cat->avf->streams[i]->codecpar->sample_rate;
+         if ((ret = detect_stream_specific(avf, i)) < 0)
+             return ret;
+     }
+@@ -334,13 +340,84 @@
+     return AV_NOPTS_VALUE;
+ }
+
+-static int open_file(AVFormatContext *avf, unsigned fileno)
+-{
+-    ConcatContext *cat = avf->priv_data;
+-    ConcatFile *file = &cat->files[fileno];
++/* A sampling list can seek repeatedly in a single, immutable source. The
++ * child must still get the same options (including the input whitelists)
++ * and each entry needs its own timestamp shift, metadata and filters. */
++static int can_reuse_input(ConcatContext *cat, const ConcatFile *file)
++{
++    const AVDictionaryEntry *a = NULL, *b = NULL;
++    const AVFormatContext *in = cat->avf;
++    const MOVContext *mov;
++    int video = 0;
++
++    if (!cat->reuse_input || !in || !in->pb || in->pb->error ||
++        !(in->pb->seekable & AVIO_SEEKABLE_NORMAL) ||
++        !cat->cur_file || file != cat->cur_file + 1 || file->nb_streams ||
++        file->inpoint == AV_NOPTS_VALUE || file->outpoint == AV_NOPTS_VALUE ||
++        cat->cur_file->inpoint == AV_NOPTS_VALUE ||
++        cat->cur_file->outpoint == AV_NOPTS_VALUE ||
++        strcmp(file->url, cat->cur_file->url) ||
++        !av_match_name("mov", in->iformat->name) ||
++        cat->cur_file->nb_streams != in->nb_streams)
++        return 0;
++
++    /* Only reuse a fixed MOV sample table. A seek can retain a previous
++     * sample description or miss a palette delivered on the first packet.
++     * Matroska builds and prunes its seek index while reading. */
++    mov = in->priv_data;
++    if (mov->trex_count || mov->frag_index.nb_items || !mov->seek_individually)
++        return 0;
++    for (unsigned i = 0; i < in->nb_streams; i++) {
++        const AVStream *st = in->streams[i];
++        const MOVStreamContext *sc = st->priv_data;
++        const AVCodecParameters *par = st->codecpar;
++        const FFStream *sti = cffstream(st);
++        /* A failed seek on a secondary track leaves its old cursor in
++         * place. Only allow audio alongside one indexed video track. */
++        if (!sc || sc->stsd_count != 1 || sc->pb != in->pb ||
++            !sti->nb_index_entries || !(sti->index_entries[0].flags & AVINDEX_KEYFRAME) ||
++            (st->disposition & AV_DISPOSITION_ATTACHED_PIC))
++            return 0;
++        /* mov_seek_stream leaves its old time cursor in place beyond
++         * a short table. Check the fixed table once per open input. */
++        if (!cat->checked_timing && sc->tts_data) {
++            int64_t samples = 0;
++            for (unsigned j = 0; j < sc->tts_count; j++)
++                samples += sc->tts_data[j].count;
++            if (samples != sti->nb_index_entries)
++                return 0;
++        }
++        if (par->codec_type == AVMEDIA_TYPE_AUDIO) {
++            /* mov_get_skip_samples uses the parser's current rate. */
++            if (par->sample_rate != cat->cur_file->streams[i].sample_rate)
++                return 0;
++            continue;
++        }
++        if (video || (par->codec_id != AV_CODEC_ID_H264 && par->codec_id != AV_CODEC_ID_HEVC) ||
++            sti->avctx->has_b_frames != par->video_delay)
++            return 0;
++        video = 1;
++    }
++    if (!video)
++        return 0;
++    cat->checked_timing = 1;
++
++    do {
++        a = av_dict_iterate(cat->cur_file->options, a);
++        b = av_dict_iterate(file->options, b);
++        if (!a || !b)
++            return !a && !b;
++    } while (!strcmp(a->key, b->key) && !strcmp(a->value, b->value));
++    return 0;
++}
++
++static int open_input(AVFormatContext *avf, ConcatFile *file)
++{
++    ConcatContext *cat = avf->priv_data;
+     AVDictionary *options = NULL;
+     int ret;
+
++    cat->checked_timing = 0;
+     if (cat->avf)
+         avformat_close_input(&cat->avf);
+
+@@ -377,6 +454,33 @@
+         /* TODO log unused options once we have a proper string API */
+         av_dict_free(&options);
+     }
++    return 0;
++}
++
++static int open_file(AVFormatContext *avf, unsigned fileno)
++{
++    ConcatContext *cat = avf->priv_data;
++    ConcatFile *file = &cat->files[fileno];
++    int reused = 0, ret;
++
++    if (can_reuse_input(cat, file)) {
++        /* detect_stream_specific put the converted extradata on the
++         * input stream. Restore the original before building a fresh
++         * h264_mp4toannexb so in-band parameter sets cannot leak. */
++        for (int i = 0; i < cat->cur_file->nb_streams; i++) {
++            AVBSFContext *bsf = cat->cur_file->streams[i].bsf;
++            if (bsf && (ret = avcodec_parameters_copy(cat->avf->streams[i]->codecpar,
++                                                       bsf->par_in)) < 0)
++                return ret;
++        }
++        ret = avformat_seek_file(cat->avf, -1, INT64_MIN, file->inpoint, file->inpoint, 0);
++        if (ret == AVERROR_EXIT)
++            return ret;
++        reused = ret >= 0;
++    }
++    if (!reused && (ret = open_input(avf, file)) < 0)
++        return ret;
++
+     cat->cur_file = file;
+     file->start_time = !fileno ? 0 :
+                        cat->files[fileno - 1].start_time +
+@@ -393,7 +497,7 @@
+
+     if ((ret = match_streams(avf)) < 0)
+         return ret;
+-    if (file->inpoint != AV_NOPTS_VALUE) {
++    if (!reused && file->inpoint != AV_NOPTS_VALUE) {
+        if ((ret = avformat_seek_file(cat->avf, -1, INT64_MIN, file->inpoint, file->inpoint, 0)) < 0)
+            return ret;
+     }
+@@ -488,6 +592,9 @@
+         line++;
+         cursor = bp.str;
+         keyword = get_keyword(&cursor);
++        /* Other ffconcat readers ignore this optional sampling hint. */
++        if (!cat->nb_files && !strcmp(keyword, "#silo-reuse-input") && !*cursor)
++            cat->reuse_input = 1;
+         if (!*keyword || *keyword == '#')
+             continue;
+         for (dir = syntax; dir < syntax + FF_ARRAY_ELEMS(syntax); dir++)

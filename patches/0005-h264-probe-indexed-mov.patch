@@ -1,10 +1,11 @@
 From: Silo Contributors
-Subject: [PATCH] avcodec/h264: probe indexed AVC in MOV from slice headers
+Subject: [PATCH] avcodec/h264: probe indexed MOV and timed Matroska from slice headers
 
 Adapted from timsoret's Deckard FFmpeg f22117c8951450b113507855b3595e0447a2eaec.
-Reuse the 8.1 parameter setup and limit the fast path to MOV inputs with
-a start time, frame count, sample index and AVC configuration record. Other containers
-can depend on decoded frames to establish their timeline.
+Keep the MOV checks. In Matroska only use the first key packet when the
+parser found an explicit positive reorder depth in its progressive SPS.
+The decoder then establishes the delay from the same header before the
+demuxer assigns DTS. Streams needing a decoded frame keep the usual probe.
 
 SPDX-License-Identifier: LGPL-2.1-or-later
 ---
@@ -93,34 +94,159 @@ diff --git a/libavcodec/h264dec.c b/libavcodec/h264dec.c
                               FF_CODEC_CAP_INIT_CLEANUP,
      .flush                 = h264_decode_flush,
      UPDATE_THREAD_CONTEXT(ff_h264_update_thread_context),
+diff --git a/libavcodec/internal.h b/libavcodec/internal.h
+--- a/libavcodec/internal.h
++++ b/libavcodec/internal.h
+@@ -165,6 +165,7 @@
+ unsigned int ff_toupper4(unsigned int x);
+
+ int avpriv_h264_has_num_reorder_frames(AVCodecContext *avctx);
++int avpriv_h264_parser_known_delay(const AVCodecParserContext *parser);
+
+ int avpriv_codec_get_cap_skip_frame_fill_param(const AVCodec *codec);
+
+diff --git a/libavcodec/h264_parser.c b/libavcodec/h264_parser.c
+--- a/libavcodec/h264_parser.c
++++ b/libavcodec/h264_parser.c
+@@ -46,6 +46,7 @@
+ #include "h264_ps.h"
+ #include "h2645_parse.h"
+ #include "h264data.h"
++#include "internal.h"
+ #include "mpegutils.h"
+ #include "parser.h"
+ #include "libavutil/refstruct.h"
+@@ -697,3 +698,19 @@
+     .parse          = h264_parse,
+     .close          = h264_close,
+ };
++
++int avpriv_h264_parser_known_delay(const AVCodecParserContext *parser)
++{
++    const H264ParseContext *p;
++    const SPS *sps;
++
++    if (!parser || parser->parser != &ff_h264_parser.p || parser->key_frame != 1 ||
++        parser->picture_structure != AV_PICTURE_STRUCTURE_FRAME ||
++        !(parser->flags & PARSER_FLAG_COMPLETE_FRAMES))
++        return 0;
++
++    p = parser->priv_data;
++    sps = p->ps.sps;
++    return p->is_avc && sps && sps->frame_mbs_only_flag && sps->bitstream_restriction_flag
++        ? sps->num_reorder_frames : 0;
++}
+diff --git a/libavformat/demux.h b/libavformat/demux.h
+--- a/libavformat/demux.h
++++ b/libavformat/demux.h
+@@ -205,6 +205,7 @@
+      * <0 -> decoder with codec_id == -found_decoder has not been found
+      */
+     int found_decoder;
++    int h264_probed_from_headers;
+
+     int64_t last_duration;
+
 diff --git a/libavformat/demux.c b/libavformat/demux.c
 --- a/libavformat/demux.c
 +++ b/libavformat/demux.c
-@@ -2189,15 +2189,25 @@
+@@ -2134,6 +2134,69 @@
+     return 1;
+ }
+
++/* AVC and HEVC samples use length-prefixed NAL units here. A second
++ * picture in one packet can overwrite the parameters of the first when
++ * no frame is output. Accept one reference picture, including its slices.
++ * Leave malformed packets and recovery points to the ordinary decoder. */
++static int single_key_picture(const AVPacket *pkt, int length_size, int hevc)
++{
++    const uint8_t *p = pkt->data;
++    int left = pkt->size, found = 0;
++
++    while (left > 0) {
++        unsigned size = 0;
++        int type;
++
++        if (left < length_size)
++            return 0;
++        for (int i = 0; i < length_size; i++)
++            size = (size << 8) | *p++;
++        left -= length_size;
++        if (size <= hevc || size > left || (p[0] & 0x80))
++            return 0;
++
++        type = hevc ? (p[0] >> 1) & 63 : p[0] & 31;
++        if (hevc ? type < 32 : type <= 5) {
++            /* first_slice_segment_in_pic_flag or first_mb_in_slice == 0 */
++            if (size <= 1 + hevc || !!(p[1 + hevc] & 0x80) == found)
++                return 0;
++            if (hevc ? (type < 16 || type > 21) : (type != 5 || !(p[0] & 0x60)))
++                return 0;
++            found = 1;
++        }
++        left -= size;
++        p += size;
++    }
++    return found;
++}
++
++static int h264_probe_from_headers(const AVFormatContext *s, const AVStream *st,
++                                   const AVPacket *pkt)
++{
++    const FFStream *sti = cffstream(st);
++    const AVCodecContext *avctx = sti->avctx;
++
++    if (sti->codec_info_nb_frames || avctx->extradata_size < 7 || avctx->extradata[0] != 1 ||
++        !single_key_picture(pkt, (avctx->extradata[4] & 3) + 1, 0))
++        return 0;
++    if (av_match_name("mov", s->iformat->name))
++        return st->start_time != AV_NOPTS_VALUE && st->nb_frames > 0 && sti->nb_index_entries > 0;
++
++#if CONFIG_H264_PARSER
++    /* Matroska carries PTS but may need decoded frames to infer the
++     * reorder delay. A positive value in the active SPS satisfies
++     * has_decode_delay_been_guessed() without reconstructing a picture. */
++    if (av_match_name("matroska", s->iformat->name) &&
++        pkt->pts != AV_NOPTS_VALUE && (pkt->flags & AV_PKT_FLAG_KEY) &&
++        !(pkt->flags & (AV_PKT_FLAG_CORRUPT | AV_PKT_FLAG_DISCARD)) &&
++        !av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, NULL)) {
++        int delay = avpriv_h264_parser_known_delay(sti->parser);
++        return delay > 0 && delay >= avctx->has_b_frames;
++    }
++#endif
++    return 0;
++}
++
+ /* returns 1 or 0 if or if not decoded data was returned, or a negative error */
+ static int try_decode_frame(AVFormatContext *s, AVStream *st,
+                             const AVPacket *pkt, AVDictionary **options)
+@@ -2189,15 +2252,20 @@
          goto fail;
      }
 
 -    if (avpriv_codec_get_cap_skip_frame_fill_param(avctx->codec)) {
-+    /* H.264 without reliable container timing needs decoded frames to
-+     * determine start_time. Losing it shifts input seeks on Matroska. */
 +    if (avpriv_codec_get_cap_skip_frame_fill_param(avctx->codec) &&
-+        (avctx->codec_id != AV_CODEC_ID_H264 ||
-+         (av_match_name("mov", s->iformat->name) &&
-+          st->start_time != AV_NOPTS_VALUE && st->nb_frames > 0 && sti->nb_index_entries > 0 &&
-+          avctx->extradata_size >= 7 && avctx->extradata[0] == 1))) {
++        (avctx->codec_id != AV_CODEC_ID_H264 || h264_probe_from_headers(s, st, pkt))) {
          do_skip_frame = 1;
          skip_frame = avctx->skip_frame;
          avctx->skip_frame = AVDISCARD_ALL;
      }
 
-+    /* Header-only H.264 probes never increment nb_decoded_frames. Once
-+     * parameters are known, further SPS changes must not overwrite the
-+     * initial dimensions while waiting for other streams. */
++    /* A header probe leaves no reference picture. While waiting for
++     * another stream, do not decode dependent packets or replace the
++     * initial dimensions with a later SPS. */
      while ((pkt_to_send || (!pkt->data && got_picture)) &&
             ret >= 0 &&
 -           (!has_codec_parameters(st, NULL) || !has_decode_delay_been_guessed(st) ||
 +           (!has_codec_parameters(st, NULL) ||
-+            ((!do_skip_frame || !sti->codec_info_nb_frames) && !has_decode_delay_been_guessed(st)) ||
++            (!sti->info->h264_probed_from_headers && !has_decode_delay_been_guessed(st)) ||
              (!sti->codec_info_nb_frames &&
               (avctx->codec->capabilities & AV_CODEC_CAP_CHANNEL_CONF)))) {
          got_picture = 0;
+@@ -2231,4 +2299,6 @@
+ fail:
+     if (do_skip_frame) {
++        if (avctx->codec_id == AV_CODEC_ID_H264 && ret >= 0 && has_codec_parameters(st, NULL))
++            sti->info->h264_probed_from_headers = 1;
+         avctx->skip_frame = skip_frame;
+     }

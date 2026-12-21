@@ -179,6 +179,13 @@ static void test_scale_dims_and_options(void)
            "-2x720 failed (%dx%d)", ow, oh);
     EXPECT(silo_ff_resolve_scale_dims(3840, 2160, 1280, -2, &ow, &oh) == 0 && ow == 1280 && oh == 720,
            "1280x-2 failed (%dx%d)", ow, oh);
+    /* A computed size of 1280.67 is closer to 1280 than to 1282. */
+    EXPECT(silo_ff_resolve_scale_dims(3842, 2160, -2, 720, &ow, &oh) == 0 && ow == 1280 && oh == 720,
+           "landscape scale exceeds 1280x720 (%dx%d)", ow, oh);
+    EXPECT(silo_ff_resolve_scale_dims(2160, 3842, 720, -2, &ow, &oh) == 0 && ow == 720 && oh == 1280,
+           "portrait scale exceeds 720x1280 (%dx%d)", ow, oh);
+    EXPECT(silo_ff_resolve_scale_dims(3843, 2160, -2, 720, &ow, &oh) == 0 && ow == 1282,
+           "nearest even tie should round up (%dx%d)", ow, oh);
     EXPECT(silo_ff_resolve_scale_dims(3840, 2160, 1920, 0, &ow, &oh) == 0 && ow == 1920 && oh == 2160,
            "1920x0 failed (%dx%d)", ow, oh);
     EXPECT(silo_ff_resolve_scale_dims(3840, 2160, 0, 1080, &ow, &oh) == 0 && ow == 3840 && oh == 1080,

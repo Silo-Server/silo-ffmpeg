@@ -309,6 +309,14 @@ RUN export PKG_CONFIG_PATH=/opt/silo-ffmpeg/lib/pkgconfig && \
     bash /build/silo-overlay/tests/test_ffmpeg_patches.sh \
         /opt/silo-ffmpeg/bin/ffmpeg /opt/silo-ffmpeg/bin/ffprobe /tmp/test_decoders
 
+# Exercise the CPU tone map cache with the configured filter and color core.
+COPY tests/test_tonemap_cpu.c /build/silo-overlay/tests/
+RUN gcc -std=gnu17 -O2 -flto=auto -Wall -Wextra -Werror -DHAVE_AV_CONFIG_H -isystem . \
+        -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        /build/silo-overlay/tests/test_tonemap_cpu.c libavfilter/silo_color.o \
+        $(PKG_CONFIG_PATH=/opt/silo-ffmpeg/lib/pkgconfig pkg-config --static --libs libavutil) \
+        -o /tmp/test_tonemap_cpu && /tmp/test_tonemap_cpu
+
 # Use the pinned tree's internal function table to inspect chroma row padding.
 COPY tests/test_chroma_avx2.c /build/silo-overlay/tests/
 RUN if [ "${TARGETARCH}" = amd64 ]; then \

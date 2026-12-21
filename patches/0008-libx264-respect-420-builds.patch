@@ -1,0 +1,71 @@
+From: Silo Contributors
+Subject: [PATCH] avcodec/libx264: honor 4:2:0-only x264 builds
+
+FFmpeg offers all x264 formats even when x264 was built with
+--chroma-format=420. RGB sources then negotiate 4:4:4 and 10-bit
+sources can go directly to an 8-bit encoder. Both fail at open.
+
+Detect this restriction in x264's installed headers. Disable libx264rgb
+and offer only the bit depths that the 4:2:0 encoder accepts. Leave the
+format order unchanged for unrestricted builds.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/configure b/configure
+--- a/configure
++++ b/configure
+@@ -2751,6 +2751,7 @@
+     jpegtables
+     lgplv3
+     libx262
++    libx264_420
+     libx264_hdr10
+     llauddsp
+     llviddsp
+@@ -3833,6 +3834,7 @@
+ libx264_encoder_deps="libx264"
+ libx264_encoder_select="atsc_a53 golomb"
+ libx264rgb_encoder_deps="libx264"
++libx264rgb_encoder_conflict="libx264_420"
+ libx264rgb_encoder_select="libx264_encoder"
+ libx265_encoder_deps="libx265"
+ libx265_encoder_select="atsc_a53 dovi_rpuenc"
+@@ -7438,6 +7440,7 @@
+                              require_cpp_condition libx264 x264.h "X264_BUILD >= 158"; } &&
+                              check_cpp_condition libx264_hdr10 x264.h "X264_BUILD >= 163" &&
+                              check_cpp_condition libx262 x264.h "X264_MPEG2"
++enabled libx264           && check_cpp_condition libx264_420 x264.h "X264_CHROMA_FORMAT == X264_CSP_I420"
+ enabled libx265           && require_pkg_config libx265 x265 x265.h x265_api_get &&
+                              require_cpp_condition libx265 x265.h "X265_BUILD >= 89"
+ enabled libxavs           && require libxavs "stdint.h xavs.h" xavs_encoder_encode "-lxavs $pthreads_extralibs $libm_extralibs"
+diff --git a/libavcodec/libx264.c b/libavcodec/libx264.c
+--- a/libavcodec/libx264.c
++++ b/libavcodec/libx264.c
+@@ -1460,6 +1460,19 @@
+     AV_PIX_FMT_NONE
+ };
+ static const enum AVPixelFormat pix_fmts_all[] = {
++#if CONFIG_LIBX264_420
++#if X264_BIT_DEPTH != 10
++    AV_PIX_FMT_YUV420P,
++    AV_PIX_FMT_YUVJ420P,
++    AV_PIX_FMT_NV12,
++#ifdef X264_CSP_NV21
++    AV_PIX_FMT_NV21,
++#endif
++#endif
++#if X264_BIT_DEPTH != 8
++    AV_PIX_FMT_YUV420P10,
++#endif
++#else
+     AV_PIX_FMT_YUV420P,
+     AV_PIX_FMT_YUVJ420P,
+     AV_PIX_FMT_YUV422P,
+@@ -1478,6 +1491,7 @@
+ #ifdef X264_CSP_I400
+     AV_PIX_FMT_GRAY8,
+     AV_PIX_FMT_GRAY10,
++#endif
+ #endif
+     AV_PIX_FMT_NONE
+ };

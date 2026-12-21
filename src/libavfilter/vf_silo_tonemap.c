@@ -110,7 +110,6 @@ typedef struct SiloAxisMap {
 
 typedef struct SiloLutCacheEntry {
     int valid;
-    uint64_t hash;
     uint64_t last_used;
     int ny;
     int nc;
@@ -903,6 +902,21 @@ static void resolve_lut_dims(const SiloTonemapOptions *opt, int use_mitchell_sca
     }
 }
 
+/* The scaled Dolby Vision path reshapes before resizing. Its second LUT
+ * starts at PQ RGB, so compare the resolved inputs including the tone curve
+ * and gamut mapping, without the raw RPU block or the hash that covers it. */
+static int same_dovi_rgb_lut(const SiloColorResolved *a, const SiloColorResolved *b)
+{
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    const size_t start = sizeof(a->hash);
+    const size_t rpu = offsetof(SiloColorResolved, dovi);
+    const size_t tail = rpu + sizeof(a->dovi);
+
+    return !memcmp(pa + start, pb + start, rpu - start) &&
+           !memcmp(pa + tail, pb + tail, sizeof(*a) - tail);
+}
+
 static int get_or_build_lut(AVFilterContext *ctx, const SiloFrameColorDesc *desc,
                             SiloLutCacheEntry **out_entry)
 {
@@ -910,12 +924,15 @@ static int get_or_build_lut(AVFilterContext *ctx, const SiloFrameColorDesc *desc
     int ny, nc;
     resolve_lut_dims(&s->opt, s->use_mitchell_scaled, desc, &ny, &nc);
 
-    const int want_dovi_pq_in = (s->use_mitchell_scaled && !s->balanced && desc->dovi.active && desc->dovi.profile == 5);
+    /* Match silo_color_resolve(). The RPU profile field is not the
+     * container's Dolby Vision profile number. */
+    const int is_dovi_pq_rgb_in = s->use_mitchell_scaled && !s->balanced &&
+                                  desc->apply_dovi && desc->dovi.active;
 
     for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++) {
         SiloLutCacheEntry *e = &s->cache[i];
         if (e->valid && e->ny == ny && e->nc == nc &&
-            e->is_dovi_pq_rgb_in == want_dovi_pq_in && e->lut64 != NULL &&
+            e->is_dovi_pq_rgb_in == is_dovi_pq_rgb_in && e->lut64 != NULL &&
             desc_matches(&e->desc, desc)) {
             e->last_used = ++s->lru_counter;
             *out_entry = e;
@@ -949,17 +966,23 @@ static int get_or_build_lut(AVFilterContext *ctx, const SiloFrameColorDesc *desc
         silo_color_rehash(&resolved);
     }
 
-    int is_dovi_pq_rgb_in = (s->use_mitchell_scaled && !s->balanced && resolved.src_is_dovi_ipt);
-
     for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++) {
         SiloLutCacheEntry *e = &s->cache[i];
-        if (e->valid && e->ny == ny && e->nc == nc && e->hash == resolved.hash &&
-            e->is_dovi_pq_rgb_in == is_dovi_pq_rgb_in && e->lut64 != NULL) {
-            e->desc = *desc;
-            e->last_used = ++s->lru_counter;
-            *out_entry = e;
-            return 0;
+        if (!e->valid || e->ny != ny || e->nc != nc || !e->lut64 ||
+            e->is_dovi_pq_rgb_in != is_dovi_pq_rgb_in)
+            continue;
+        if (is_dovi_pq_rgb_in) {
+            if (!same_dovi_rgb_lut(&e->resolved, &resolved))
+                continue;
+            /* The first LUT must still use this frame's reshaping data. */
+            e->resolved = resolved;
+        } else if (e->resolved.hash != resolved.hash) {
+            continue;
         }
+        e->desc = *desc;
+        e->last_used = ++s->lru_counter;
+        *out_entry = e;
+        return 0;
     }
 
     int victim = 0;
@@ -1008,7 +1031,6 @@ static int get_or_build_lut(AVFilterContext *ctx, const SiloFrameColorDesc *desc
     }
 
     slot->valid             = 1;
-    slot->hash              = resolved.hash;
     slot->last_used         = ++s->lru_counter;
     slot->ny                = ny;
     slot->nc                = nc;
@@ -2706,7 +2728,6 @@ static SiloMitchell1D *mitchell_1d_create(int in_len, int out_len, float shift, 
             cnt = 1;
         }
         p->start[o] = x0;
-        p->count[o] = cnt;
 
         float *wf = p->w_f32 + (size_t)o * (size_t)max_taps;
         int16_t *wq = p->w_q14 + (size_t)o * (size_t)max_taps;
@@ -2736,6 +2757,11 @@ static SiloMitchell1D *mitchell_1d_create(int in_len, int out_len, float shift, 
             }
         }
         wq[max_k] = (int16_t)(wq[max_k] + (qsum - sum_q));
+        /* A tap on the outer boundary has zero weight. Omit trailing
+         * zeros before rounding the active tap count up to a SIMD pair. */
+        while (cnt > 1 && !wq[cnt - 1])
+            cnt--;
+        p->count[o] = cnt;
         for (int k = cnt; k < max_taps; k++) {
             wf[k] = 0.0f;
             wq[k] = 0;
@@ -3536,17 +3562,23 @@ static inline void mitchell_vrows_scalar(const int16_t *const *restrict rows, co
 }
 
 #if defined(SILO_HAVE_X86_SIMD)
-static SILO_TARGET_AVX512 SILO_ALWAYS_INLINE __m512i mitchell_trunc_half_avx512(__m512i r)
+/* The Q14 precision mask depends on the top five bits. A signed
+ * shift puts 0..15 in the low byte and zero in the high byte. Negative
+ * samples select zero in both bytes by the sign bit of pshufb. */
+static inline __m128i mitchell_half_masks(void)
 {
-    __m512i low = _mm512_maskz_set1_epi16(_mm512_cmpgt_epi16_mask(r, _mm512_set1_epi16(2047)), 1);
-    low = _mm512_mask_set1_epi16(low, _mm512_cmpgt_epi16_mask(r, _mm512_set1_epi16(4095)), 3);
-    low = _mm512_mask_set1_epi16(low, _mm512_cmpgt_epi16_mask(r, _mm512_set1_epi16(8191)), 7);
-    low = _mm512_mask_set1_epi16(low, _mm512_cmpgt_epi16_mask(r, _mm512_set1_epi16(16383)), 15);
-    return _mm512_andnot_si512(low, r);
+    return _mm_setr_epi8(0, 1, 3, 3, 7, 7, 7, 7, 15, 15, 15, 15, 15, 15, 15, 15);
 }
 
-static SILO_TARGET_AVX512 void mitchell_vrows_avx512(const int16_t *const *restrict rows, const int16_t *restrict w, int n,
-                                                     int width, int shift, int lo, int hi, int16_t *restrict dst, int trunc)
+static SILO_TARGET_AVX512 SILO_ALWAYS_INLINE __m512i mitchell_trunc_half_avx512(__m512i r)
+{
+    __m512i masks = _mm512_broadcast_i32x4(mitchell_half_masks());
+    return _mm512_andnot_si512(_mm512_shuffle_epi8(masks, _mm512_srai_epi16(r, 11)), r);
+}
+
+static SILO_TARGET_AVX512 SILO_ALWAYS_INLINE void
+mitchell_vrows_avx512_impl(const int16_t *const *restrict rows, const int16_t *restrict w, int n,
+                           int width, int shift, int lo, int hi, int16_t *restrict dst, int trunc)
 {
     __m512i wp[SILO_MITCHELL_MAX_VTAPS / 2];
     const int np = n >> 1;
@@ -3589,6 +3621,19 @@ static SILO_TARGET_AVX512 void mitchell_vrows_avx512(const int16_t *const *restr
     }
 }
 
+/* Specialise the common 3:1 luma and 3:2 chroma reductions so the
+ * compiler can keep the weights and row pointers in registers. */
+static SILO_TARGET_AVX512 void mitchell_vrows_avx512(const int16_t *const *restrict rows, const int16_t *restrict w, int n,
+                                                     int width, int shift, int lo, int hi, int16_t *restrict dst, int trunc)
+{
+    if (n == 12)
+        mitchell_vrows_avx512_impl(rows, w, 12, width, shift, lo, hi, dst, trunc);
+    else if (n == 6)
+        mitchell_vrows_avx512_impl(rows, w, 6, width, shift, lo, hi, dst, trunc);
+    else
+        mitchell_vrows_avx512_impl(rows, w, n, width, shift, lo, hi, dst, trunc);
+}
+
 static SILO_TARGET_AVX2 void mitchell_vrows_avx2(const int16_t *const *restrict rows, const int16_t *restrict w, int n,
                                                  int width, int shift, int lo, int hi, int16_t *restrict dst, int trunc)
 {
@@ -3613,11 +3658,8 @@ static SILO_TARGET_AVX2 void mitchell_vrows_avx2(const int16_t *const *restrict 
         __m256i r = _mm256_packs_epi32(_mm256_sra_epi32(alo, v_sh), _mm256_sra_epi32(ahi, v_sh));
         r = _mm256_min_epi16(_mm256_max_epi16(r, v_lo), v_hi);
         if (trunc) {
-            __m256i low = _mm256_and_si256(_mm256_cmpgt_epi16(r, _mm256_set1_epi16(2047)), _mm256_set1_epi16(1));
-            low = _mm256_or_si256(low, _mm256_and_si256(_mm256_cmpgt_epi16(r, _mm256_set1_epi16(4095)), _mm256_set1_epi16(2)));
-            low = _mm256_or_si256(low, _mm256_and_si256(_mm256_cmpgt_epi16(r, _mm256_set1_epi16(8191)), _mm256_set1_epi16(4)));
-            low = _mm256_or_si256(low, _mm256_and_si256(_mm256_cmpgt_epi16(r, _mm256_set1_epi16(16383)), _mm256_set1_epi16(8)));
-            r = _mm256_andnot_si256(low, r);
+            __m256i masks = _mm256_broadcastsi128_si256(mitchell_half_masks());
+            r = _mm256_andnot_si256(_mm256_shuffle_epi8(masks, _mm256_srai_epi16(r, 11)), r);
         }
         _mm256_storeu_si256((__m256i *)(dst + x), r);
     }
@@ -3820,6 +3862,28 @@ static inline void mitchell_h_range_clamped_scalar(const SiloMitchell1D *restric
 }
 
 #if defined(SILO_HAVE_X86_SIMD)
+static SILO_TARGET_AVX512 SILO_ALWAYS_INLINE void
+mitchell_h_uniform_avx512(const SiloMitchell1D *restrict p, const int16_t *restrict src, int16_t *restrict dst,
+                          const __m512i *ix, const __m512i *wv, int pairs,
+                          __m512i v_rnd, __m128i v_sh, __m512i v_lo, __m512i v_hi)
+{
+    const int16_t *sp = src + p->blk_base[0];
+    const ptrdiff_t step = (p->blk_reg > 1) ? (p->blk_base[1] - p->blk_base[0]) : 0;
+    int16_t *out = dst + p->blk_o[0];
+    for (int b = 0; b < p->blk_reg; b++) {
+        const __m512i a = _mm512_loadu_si512((const void *)sp);
+        const __m512i c = _mm512_loadu_si512((const void *)(sp + 32));
+        __m512i acc = v_rnd;
+        for (int j = 0; j < pairs; j++)
+            acc = _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_permutex2var_epi16(a, ix[j], c), wv[j]));
+        acc = _mm512_sra_epi32(acc, v_sh);
+        acc = _mm512_min_epi32(_mm512_max_epi32(acc, v_lo), v_hi);
+        _mm256_storeu_si256((__m256i *)out, _mm512_cvtepi32_epi16(acc));
+        sp  += step;
+        out += 16;
+    }
+}
+
 static SILO_TARGET_AVX512 void mitchell_h_blocks_avx512(const SiloMitchell1D *restrict p,
                                                         const int16_t *restrict src, int16_t *restrict dst,
                                                         int shift, int round, int lo, int hi)
@@ -3841,21 +3905,13 @@ static SILO_TARGET_AVX512 void mitchell_h_blocks_avx512(const SiloMitchell1D *re
             wv[j] = _mm512_loadu_si512((const void *)(p->blk_w + (size_t)j * 32));
             idx = _mm512_add_epi16(idx, v_two);
         }
-        const int16_t *sp = src + p->blk_base[0];
-        const ptrdiff_t step = (p->blk_reg > 1) ? (p->blk_base[1] - p->blk_base[0]) : 0;
-        int16_t *out = dst + p->blk_o[0];
-        for (; b < p->blk_reg; b++) {
-            const __m512i a = _mm512_loadu_si512((const void *)sp);
-            const __m512i c = _mm512_loadu_si512((const void *)(sp + 32));
-            __m512i acc = v_rnd;
-            for (int j = 0; j < pairs; j++)
-                acc = _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_permutex2var_epi16(a, ix[j], c), wv[j]));
-            acc = _mm512_sra_epi32(acc, v_sh);
-            acc = _mm512_min_epi32(_mm512_max_epi32(acc, v_lo), v_hi);
-            _mm256_storeu_si256((__m256i *)out, _mm512_cvtepi32_epi16(acc));
-            sp  += step;
-            out += 16;
-        }
+        if (pairs == 6)
+            mitchell_h_uniform_avx512(p, src, dst, ix, wv, 6, v_rnd, v_sh, v_lo, v_hi);
+        else if (pairs == 3)
+            mitchell_h_uniform_avx512(p, src, dst, ix, wv, 3, v_rnd, v_sh, v_lo, v_hi);
+        else
+            mitchell_h_uniform_avx512(p, src, dst, ix, wv, pairs, v_rnd, v_sh, v_lo, v_hi);
+        b = p->blk_reg;
     }
     for (; b < p->blk_n; b++) {
         const int16_t *sp = src + p->blk_base[b];
@@ -4326,76 +4382,11 @@ static SILO_TARGET_AVX2 void eval_444_row_avx2(const RowParams *restrict p,
         pu = _mm256_min_epi32(_mm256_max_epi32(pu, zero), u_mx);
         pv = _mm256_min_epi32(_mm256_max_epi32(pv, zero), v_mx);
 
-        __m256i iy  = _mm256_srai_epi32(py, 15);
-        __m256i icb = _mm256_srai_epi32(pu, 15);
-        __m256i icr = _mm256_srai_epi32(pv, 15);
-        __m256i fy  = _mm256_and_si256(py, mask);
-        __m256i fcb = _mm256_and_si256(pu, mask);
-        __m256i fcr = _mm256_and_si256(pv, mask);
-
-        __m256i base = _mm256_add_epi32(_mm256_mullo_epi32(iy, v_sy),
-                                        _mm256_add_epi32(_mm256_mullo_epi32(icr, v_scr), icb));
-
-        __m256i gt_by = _mm256_cmpgt_epi32(fcb, fy);
-        __m256i gt_cb = _mm256_cmpgt_epi32(fcr, fcb);
-        __m256i gt_cy = _mm256_cmpgt_epi32(fcr, fy);
-        __m256i ge_yb = _mm256_xor_si256(gt_by, _mm256_set1_epi32(-1));
-        __m256i ge_bc = _mm256_xor_si256(gt_cb, _mm256_set1_epi32(-1));
-        __m256i ge_yc = _mm256_xor_si256(gt_cy, _mm256_set1_epi32(-1));
-
-        __m256i ymax = _mm256_and_si256(ge_yb, ge_yc);
-        __m256i bmax = _mm256_and_si256(gt_by, ge_bc);
-        __m256i ymin = _mm256_and_si256(gt_by, gt_cy);
-        __m256i bmin = _mm256_and_si256(ge_yb, gt_cb);
-
-        __m256i d1  = _mm256_blendv_epi8(_mm256_blendv_epi8(v_scr, v_scb, bmax), v_sy, ymax);
-        __m256i d12 = _mm256_blendv_epi8(_mm256_blendv_epi8(v_sy_scb, v_sy_scr, bmin), v_scb_scr, ymin);
-
-        __m256i tmax = _mm256_max_epi32(fy, fcb);
-        __m256i tmin = _mm256_min_epi32(fy, fcb);
-        __m256i f1 = _mm256_max_epi32(tmax, fcr);
-        __m256i f3 = _mm256_min_epi32(tmin, fcr);
-        __m256i f2 = _mm256_min_epi32(tmax, _mm256_max_epi32(tmin, fcr));
-
-        uint32_t b0[8] __attribute__((aligned(32)));
-        uint32_t b1[8] __attribute__((aligned(32)));
-        uint32_t b2[8] __attribute__((aligned(32)));
-        int32_t af1[8] __attribute__((aligned(32)));
-        int32_t af2[8] __attribute__((aligned(32)));
-        int32_t af3[8] __attribute__((aligned(32)));
-        _mm256_store_si256((__m256i *)b0, base);
-        _mm256_store_si256((__m256i *)b1, _mm256_add_epi32(base, d1));
-        _mm256_store_si256((__m256i *)b2, _mm256_add_epi32(base, d12));
-        _mm256_store_si256((__m256i *)af1, f1);
-        _mm256_store_si256((__m256i *)af2, f2);
-        _mm256_store_si256((__m256i *)af3, f3);
-
-        __m256i c0a, c3a, c0b, c3b;
-        avx2_load4_pair_u32(lut64, lut64_all, b0 + 0, &c0a, &c3a);
-        __m256i c1a = avx2_load4_one_u32(lut64, b1 + 0);
-        __m256i c2a = avx2_load4_one_u32(lut64, b2 + 0);
-        __m256i vf1a = _mm256_setr_epi16(af1[0],af1[0],af1[0],af1[0], af1[1],af1[1],af1[1],af1[1],
-                                         af1[2],af1[2],af1[2],af1[2], af1[3],af1[3],af1[3],af1[3]);
-        __m256i vf2a = _mm256_setr_epi16(af2[0],af2[0],af2[0],af2[0], af2[1],af2[1],af2[1],af2[1],
-                                         af2[2],af2[2],af2[2],af2[2], af2[3],af2[3],af2[3],af2[3]);
-        __m256i vf3a = _mm256_setr_epi16(af3[0],af3[0],af3[0],af3[0], af3[1],af3[1],af3[1],af3[1],
-                                         af3[2],af3[2],af3[2],af3[2], af3[3],af3[3],af3[3],af3[3]);
-        __m256i ra = _mm256_add_epi16(c0a, _mm256_mulhrs_epi16(_mm256_sub_epi16(c1a, c0a), vf1a));
-        ra = _mm256_add_epi16(ra, _mm256_mulhrs_epi16(_mm256_sub_epi16(c2a, c1a), vf2a));
-        ra = _mm256_add_epi16(ra, _mm256_mulhrs_epi16(_mm256_sub_epi16(c3a, c2a), vf3a));
-
-        avx2_load4_pair_u32(lut64, lut64_all, b0 + 4, &c0b, &c3b);
-        __m256i c1b = avx2_load4_one_u32(lut64, b1 + 4);
-        __m256i c2b = avx2_load4_one_u32(lut64, b2 + 4);
-        __m256i vf1b = _mm256_setr_epi16(af1[4],af1[4],af1[4],af1[4], af1[5],af1[5],af1[5],af1[5],
-                                         af1[6],af1[6],af1[6],af1[6], af1[7],af1[7],af1[7],af1[7]);
-        __m256i vf2b = _mm256_setr_epi16(af2[4],af2[4],af2[4],af2[4], af2[5],af2[5],af2[5],af2[5],
-                                         af2[6],af2[6],af2[6],af2[6], af2[7],af2[7],af2[7],af2[7]);
-        __m256i vf3b = _mm256_setr_epi16(af3[4],af3[4],af3[4],af3[4], af3[5],af3[5],af3[5],af3[5],
-                                         af3[6],af3[6],af3[6],af3[6], af3[7],af3[7],af3[7],af3[7]);
-        __m256i rb = _mm256_add_epi16(c0b, _mm256_mulhrs_epi16(_mm256_sub_epi16(c1b, c0b), vf1b));
-        rb = _mm256_add_epi16(rb, _mm256_mulhrs_epi16(_mm256_sub_epi16(c2b, c1b), vf2b));
-        rb = _mm256_add_epi16(rb, _mm256_mulhrs_epi16(_mm256_sub_epi16(c3b, c2b), vf3b));
+        __m256i c_base = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_srli_epi32(pv, 15), v_scr),
+                                           _mm256_srli_epi32(pu, 15));
+        __m256i ra, rb;
+        avx2_eval_row8(lut64, lut64_all, py, c_base, _mm256_and_si256(pu, mask), _mm256_and_si256(pv, mask),
+                       v_sy, v_scr, v_scb, v_sy_scb, v_sy_scr, v_scb_scr, &ra, &rb);
 
         __m256i ya = _mm256_shuffle_epi8(ra, shuf_y);
         __m256i yb = _mm256_shuffle_epi8(rb, shuf_y);
@@ -4688,62 +4679,11 @@ static SILO_TARGET_AVX2 void eval_444_q12_row_avx2(const RowParams *restrict p,
         pu = _mm256_min_epi32(_mm256_max_epi32(pu, zero), u_mx);
         pv = _mm256_min_epi32(_mm256_max_epi32(pv, zero), v_mx);
 
-        __m256i iy  = _mm256_srai_epi32(py, 15);
-        __m256i icb = _mm256_srai_epi32(pu, 15);
-        __m256i icr = _mm256_srai_epi32(pv, 15);
-        __m256i fy  = _mm256_and_si256(py, mask);
-        __m256i fcb = _mm256_and_si256(pu, mask);
-        __m256i fcr = _mm256_and_si256(pv, mask);
-
-        __m256i base = _mm256_add_epi32(_mm256_mullo_epi32(iy, v_sy),
-                                        _mm256_add_epi32(_mm256_mullo_epi32(icr, v_scr), icb));
-        __m256i gt_by = _mm256_cmpgt_epi32(fcb, fy);
-        __m256i gt_cb = _mm256_cmpgt_epi32(fcr, fcb);
-        __m256i gt_cy = _mm256_cmpgt_epi32(fcr, fy);
-        __m256i ge_yb = _mm256_xor_si256(gt_by, _mm256_set1_epi32(-1));
-        __m256i ge_bc = _mm256_xor_si256(gt_cb, _mm256_set1_epi32(-1));
-        __m256i ge_yc = _mm256_xor_si256(gt_cy, _mm256_set1_epi32(-1));
-        __m256i ymax = _mm256_and_si256(ge_yb, ge_yc);
-        __m256i bmax = _mm256_and_si256(gt_by, ge_bc);
-        __m256i ymin = _mm256_and_si256(gt_by, gt_cy);
-        __m256i bmin = _mm256_and_si256(ge_yb, gt_cb);
-        __m256i d1  = _mm256_blendv_epi8(_mm256_blendv_epi8(v_scr, v_scb, bmax), v_sy, ymax);
-        __m256i d12 = _mm256_blendv_epi8(_mm256_blendv_epi8(v_sy_scb, v_sy_scr, bmin), v_scb_scr, ymin);
-        __m256i tmax = _mm256_max_epi32(fy, fcb);
-        __m256i tmin = _mm256_min_epi32(fy, fcb);
-        __m256i f1 = _mm256_max_epi32(tmax, fcr);
-        __m256i f3 = _mm256_min_epi32(tmin, fcr);
-        __m256i f2 = _mm256_min_epi32(tmax, _mm256_max_epi32(tmin, fcr));
-
-        uint32_t b0[8] __attribute__((aligned(32))), b1[8] __attribute__((aligned(32))), b2[8] __attribute__((aligned(32)));
-        int32_t af1[8] __attribute__((aligned(32))), af2[8] __attribute__((aligned(32))), af3[8] __attribute__((aligned(32)));
-        _mm256_store_si256((__m256i *)b0, base);
-        _mm256_store_si256((__m256i *)b1, _mm256_add_epi32(base, d1));
-        _mm256_store_si256((__m256i *)b2, _mm256_add_epi32(base, d12));
-        _mm256_store_si256((__m256i *)af1, f1);
-        _mm256_store_si256((__m256i *)af2, f2);
-        _mm256_store_si256((__m256i *)af3, f3);
-
-        __m256i c0a, c3a, c0b, c3b;
-        avx2_load4_pair_u32(lut64, lut64_all, b0 + 0, &c0a, &c3a);
-        __m256i c1a = avx2_load4_one_u32(lut64, b1 + 0);
-        __m256i c2a = avx2_load4_one_u32(lut64, b2 + 0);
-        __m256i vf1a = _mm256_setr_epi16(af1[0],af1[0],af1[0],af1[0], af1[1],af1[1],af1[1],af1[1], af1[2],af1[2],af1[2],af1[2], af1[3],af1[3],af1[3],af1[3]);
-        __m256i vf2a = _mm256_setr_epi16(af2[0],af2[0],af2[0],af2[0], af2[1],af2[1],af2[1],af2[1], af2[2],af2[2],af2[2],af2[2], af2[3],af2[3],af2[3],af2[3]);
-        __m256i vf3a = _mm256_setr_epi16(af3[0],af3[0],af3[0],af3[0], af3[1],af3[1],af3[1],af3[1], af3[2],af3[2],af3[2],af3[2], af3[3],af3[3],af3[3],af3[3]);
-        __m256i ra = _mm256_add_epi16(c0a, _mm256_mulhrs_epi16(_mm256_sub_epi16(c1a, c0a), vf1a));
-        ra = _mm256_add_epi16(ra, _mm256_mulhrs_epi16(_mm256_sub_epi16(c2a, c1a), vf2a));
-        ra = _mm256_add_epi16(ra, _mm256_mulhrs_epi16(_mm256_sub_epi16(c3a, c2a), vf3a));
-
-        avx2_load4_pair_u32(lut64, lut64_all, b0 + 4, &c0b, &c3b);
-        __m256i c1b = avx2_load4_one_u32(lut64, b1 + 4);
-        __m256i c2b = avx2_load4_one_u32(lut64, b2 + 4);
-        __m256i vf1b = _mm256_setr_epi16(af1[4],af1[4],af1[4],af1[4], af1[5],af1[5],af1[5],af1[5], af1[6],af1[6],af1[6],af1[6], af1[7],af1[7],af1[7],af1[7]);
-        __m256i vf2b = _mm256_setr_epi16(af2[4],af2[4],af2[4],af2[4], af2[5],af2[5],af2[5],af2[5], af2[6],af2[6],af2[6],af2[6], af2[7],af2[7],af2[7],af2[7]);
-        __m256i vf3b = _mm256_setr_epi16(af3[4],af3[4],af3[4],af3[4], af3[5],af3[5],af3[5],af3[5], af3[6],af3[6],af3[6],af3[6], af3[7],af3[7],af3[7],af3[7]);
-        __m256i rb = _mm256_add_epi16(c0b, _mm256_mulhrs_epi16(_mm256_sub_epi16(c1b, c0b), vf1b));
-        rb = _mm256_add_epi16(rb, _mm256_mulhrs_epi16(_mm256_sub_epi16(c2b, c1b), vf2b));
-        rb = _mm256_add_epi16(rb, _mm256_mulhrs_epi16(_mm256_sub_epi16(c3b, c2b), vf3b));
+        __m256i c_base = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_srli_epi32(pv, 15), v_scr),
+                                           _mm256_srli_epi32(pu, 15));
+        __m256i ra, rb;
+        avx2_eval_row8(lut64, lut64_all, py, c_base, _mm256_and_si256(pu, mask), _mm256_and_si256(pv, mask),
+                       v_sy, v_scr, v_scb, v_sy_scb, v_sy_scr, v_scb_scr, &ra, &rb);
 
         __m256i ya = _mm256_shuffle_epi8(ra, shuf_y), yb = _mm256_shuffle_epi8(rb, shuf_y);
         __m128i r8 = _mm_unpacklo_epi64(_mm_unpacklo_epi32(_mm256_castsi256_si128(ya), _mm256_extracti128_si256(ya, 1)),
@@ -6177,13 +6117,22 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
         int nj_cap = FFMIN(nb_threads, s->max_threads);
         if (nj_cap < 1) nj_cap = 1;
 
+        /* Waking the full slice pool can cost more than filtering a small
+         * output plane. Aim for 128K output samples per SIMD job. Keep
+         * eight image jobs or one per 1M input pixels, whichever is larger,
+         * to parallelize the vertical pass even at large reductions. */
+        int nj_scaled = nj_cap;
+        int nj_chroma = nj_cap;
+        if ((s->simd == SILO_SIMD_AVX512 || s->simd == SILO_SIMD_AVX2) &&
+            s->out_w <= s->in_w && s->out_h <= s->in_h) {
+            const int64_t input  = (int64_t)s->in_w  * s->in_h;
+            const int64_t output = (int64_t)s->out_w * s->out_h;
+            const int jobs = FFMAX(AV_CEIL_RSHIFT(input, 20), AV_CEIL_RSHIFT(output, 17));
+            nj_scaled = FFMIN(nj_cap, FFMAX(8, jobs));
+            nj_chroma = FFMIN(nj_cap, AV_CEIL_RSHIFT(output, 19));
+        }
+
         if (lut->resolved.src_is_dovi_ipt && !s->balanced) {
-            ret = ensure_cpu_gamut_lut(ctx, &lut->resolved);
-            if (ret < 0) {
-                av_frame_free(&in);
-                av_frame_free(&out);
-                return ret;
-            }
             ret = ensure_cpu_dovi_buffers(s);
             if (ret < 0) {
                 av_frame_free(&in);
@@ -6216,7 +6165,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                 }
             }
             int nj_in  = FFMIN(s->in_h,  nj_cap);
-            int nj_out = FFMIN(s->out_h, nj_cap);
+            int nj_out = FFMIN(s->out_h, nj_scaled);
             ff_filter_execute(ctx, mitchell_dovi_pass1_lut_h_slice, &mtask, NULL, nj_in);
             ff_filter_execute(ctx, mitchell_dovi_pass2_v_tm_slice,  &mtask, NULL, nj_out);
         } else {
@@ -6246,7 +6195,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                 mtask.map[c].shift_u16 = vfirst ? 2 : 4; /* 16 - sample bits */
             }
             int nj_p1 = FFMIN(s->in_h,  nj_cap);
-            int nj_p2 = FFMIN(s->out_h, nj_cap);
+            int nj_p2 = FFMIN(s->out_h, nj_scaled);
             if (vfirst) {
                 ff_filter_execute(ctx, mitchell_vfirst_tm_slice, &mtask, NULL, nj_p2);
             } else {
@@ -6261,7 +6210,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
             }
         }
 
-        int nj_cv = FFMIN(s->out_h >> 1, nj_cap);
+        int nj_cv = FFMIN(s->out_h >> 1, nj_chroma);
         ff_filter_execute(ctx, mitchell_pass3b_chroma_v_slice, &mtask, NULL, nj_cv);
     } else {
         TonemapSliceTask task;

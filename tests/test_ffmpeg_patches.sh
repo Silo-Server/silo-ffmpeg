@@ -21,6 +21,23 @@ for fmt in nv12 nv21; do
     cmp "$tmp/$fmt.c" "$tmp/$fmt.simd"
 done
 
+# Compare scalar, AVX2 (where available) and automatic dispatch. Include
+# odd phases, partial blocks and 24, 32 and 40 tap rows.
+for width in 88 66 58 44 38 32 22; do
+    args=(-v error -filter_threads 2 -f rawvideo -s 132x72 -pix_fmt yuv420p10le
+          -i "$tmp/input.yuv")
+    vf="silo_scale=w=$width:h=-2:algo=lanczos:format=yuv420p"
+    "$ffmpeg" "${args[@]}" -vf "$vf:simd=0" -f rawvideo "$tmp/$width.scalar"
+    test -s "$tmp/$width.scalar"
+    for simd in 1 -1; do
+        "$ffmpeg" "${args[@]}" -vf "$vf:simd=$simd" -f rawvideo "$tmp/$width.$simd"
+        cmp "$tmp/$width.scalar" "$tmp/$width.$simd"
+    done
+done
+
+# At 38 pixels wide the nearest even height is 20, not 22.
+test "$(wc -c < "$tmp/38.scalar")" -eq $((38 * 20 * 3 / 2))
+
 # A five second offset in Matroska must survive probing and relative seeks.
 "$ffmpeg" -v error -f lavfi -i testsrc2=size=320x180:rate=10:duration=4 \
     -c:v libx264 -g 10 -bf 0 -pix_fmt yuv420p -colorspace bt709 "$tmp/source.mp4"
@@ -39,10 +56,83 @@ done
 test -s "$tmp/mp4.raw"
 cmp "$tmp/mp4.raw" "$tmp/mkv.raw"
 
+# A delayed audio track needs more packets after the AVC probe. The IDR
+# supplied parameters only, so the following P frames have no reference.
+"$ffmpeg" -v error -i "$tmp/source.mp4" -itsoffset 1.28 -f lavfi \
+    -i sine=sample_rate=48000:duration=1.5 -c:v copy -c:a aac "$tmp/late.mp4"
+"$ffprobe" -v error -show_streams "$tmp/late.mp4" >/dev/null 2>"$tmp/late.log"
+if test -s "$tmp/late.log"; then
+    cat "$tmp/late.log" >&2
+    exit 1
+fi
+
+# The active SPS declares the reorder depth. Probing the headers must still
+# preserve the stream offset and the decoded frame at a relative seek.
+"$ffmpeg" -v error -f lavfi -i testsrc2=size=320x180:rate=10:duration=4 \
+    -c:v libx264 -g 10 -bf 3 -x264-params b-adapt=0 -pix_fmt yuv420p "$tmp/reorder.mp4"
+"$ffmpeg" -v error -itsoffset 5 -i "$tmp/reorder.mp4" -copyts -c copy "$tmp/reorder.mkv"
+test "$(probe stream=has_b_frames "$tmp/reorder.mkv")" -gt 0
+test "$(probe stream=start_time "$tmp/reorder.mkv")" = 5.000000
+for ext in mp4 mkv; do
+    "$ffmpeg" -v error -ss 2.3 -i "$tmp/reorder.$ext" -frames:v 1 -f rawvideo "$tmp/seek.$ext"
+done
+test -s "$tmp/seek.mp4"
+cmp "$tmp/seek.mp4" "$tmp/seek.mkv"
+
+# A second track may lack a sync sample at the first seek. The MOV
+# demuxer can report success without moving that track's cursor.
+"$ffmpeg" -v error -i "$tmp/reorder.mp4" -ss 0.3 -i "$tmp/reorder.mp4" \
+    -map 0:v -map 1:v -c copy -copyinkf "$tmp/two-tracks.mp4"
+{
+    printf 'ffconcat version 1.0\n#silo-reuse-input\n'
+    for sample in 0 1; do
+        printf "file 'file:%s'\ninpoint %d.1\noutpoint %d.6\n" "$tmp/two-tracks.mp4" "$sample" "$sample"
+    done
+} > "$tmp/list"
+"$ffprobe" -v debug -f concat -safe 0 -show_packets "$tmp/list" > /dev/null 2> "$tmp/log"
+test "$(grep -Fc "Opening 'file:$tmp/two-tracks.mp4' for reading" "$tmp/log")" = 2
+
+# Compare samples with a backward seek. A fixed MP4 sample table can be
+# reused, but a Matroska index can change or shrink while reading.
+for ext in mp4 mkv; do
+    offset=0
+    if [[ $ext == mkv ]]; then offset=5; fi
+    for sample in 0 2 1; do
+        printf "file 'file:%s'\nfile_packet_meta sample %d\n" "$tmp/reorder.$ext" "$sample"
+        if [[ $ext == mkv ]]; then printf 'option indexmem 96\n'; fi
+        printf 'inpoint %d\noutpoint %d.5\n' "$((offset+sample))" "$((offset+sample))"
+    done > "$tmp/ranges"
+    for reuse in 0 1; do
+        {
+            printf 'ffconcat version 1.0\n'
+            if ((reuse)); then printf '#silo-reuse-input\n'; fi
+            cat "$tmp/ranges"
+        } > "$tmp/list"
+        "$ffprobe" -v debug -f concat -safe 0 -show_packets -show_data_hash sha256 \
+            -of compact "$tmp/list" > "$tmp/packets.$reuse" 2> "$tmp/log.$reuse"
+    done
+    test -s "$tmp/packets.0"
+    cmp "$tmp/packets.0" "$tmp/packets.1"
+    opened="Opening 'file:$tmp/reorder.$ext' for reading"
+    test "$(grep -Fc "$opened" "$tmp/log.0")" = 3
+    expected=3
+    if [[ $ext == mp4 ]]; then expected=1; fi
+    test "$(grep -Fc "$opened" "$tmp/log.1")" = "$expected"
+
+    # A stricter whitelist on the last entry must prevent reuse.
+    if [[ $ext == mp4 ]]; then
+        printf 'option format_whitelist matroska\n' >> "$tmp/list"
+        "$ffprobe" -v quiet -f concat -safe 0 -show_packets -show_data_hash sha256 \
+            -of compact "$tmp/list" > "$tmp/blocked"
+        test -s "$tmp/blocked"
+        test "$(wc -l < "$tmp/blocked")" -lt "$(wc -l < "$tmp/packets.0")"
+    fi
+done
+
 # Probing through a late audio start must preserve the first video dimensions.
 for size in 320x180 640x360; do
     "$ffmpeg" -v error -f lavfi -i "testsrc2=size=$size:rate=24:duration=1" \
-        -c:v libx264 -g 12 -bf 0 -x264-params repeat-headers=1 -f h264 "$tmp/$size.264"
+        -c:v libx264 -g 12 -bf 0 -flags:v +global_header -bsf:v dump_extra=freq=all -f h264 "$tmp/$size.264"
 done
 cat "$tmp/320x180.264" "$tmp/640x360.264" > "$tmp/change.264"
 "$ffmpeg" -v error -framerate 24 -i "$tmp/change.264" -itsoffset 1.5 \
@@ -52,6 +142,88 @@ test "$(probe stream=width "$tmp/change.mp4")" = 320
 "$ffmpeg" -v error -f lavfi -i testsrc2=size=128x96:rate=24:duration=1 \
     -c:v libx265 -x265-params 'log-level=error:pools=none:frame-threads=1:bframes=4:b-adapt=0' "$tmp/bframes.mp4"
 "$decoder_test" "$tmp/source.mp4" "$tmp/bframes.mp4"
+
+# A sample entry with an empty hvcC carries its parameter sets in-band.
+# Keep the box layout intact so the sample offsets do not change.
+"$ffmpeg" -v error -f lavfi -i testsrc2=size=160x96:rate=24:duration=1 \
+    -c:v libx265 -tag:v hev1 -pix_fmt yuv420p10le -color_trc smpte2084 \
+    -x265-params 'log-level=error:pools=none:frame-threads=1:repeat-headers=1:bframes=3:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc' "$tmp/sets.mp4"
+python3 - "$tmp/sets.mp4" "$tmp/inband.mp4" <<'PY'
+from pathlib import Path
+import sys
+
+data = bytearray(Path(sys.argv[1]).read_bytes())
+start = data.index(b'hvcC') - 4
+size = int.from_bytes(data[start:start + 4], 'big')
+assert size >= 39 and data[start + 8] == 1
+data[start:start + 4] = (31).to_bytes(4, 'big')
+data[start + 30] = 0
+data[start + 31:start + size] = (size - 31).to_bytes(4, 'big') + b'free' + bytes(size - 39)
+Path(sys.argv[2]).write_bytes(data)
+PY
+"$ffprobe" -v debug -show_entries stream=pix_fmt,color_transfer,has_b_frames,width,height \
+    -of compact "$tmp/inband.mp4" > "$tmp/inband.txt" 2> "$tmp/probe.log"
+"$ffprobe" -v error -show_entries stream=pix_fmt,color_transfer,has_b_frames,width,height \
+    -of compact "$tmp/sets.mp4" > "$tmp/sets.txt"
+grep -q 'pix_fmt=yuv420p10le' "$tmp/sets.txt"
+grep -q 'color_transfer=smpte2084' "$tmp/sets.txt"
+cmp "$tmp/sets.txt" "$tmp/inband.txt"
+if grep -q 'Decoded frame with POC' "$tmp/probe.log"; then
+    echo "HEVC probe reconstructed the in-band keyframe" >&2
+    exit 1
+fi
+for clip in sets inband; do
+    "$ffmpeg" -v error -xerror -i "$tmp/$clip.mp4" -threads:v 1 -f framemd5 "$tmp/$clip.md5"
+done
+cmp "$tmp/sets.md5" "$tmp/inband.md5"
+
+# One sample containing two pictures must use the first picture's SPS.
+"$ffmpeg" -v error -f lavfi -i testsrc2=size=128x96:rate=24:duration=1 \
+    -frames:v 1 -c:v libx265 -tag:v hev1 -pix_fmt yuv420p \
+    -x265-params 'log-level=error:pools=none:frame-threads=1:repeat-headers=1' "$tmp/extra.mp4"
+python3 - "$tmp" <<'PY'
+from pathlib import Path
+from struct import pack_into, unpack_from
+import sys
+
+root = Path(sys.argv[1])
+
+# These video-only fixtures have a single chunk followed by moov.
+def first_packet(data):
+    stco = data.index(b'stco')
+    stsz = data.index(b'stsz')
+    assert unpack_from('>I', data, stco + 8)[0] == 1
+    start = unpack_from('>I', data, stco + 12)[0]
+    size = unpack_from('>I', data, stsz + 8)[0] or unpack_from('>I', data, stsz + 16)[0]
+    return start, size
+
+data = bytearray((root / 'inband.mp4').read_bytes())
+extra = (root / 'extra.mp4').read_bytes()
+pos, size = first_packet(extra)
+start, length = first_packet(data)
+mdat = data.index(b'mdat') - 4
+assert mdat < start < data.index(b'stsz')
+pack_into('>I', data, mdat, unpack_from('>I', data, mdat)[0] + size)
+pack_into('>I', data, data.index(b'stsz') + 16, length + size)
+data[start+length:start+length] = extra[pos:pos+size]
+(root / 'two-pictures.mp4').write_bytes(data)
+
+# A seek past a shortened timing table can retain the old sample cursor.
+data = bytearray((root / 'reorder.mp4').read_bytes())
+pack_into('>I', data, data.index(b'stts') + 12, 10)
+pack_into('>I', data, data.index(b'ctts') + 8, 5)
+(root / 'short.mp4').write_bytes(data)
+PY
+test "$(probe stream=width "$tmp/two-pictures.mp4")" = 160
+test "$(probe stream=color_transfer "$tmp/two-pictures.mp4")" = smpte2084
+{
+    printf 'ffconcat version 1.0\n#silo-reuse-input\n'
+    for sample in 0 2; do
+        printf "file 'file:%s'\ninpoint %d.1\noutpoint %d.6\n" "$tmp/short.mp4" "$sample" "$sample"
+    done
+} > "$tmp/list"
+"$ffprobe" -v debug -f concat -safe 0 -show_packets "$tmp/list" > /dev/null 2> "$tmp/short.log"
+test "$(grep -Fc "Opening 'file:$tmp/short.mp4' for reading" "$tmp/short.log")" = 2
 
 # Changing SPS must recreate the software tables in every frame worker.
 # Decode each segment separately to obtain the expected sequence of pixels.
@@ -71,3 +243,11 @@ cat "$tmp/320x192.hevc" "$tmp/448x256.hevc" "$tmp/320x192.hevc" > "$tmp/resize.h
 hash_frames 4 "$tmp/resize.hevc" > "$tmp/actual"
 test "$(wc -l < "$tmp/actual")" -eq 72
 cmp "$tmp/expected" "$tmp/actual"
+
+# A restricted x264 build needs automatic conversion for both RGB and
+# high bit depth input. Requesting a pixel format here would mask the bug.
+for fmt in rgb24 yuv420p10le; do
+    "$ffmpeg" -v error -f lavfi -i "testsrc=size=128x96,format=$fmt" \
+        -frames:v 1 -c:v libx264 "$tmp/$fmt.mp4"
+    test "$(probe stream=codec_name "$tmp/$fmt.mp4")" = h264
+done
