@@ -165,7 +165,28 @@ diff --git a/fftools/ffmpeg_mux.c b/fftools/ffmpeg_mux.c
 diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
 --- a/libavformat/hlsenc.c
 +++ b/libavformat/hlsenc.c
-@@ -117,6 +117,11 @@
+@@ -20,9 +20,12 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+
++#define _DEFAULT_SOURCE /* O_NOFOLLOW on glibc */
+ #include "config.h"
+ #include "config_components.h"
++#include <fcntl.h>
+ #include <stdint.h>
++#include <sys/stat.h>
+ #include <time.h>
+ #if HAVE_UNISTD_H
+ #include <unistd.h>
+@@ -34,6 +37,7 @@
+ #include "libavutil/mathematics.h"
+ #include "libavutil/avstring.h"
+ #include "libavutil/bprint.h"
++#include "libavutil/file_open.h"
+ #include "libavutil/intreadwrite.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+@@ -117,6 +121,11 @@
      SEGMENT_TYPE_FMP4,
  } SegmentType;
 
@@ -177,7 +198,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
  typedef struct VariantStream {
      unsigned var_stream_idx;
      unsigned number;
-@@ -129,6 +134,9 @@
+@@ -129,6 +138,9 @@
      int init_range_length;
      uint8_t *temp_buffer;
      uint8_t *init_buffer;
@@ -187,16 +208,17 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
 
      AVFormatContext *avf;
      AVFormatContext *vtt_avf;
-@@ -261,6 +269,8 @@
+@@ -261,6 +273,9 @@
      AVIOContext *http_delete;
      int64_t timeout;
      int ignore_io_errors;
 +    int silo_guard; /* 1: protect local writes, 2: also discard packets during trailer drain */
 +    int write_error;
++    int backup_warning;
      char *headers;
      int has_default_key; /* has DEFAULT field of var_stream_map */
      int has_video_m3u8; /* has video stream m3u8 list */
-@@ -770,6 +780,45 @@
+@@ -770,6 +785,45 @@
      return 0;
  }
 
@@ -242,7 +264,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
  static int hls_mux_init(AVFormatContext *s, VariantStream *vs)
  {
      AVDictionary *options = NULL;
-@@ -853,7 +902,7 @@
+@@ -853,7 +907,7 @@
          set_http_options(s, &options, hls);
          if (byterange_mode) {
              ret = hlsenc_io_open(s, &vs->out, vs->basename, &options);
@@ -251,13 +273,13 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
              ret = hlsenc_io_open(s, &vs->out, vs->base_output_dirname, &options);
          }
          av_dict_free(&options);
-@@ -1300,8 +1349,81 @@
+@@ -1300,8 +1354,154 @@
      }
  }
 
 -static int hls_rename_temp_file(AVFormatContext *s, AVFormatContext *oc)
 -{
-+/* Silo retries can reuse file names. Keep a link to the old inode until
++/* Silo retries can reuse file names. Keep the prior contents until
 + * the playlist is in place. A fresh cut needs no backup or data copy. */
 +static void finish_hls_file(AVFormatContext *s, PendingHLSFile *f, int rollback)
 +{
@@ -274,6 +296,80 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
 +    av_freep(&f->backup);
 +    av_freep(&f->path);
 +}
++
++#if HAVE_UNISTD_H && !defined(_WIN32)
++static int backup_hls_file(AVFormatContext *s, const char *file, const char *backup)
++{
++    HLSContext *hls = s->priv_data;
++    struct stat st;
++    uint8_t buf[BUFSIZE];
++    int in, out = -1, ret = 0;
++
++    if (link(file, backup) == 0)
++        return 0;
++    if (errno != EPERM && errno != ENOTSUP && errno != EOPNOTSUPP &&
++        errno != EXDEV && errno != ENOSYS)
++        return AVERROR(errno);
++
++    // Keep the old path readable until the replacement is ready to rename.
++    av_log_once(s, AV_LOG_WARNING, AV_LOG_DEBUG, &hls->backup_warning,
++                "Hard links unavailable (%s), copying prior HLS files for rollback\n",
++                av_err2str(AVERROR(errno)));
++    in = avpriv_open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
++    if (in < 0)
++        return AVERROR(errno);
++    if (fstat(in, &st) < 0) {
++        ret = AVERROR(errno);
++        goto done;
++    }
++    if (!S_ISREG(st.st_mode)) {
++        ret = AVERROR(EINVAL);
++        goto done;
++    }
++    out = avpriv_open(backup, O_WRONLY | O_CREAT | O_EXCL, st.st_mode & 0777U);
++    if (out < 0) {
++        ret = AVERROR(errno);
++        goto done;
++    }
++    for (off_t left = st.st_size; left > 0; ) {
++        ssize_t n;
++
++        if (ff_check_interrupt(&s->interrupt_callback)) {
++            ret = AVERROR_EXIT;
++            goto done;
++        }
++        n = read(in, buf, FFMIN(left, BUFSIZE));
++        if (n < 0 && errno == EINTR)
++            continue;
++        if (n <= 0) {
++            ret = n < 0 ? AVERROR(errno) : AVERROR(EIO);
++            goto done;
++        }
++        left -= n;
++        for (ssize_t pos = 0; pos < n; ) {
++            ssize_t written = write(out, buf + pos, n - pos);
++            if (written < 0 && errno == EINTR)
++                continue;
++            if (written <= 0) {
++                ret = written < 0 ? AVERROR(errno) : AVERROR(EIO);
++                goto done;
++            }
++            pos += written;
++        }
++    }
++
++done:
++    if (close(in) < 0 && !ret)
++        ret = AVERROR(errno);
++    if (out >= 0) {
++        if (close(out) < 0 && !ret)
++            ret = AVERROR(errno);
++        if (ret < 0)
++            unlink(backup);
++    }
++    return ret;
++}
++#endif
 +
 +static int publish_hls_file(AVFormatContext *s, PendingHLSFile *f,
 +                            const char *tmp, const char *path)
@@ -308,9 +404,8 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
 +            av_freep(&f->path);
 +            return AVERROR(ENOMEM);
 +        }
-+        // Only link() needs both names without the URL prefix.
-+        if (link(file, f->backup + (file - path)) < 0) {
-+            ret = AVERROR(errno);
++        ret = backup_hls_file(s, file, f->backup + (file - path));
++        if (ret < 0) {
 +            av_freep(&f->backup);
 +            av_freep(&f->path);
 +            return ret;
@@ -335,7 +430,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
      size_t len = strlen(oc->url);
      char *final_filename = av_strdup(oc->url);
      int ret;
-@@ -1309,7 +1431,20 @@
+@@ -1309,7 +1509,20 @@
      if (!final_filename)
          return AVERROR(ENOMEM);
      final_filename[len-4] = '\0';
@@ -357,7 +452,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
      oc->url[len-4] = '\0';
      av_freep(&final_filename);
      return ret;
-@@ -1659,6 +1794,31 @@
+@@ -1659,6 +1872,31 @@
 
  fail:
      av_dict_free(&options);
@@ -389,7 +484,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
      ret = hlsenc_io_close(s, byterange_mode ? &hls->m3u8_out : &vs->out, temp_filename);
      if (ret < 0) {
          return ret;
-@@ -2369,6 +2529,10 @@
+@@ -2369,6 +2607,10 @@
      AVDictionary *options = NULL;
      int ret = 0;
 
@@ -400,7 +495,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
      set_http_options(s, &options, hls);
      ret = hlsenc_io_open(s, &vs->out, vs->base_output_dirname, &options);
      av_dict_free(&options);
-@@ -2411,7 +2575,7 @@
+@@ -2411,7 +2653,7 @@
 
      return ret;
  }
@@ -409,7 +504,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
  {
      HLSContext *hls = s->priv_data;
      AVFormatContext *oc = NULL;
-@@ -2515,13 +2679,17 @@
+@@ -2515,13 +2757,17 @@
          if (hls->segment_type == SEGMENT_TYPE_FMP4) {
              if (!vs->init_range_length) {
                  range_length = avio_close_dyn_buf(oc->pb, &vs->init_buffer);
@@ -431,7 +526,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
                  vs->packets_written = 0;
                  vs->start_pos = range_length;
                  if (!byterange_mode) {
-@@ -2590,7 +2758,16 @@
+@@ -2590,7 +2836,16 @@
                      return ret;
                  }
                  vs->size = range_length;
@@ -449,7 +544,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
                  if (ret < 0) {
                      av_log(s, AV_LOG_WARNING, "upload segment failed,"
                             " will retry with a new http session.\n");
-@@ -2606,8 +2783,11 @@
+@@ -2606,8 +2861,11 @@
                  av_freep(&filename);
              }
 
@@ -463,7 +558,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
          }
 
          if (ret < 0)
-@@ -2630,6 +2810,10 @@
+@@ -2630,6 +2888,10 @@
          // if we're building a VOD playlist, skip writing the manifest multiple times, and just wait until the end
          if (hls->pl_type != PLAYLIST_TYPE_VOD) {
              if ((ret = hls_window(s, 0, vs)) < 0) {
@@ -474,7 +569,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
                  av_log(s, AV_LOG_WARNING, "upload playlist failed, will retry with a new http session.\n");
                  ff_format_io_close(s, &vs->out);
                  if ((ret = hls_window(s, 0, vs)) < 0) {
-@@ -2694,6 +2878,24 @@
+@@ -2694,6 +2956,24 @@
      return ret;
  }
 
@@ -499,7 +594,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
  static void hls_deinit(AVFormatContext *s)
  {
      HLSContext *hls = s->priv_data;
-@@ -2709,10 +2911,22 @@
+@@ -2709,10 +2989,22 @@
          av_freep(&vs->vtt_basename);
          av_freep(&vs->vtt_m3u8_name);
 
@@ -524,7 +619,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
          hls_free_segments(vs->segments);
          hls_free_segments(vs->old_segments);
          av_freep(&vs->m3u8_name);
-@@ -2742,11 +2956,20 @@
+@@ -2742,11 +3034,20 @@
      AVDictionary *options = NULL;
      int range_length, byterange_mode;
 
@@ -545,7 +640,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
          old_filename = av_strdup(oc->url);
          use_temp_file = 0;
 
-@@ -2773,10 +2996,16 @@
+@@ -2773,10 +3074,16 @@
                  av_write_frame(oc, NULL); /* Flush any buffered data */
 
                  range_length = avio_close_dyn_buf(oc->pb, &buffer);
@@ -564,7 +659,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
                  vs->packets_written = 0;
                  vs->start_pos = range_length;
                  byterange_mode = (hls->flags & HLS_SINGLE_FILE) || (hls->max_seg_size > 0);
-@@ -2801,7 +3030,14 @@
+@@ -2801,7 +3108,14 @@
              goto failed;
 
          vs->size = range_length;
@@ -580,7 +675,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
          if (ret < 0) {
              av_log(s, AV_LOG_WARNING, "upload segment failed, will retry with a new http session.\n");
              ff_format_io_close(s, &vs->out);
-@@ -2825,6 +3061,10 @@
+@@ -2825,6 +3139,10 @@
          av_freep(&vs->temp_buffer);
          av_dict_free(&options);
          av_freep(&filename);
@@ -591,7 +686,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
          av_write_trailer(oc);
          if (oc->url[0]) {
              proto = avio_find_protocol_name(oc->url);
-@@ -2833,8 +3073,10 @@
+@@ -2833,8 +3151,10 @@
 
          // rename that segment from .tmp to the real one
          if (use_temp_file && !(hls->flags & HLS_SINGLE_FILE)) {
@@ -603,7 +698,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
              old_filename = av_strdup(oc->url);
 
              if (!old_filename) {
-@@ -2854,6 +3096,10 @@
+@@ -2854,6 +3174,10 @@
              ff_format_io_close(s, &vtt_oc->pb);
          }
          ret = hls_window(s, 1, vs);
@@ -614,7 +709,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
          if (ret < 0) {
              av_log(s, AV_LOG_WARNING, "upload playlist failed, will retry with a new http session.\n");
              ff_format_io_close(s, &vs->out);
-@@ -2890,6 +3136,14 @@
+@@ -2890,6 +3214,14 @@
              pattern += 2;
      }
 
@@ -629,7 +724,7 @@ diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
      hls->has_default_key = 0;
      hls->has_video_m3u8 = 0;
      ret = update_variant_stream_info(s);
-@@ -3125,6 +3379,8 @@
+@@ -3125,6 +3457,8 @@
  #define OFFSET(x) offsetof(HLSContext, x)
  #define E AV_OPT_FLAG_ENCODING_PARAM
  static const AVOption options[] = {

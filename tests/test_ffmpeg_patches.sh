@@ -70,7 +70,7 @@ done
 cat "$tmp/192.ac3" "$tmp/384.ac3" > "$tmp/rates.ac3"
 "$ffmpeg" -v error -i "$tmp/rates.ac3" -c copy "$tmp/rates.mkv"
 stream=(-show_streams -show_format -show_chapters)
-tail=(-read_intervals 7%8 -show_entries packet=stream_index,pts_time,dts_time,duration_time)
+tail=(-read_intervals 7%8 -show_entries "packet=stream_index,pts_time,dts_time,duration_time")
 "$ffprobe" -v error -of json "${stream[@]}" "$tmp/rates.mkv" > "$tmp/open.json"
 "$ffprobe" -v error -of json "${tail[@]}" "$tmp/rates.mkv" > "$tmp/tail.json"
 "$ffprobe" -v error -of json -silo_metadata_first "${tail[@]}" "${stream[@]}" "$tmp/rates.mkv" > "$tmp/both.json"
@@ -668,16 +668,39 @@ cmp "$tmp/prior.m4s" "$tmp/hls-short/0.m4s"
             -f hls -hls_segment_type fmp4 -hls_time 2 -hls_flags temp_file \
             -hls_segment_filename "file:cache:one/$prefix%d.m4s" file:cache:one/out.m3u8
     }
-    relative_hls 160x96
-    cp cache:one/init.mp4 saved.mp4
-    cp "cache:one/${prefix}0.m4s" saved.m4s
-    mkdir cache:one/out.m3u8.tmp
-    if relative_hls 128x72 2>blocked-relative.log; then exit 1; fi
-    cmp saved.mp4 cache:one/init.mp4
-    cmp saved.m4s "cache:one/${prefix}0.m4s"
-    rmdir cache:one/out.m3u8.tmp
-    relative_hls 128x72
-    if cmp -s saved.mp4 cache:one/init.mp4; then exit 1; fi
-    leftovers=$(find cache:one -name '*.tmp' -print)
-    test -z "$leftovers"
+    check_replacement() {
+        relative_hls 160x96
+        cp cache:one/init.mp4 saved.mp4
+        cp cache:one/out.m3u8 saved.m3u8
+        cp "cache:one/${prefix}0.m4s" saved.m4s
+        mkdir cache:one/out.m3u8.tmp
+        if relative_hls 128x72 2>blocked-relative.log; then exit 1; fi
+        cmp saved.mp4 cache:one/init.mp4
+        cmp saved.m3u8 cache:one/out.m3u8
+        cmp saved.m4s "cache:one/${prefix}0.m4s"
+        rmdir cache:one/out.m3u8.tmp
+        relative_hls 128x72
+        if cmp -s saved.mp4 cache:one/init.mp4; then exit 1; fi
+        if cmp -s saved.m4s "cache:one/${prefix}0.m4s"; then exit 1; fi
+        leftovers=$(find cache:one -name '*.tmp' -print)
+        test -z "$leftovers"
+    }
+    check_replacement
+
+    # Some mounts allow renames but reject hard links. Exercise the same
+    # failed playlist commit and successful retry on the Linux builder.
+    if [[ $(uname -s) == Linux ]]; then
+        cc -shared -fPIC -x c -o no-links.so - <<'EOF'
+#include <errno.h>
+#include <stdio.h>
+int link(const char *src, const char *dst)
+{
+    fputs("simulated link failure\n", stderr);
+    errno = EPERM;
+    return -1;
+}
+EOF
+        LD_PRELOAD=./no-links.so check_replacement 2>denied.log
+        grep -q 'simulated link failure' denied.log
+    fi
 )

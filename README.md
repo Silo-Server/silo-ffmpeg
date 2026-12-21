@@ -87,10 +87,14 @@ A successful run still publishes a short final segment. Silo uses this
 when it may retry the same input with a different decoder or compositor.
 
 On Linux and macOS the muxer can roll back a replaced init file or
-segment if publication of the live playlist fails. The output directory
-must support hard links to replace existing files. Each file is renamed
-separately. Readers can observe a change between renames. This option
-does not make a set of files atomic or recover from a killed process.
+segment if publication of the live playlist fails. It saves the prior
+file with a hard link. If the filesystem rejects hard links, it copies
+the contents of the prior regular file in chunks. This requires read
+access and enough space for the backup. A restored copy has a new
+inode. If the backup fails, the muxer stops before replacing that file.
+Each file is renamed separately. Readers can observe a change between
+renames. This option does not make a set of files atomic or recover
+from a killed process.
 
 Patch 0013 adds the input switch `-silo_autorotate_cuda`. It applies
 display orientation to CUDA P010 inputs that feed `silo_scale_cuda`
