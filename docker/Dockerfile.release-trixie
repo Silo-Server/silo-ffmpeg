@@ -1,6 +1,6 @@
 # Release build image for Silo FFmpeg targeting Debian Trixie (matching silo-server runtime).
 # Produces /opt/silo-ffmpeg/{bin,lib,share} compiled with Clang CUDA-LLVM. The binaries are
-# GPL-3.0-or-later (--enable-gpl --enable-version3); see LICENSE.md. libplacebo v7.387.0 and
+# GPL-3.0-or-later (--enable-gpl --enable-version3); see LICENSE.md. libplacebo v7.360.1 and
 # a custom PGO+LTO libx264 are statically linked; amd64 also bundles the legacy
 # Intel Media SDK runtime (libmfxhw64.so.1.35) for Gen8-Gen11 Intel QSV alongside Debian
 # Trixie's modern Intel VPL runtime (libmfx-gen1.2). All other media codecs dynamically
@@ -16,9 +16,15 @@ ARG TARGETARCH=amd64
 ARG JELLYFIN_FFMPEG_TAG
 ARG SILO_FFMPEG_VERSION
 ARG FFNVCODEC_TAG=n13.0.19.1
-# FFmpeg 8.1 uses VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME, removed in 1.4.370.
-ARG VULKAN_HEADERS_TAG=v1.4.369
-ARG LIBPLACEBO_TAG=v7.387.0
+# Keep these two together. Radeon tone maps HDR with libplacebo while the other
+# GPUs use the silo_tonemap filters, and 7.360.1 matches them. Later releases
+# map each cone channel and lower the average brightness on purpose, so HDR10+
+# and Dolby Vision come out darker on Radeon alone. Compare the converted
+# picture with silo_tonemap on a Radeon before moving either pin. Vulkan
+# headers must stay below 1.4.370, which dropped the
+# VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME that FFmpeg 8.1 uses.
+ARG VULKAN_HEADERS_TAG=v1.4.355
+ARG LIBPLACEBO_TAG=v7.360.1
 ARG INTEL_MSDK_TAG=intel-mediasdk-22.5.4
 ARG X264_COMMIT=0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee
 
@@ -100,10 +106,12 @@ RUN if [ "${TARGETARCH}" = "amd64" ]; then \
       rm -rf /tmp/msdk /opt/silo-ffmpeg/lib/pkgconfig/libmfxhw64.pc; \
     fi
 
-# Static libplacebo v7.387.0
+# Static libplacebo v7.360.1 (matches jellyfin-ffmpeg 8.1.3). This release
+# names its static build define differently from the one its headers check.
 RUN set -eux; \
     git clone --depth 1 --branch "${LIBPLACEBO_TAG}" --recursive --shallow-submodules \
         https://code.videolan.org/videolan/libplacebo.git /tmp/libplacebo; \
+    sed -i 's/DPL_EXPORT/DPL_STATIC/' /tmp/libplacebo/src/meson.build; \
     meson setup /tmp/libplacebo/build /tmp/libplacebo \
         --prefix=/usr/local \
         --libdir=lib \
