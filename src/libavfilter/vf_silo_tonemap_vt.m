@@ -43,6 +43,8 @@ typedef struct SiloVTRingSlot {
     CVMetalTextureRef out_uv;
 } SiloVTRingSlot;
 
+enum { SILO_TAPS_H_Y, SILO_TAPS_H_C, SILO_TAPS_V_Y, SILO_TAPS_V_C, SILO_TAPS_NB };
+
 typedef struct SiloMitchellParams {
     uint32_t in_w;
     uint32_t in_h;
@@ -57,10 +59,42 @@ typedef struct SiloMitchellParams {
     float    chroma_shift_y;
     float    dv_chroma_dx;
     float    dv_chroma_dy;
+    uint32_t taps_stride_h;          /* floats per weight-table row */
+    uint32_t taps_stride_v;
     uint32_t _pad;
     uint64_t dovi_in_plane_stride;
     uint64_t dovi_h_plane_stride;
 } SiloMitchellParams;
+
+/* Taps one output position needs when resizing in to out. */
+static uint32_t mitchell_taps(uint32_t in, uint32_t out)
+{
+    return (uint32_t)(4.0f * FFMAX((float)in / (float)out, 1.0f)) + 2;
+}
+
+/* One row per output position: the first source index, the tap count, then the
+ * normalized weights. They depend only on the sizes and the chroma siting, so
+ * the kernels read them instead of evaluating the filter for every pixel. */
+static void fill_mitchell_table(float *row, uint32_t stride, uint32_t in, uint32_t out, float shift)
+{
+    const float scale = (float)in / (float)out;
+    const float fs    = FFMAX(scale, 1.0f);
+    const float inv   = 1.0f / fs, rad = 2.0f * fs;
+
+    for (uint32_t i = 0; i < out; i++, row += stride) {
+        const float center = ((float)i + 0.5f) * scale - 0.5f + shift;
+        const int first = (int)ceilf(center - rad);
+        const int count = FFMIN((int)floorf(center + rad) - first + 1, (int)stride - 2);
+        float sum = 0.0f;
+
+        row[0] = (float)first;
+        row[1] = (float)count;
+        for (int k = 0; k < count; k++)
+            sum += row[2 + k] = silo_mitchell_weight((center - (float)(first + k)) * inv);
+        for (int k = 0; k < count; k++)
+            row[2 + k] /= sum;
+    }
+}
 
 extern char ff_vf_silo_tonemap_vt_metallib_data[];
 extern unsigned int ff_vf_silo_tonemap_vt_metallib_len;
@@ -147,6 +181,9 @@ typedef struct SiloTonemapVTContext {
     id<MTLBuffer> horiz_y_buf;
     id<MTLBuffer> horiz_uv_buf;
     id<MTLBuffer> tm_uv_buf;
+    id<MTLBuffer> taps_buf;          /* the four weight tables */
+    size_t taps_off[SILO_TAPS_NB];
+    float taps_shift_x, taps_shift_y;
     id<MTLBuffer> dovi_rgb_buf;
     id<MTLBuffer> dovi_hrgb_buf;
     uint32_t scratch_in_w, scratch_in_h;
@@ -299,7 +336,7 @@ static int init_metal(AVFilterContext *avctx)
         return 0;
 
     av_assert0(sizeof(SiloColorResolved) == 5192);
-    av_assert0(sizeof(SiloMitchellParams) == 72);
+    av_assert0(sizeof(SiloMitchellParams) == 80);
 
     ctx->mtl_device = MTLCreateSystemDefaultDevice();
     if (!ctx->mtl_device) {
@@ -478,6 +515,7 @@ static void release_metal_scratch_buffers(SiloTonemapVTContext *ctx)
     ff_objc_release(&ctx->dovi_hrgb_buf);
     ff_objc_release(&ctx->dovi_rgb_buf);
     ff_objc_release(&ctx->tm_uv_buf);
+    ff_objc_release(&ctx->taps_buf);
     ff_objc_release(&ctx->horiz_uv_buf);
     ff_objc_release(&ctx->horiz_y_buf);
     ctx->scratch_in_w = ctx->scratch_in_h = 0;
@@ -503,10 +541,11 @@ static int ensure_metal_scale_buffers(AVFilterContext *avctx,
 
         uint32_t in_ch  = (ih + 1u) >> 1;
         uint32_t out_cw = (ow + 1u) >> 1;
-        size_t hy_bytes  = (size_t)ow * (size_t)ih * sizeof(float);
-        size_t huv_elems = FFMAX((size_t)ow * (size_t)in_ch, (size_t)out_cw * (size_t)oh);
-        size_t huv_bytes = huv_elems * 2 * sizeof(float);
-        size_t tm_bytes  = (size_t)ow * (size_t)oh * 2 * sizeof(float);
+        size_t hy_bytes  = (size_t)ow * (size_t)ih * sizeof(uint16_t);
+        /* Half pairs from the source, then float pairs for the 4:2:0 pass. */
+        size_t huv_bytes = FFMAX((size_t)ow * (size_t)in_ch * 2 * sizeof(uint16_t),
+                                 (size_t)out_cw * (size_t)oh * 2 * sizeof(float));
+        size_t tm_bytes  = (size_t)ow * (size_t)oh * 2 * sizeof(uint16_t);
 
         ctx->horiz_y_buf  = [ctx->mtl_device newBufferWithLength:hy_bytes  options:MTLResourceStorageModePrivate];
         ctx->horiz_uv_buf = [ctx->mtl_device newBufferWithLength:huv_bytes options:MTLResourceStorageModePrivate];
@@ -538,6 +577,43 @@ static int ensure_metal_scale_buffers(AVFilterContext *avctx,
         ctx->dovi_h_plane_stride  = h_plane;
     }
 
+    return 0;
+}
+
+static int ensure_mitchell_tables(AVFilterContext *avctx, SiloMitchellParams *mp)
+{
+    SiloTonemapVTContext *ctx = avctx->priv;
+    const uint32_t sh = 2 + FFMAX(mitchell_taps(mp->in_w, mp->out_w), mitchell_taps(mp->in_cw, mp->out_w));
+    const uint32_t sv = 2 + FFMAX(mitchell_taps(mp->in_h, mp->out_h), mitchell_taps(mp->in_ch, mp->out_h));
+    const size_t w = (size_t)sh * mp->out_w, h = (size_t)sv * mp->out_h;
+    int ret;
+
+    mp->taps_stride_h = sh;
+    mp->taps_stride_v = sv;
+    if (ctx->taps_buf && ctx->taps_shift_x == mp->chroma_shift_x && ctx->taps_shift_y == mp->chroma_shift_y)
+        return 0;
+
+    /* Frames in flight still read the old tables. */
+    ret = drain_all_ring_slots(avctx);
+    if (ret < 0)
+        return ret;
+    ff_objc_release(&ctx->taps_buf);
+    ctx->taps_buf = [ctx->mtl_device newBufferWithLength:2 * sizeof(float) * (w + h)
+                                                 options:MTLResourceStorageModeShared];
+    if (!ctx->taps_buf)
+        return AVERROR(ENOMEM);
+
+    float *base = ctx->taps_buf.contents;
+    ctx->taps_off[SILO_TAPS_H_Y] = 0;
+    ctx->taps_off[SILO_TAPS_H_C] = w * sizeof(float);
+    ctx->taps_off[SILO_TAPS_V_Y] = 2 * w * sizeof(float);
+    ctx->taps_off[SILO_TAPS_V_C] = (2 * w + h) * sizeof(float);
+    fill_mitchell_table(base,             sh, mp->in_w,  mp->out_w, 0.0f);
+    fill_mitchell_table(base + w,         sh, mp->in_cw, mp->out_w, mp->chroma_shift_x);
+    fill_mitchell_table(base + 2 * w,     sv, mp->in_h,  mp->out_h, 0.0f);
+    fill_mitchell_table(base + 2 * w + h, sv, mp->in_ch, mp->out_h, mp->chroma_shift_y);
+    ctx->taps_shift_x = mp->chroma_shift_x;
+    ctx->taps_shift_y = mp->chroma_shift_y;
     return 0;
 }
 
@@ -1051,6 +1127,10 @@ static int silo_tonemap_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
 
             output->chroma_location = AVCHROMA_LOC_LEFT;
 
+            err = ensure_mitchell_tables(avctx, &mp);
+            if (err < 0)
+                goto fail;
+
             id<MTLTexture> gamut_tex = ctx->dummy_gamut_tex;
             int need_gamut_gen = 0;
             uint64_t gamut_hash = 0;
@@ -1093,6 +1173,7 @@ static int silo_tonemap_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     [enc setBuffer:ctx->dovi_rgb_buf  offset:0 atIndex:0];
                     [enc setBuffer:ctx->dovi_hrgb_buf offset:0 atIndex:1];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:2];
+                    [enc setBuffer:ctx->taps_buf offset:ctx->taps_off[SILO_TAPS_H_Y] atIndex:3];
                     [enc dispatchThreads:MTLSizeMake(ow, ih, 1) threadsPerThreadgroup:tg];
 
                     [enc setComputePipelineState:ctx->pso_mitchell_v_tm_rgb];
@@ -1100,6 +1181,7 @@ static int silo_tonemap_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     [enc setBuffer:ctx->tm_uv_buf     offset:0 atIndex:1];
                     [enc setBuffer:rs->params_buf     offset:0 atIndex:2];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:3];
+                    [enc setBuffer:ctx->taps_buf offset:ctx->taps_off[SILO_TAPS_V_Y] atIndex:4];
                     [enc setTexture:out_y_tex atIndex:0];
                     [enc setTexture:gamut_tex atIndex:1];
                     [enc dispatchThreads:MTLSizeMake(ow, oh, 1) threadsPerThreadgroup:tg];
@@ -1108,12 +1190,14 @@ static int silo_tonemap_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     [enc setTexture:in_y_tex atIndex:0];
                     [enc setBuffer:ctx->horiz_y_buf offset:0 atIndex:0];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:1];
+                    [enc setBuffer:ctx->taps_buf offset:ctx->taps_off[SILO_TAPS_H_Y] atIndex:2];
                     [enc dispatchThreads:MTLSizeMake(ow, ih, 1) threadsPerThreadgroup:tg];
 
                     [enc setComputePipelineState:ctx->pso_mitchell_h_uv];
                     [enc setTexture:in_uv_tex atIndex:0];
                     [enc setBuffer:ctx->horiz_uv_buf offset:0 atIndex:0];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:1];
+                    [enc setBuffer:ctx->taps_buf offset:ctx->taps_off[SILO_TAPS_H_C] atIndex:2];
                     [enc dispatchThreads:MTLSizeMake(ow, mp.in_ch, 1) threadsPerThreadgroup:tg];
 
                     [enc setComputePipelineState:ctx->pso_mitchell_v_tm];
@@ -1122,6 +1206,8 @@ static int silo_tonemap_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     [enc setBuffer:ctx->tm_uv_buf    offset:0 atIndex:2];
                     [enc setBuffer:rs->params_buf    offset:0 atIndex:3];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:4];
+                    [enc setBuffer:ctx->taps_buf offset:ctx->taps_off[SILO_TAPS_V_Y] atIndex:5];
+                    [enc setBuffer:ctx->taps_buf offset:ctx->taps_off[SILO_TAPS_V_C] atIndex:6];
                     [enc setTexture:out_y_tex atIndex:0];
                     [enc setTexture:gamut_tex atIndex:1];
                     [enc dispatchThreads:MTLSizeMake(ow, oh, 1) threadsPerThreadgroup:tg];

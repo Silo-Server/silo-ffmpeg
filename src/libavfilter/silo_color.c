@@ -877,6 +877,50 @@ static void build_rgb_to_ycbcr(SiloMatrix mat, SiloRange range, int bit_depth,
     }
 }
 
+/* An RPU whose curves pass every code value through and whose matrices are plain
+ * BT.2020 PQ decodes to the base layer itself. Profile 8.1 files are usually
+ * this: only the per-scene brightness (L1) differs from HDR10. The RPU stores
+ * these values as binary fractions that floats hold exactly, so any difference
+ * is a real colour change and has to be applied. */
+bool silo_dovi_is_bt2020_pq(const SiloFrameColorDesc *desc)
+{
+    static const float ycc[3][3] = {
+        { 9574.0f / 8192.0f,      0.0f,            13802.0f / 8192.0f },
+        { 9574.0f / 8192.0f, -1540.0f / 8192.0f,  -5348.0f / 8192.0f },
+        { 9574.0f / 8192.0f, 17610.0f / 8192.0f,       0.0f          },
+    };
+    static const float lms[3][3] = {
+        { 7222.0f / 16384.0f,  8771.0f / 16384.0f,   390.0f / 16384.0f },
+        { 2654.0f / 16384.0f, 12430.0f / 16384.0f,  1300.0f / 16384.0f },
+        {    0.0f,              422.0f / 16384.0f, 15962.0f / 16384.0f },
+    };
+    static const float offset[3] = { 0.0625f, 0.5f, 0.5f };
+    const SiloDoviParams *dv = &desc->dovi;
+
+    if (desc->src_trc != SILO_TRC_PQ || desc->src_prim != SILO_PRIM_BT2020 ||
+        desc->src_matrix != SILO_MAT_BT2020NC || desc->src_range != SILO_RANGE_LIMITED ||
+        dv->bl_full_range)
+        return false;
+    for (int i = 0; i < 3; i++) {
+        if (dv->ycc_to_rgb_offset[i] != offset[i])
+            return false;
+        for (int j = 0; j < 3; j++) {
+            if (dv->ycc_to_rgb[i][j] != ycc[i][j] || dv->rgb_to_lms[i][j] != lms[i][j])
+                return false;
+        }
+        const SiloDoviComp *comp = &dv->comp[i];
+        if (comp->num_pivots < 2 || comp->pivots[0] > 0.0f ||
+            comp->pivots[comp->num_pivots - 1] < 1.0f - 1e-6f)
+            return false;
+        for (int s = 0; s < comp->num_pivots - 1; s++) {
+            const float *k = comp->poly_coeffs[s];
+            if (comp->method[s] != 0 || k[0] != 0.0f || k[1] != 1.0f || k[2] != 0.0f)
+                return false;
+        }
+    }
+    return true;
+}
+
 void silo_color_resolve(SiloColorState *st,
                         const SiloFrameColorDesc *desc,
                         SiloColorResolved *r)
@@ -887,7 +931,7 @@ void silo_color_resolve(SiloColorState *st,
     const bool dovi_active = desc->apply_dovi && desc->dovi.active;
     /* All single-layer Dolby Vision RPUs (Profile 5 & Profile 8 with disable_residual_flag)
      * decode via RPU reshaping + ycc_to_rgb + PQ EOTF + dovi_lms2rgb * rgb_to_lms -> BT.2020. */
-    const bool dovi_ipt = dovi_active;
+    const bool dovi_ipt = dovi_active && !silo_dovi_is_bt2020_pq(desc);
 
     r->src_trc = dovi_ipt ? SILO_TRC_DOVI_IPT : desc->src_trc;
     r->src_is_dovi_ipt = dovi_ipt ? 1 : 0;
@@ -902,7 +946,7 @@ void silo_color_resolve(SiloColorState *st,
     SiloPrimariesXY dst_prim_xy = get_primaries_xy(dst_prim);
     /* Mastering display primaries (e.g. P3-D65 inside BT.2020) drive perceptual gamut
      * mapping and HDR10+ maxRGB luminance estimation, matching libplacebo src.hdr.prim. */
-    SiloPrimariesXY gamut_src_xy = (!dovi_ipt && desc->has_mdcv_primaries && primaries_xy_valid(desc->mdcv_prim))
+    SiloPrimariesXY gamut_src_xy = (!dovi_active && desc->has_mdcv_primaries && primaries_xy_valid(desc->mdcv_prim))
                                  ? desc->mdcv_prim : src_prim_xy;
 
     /* LMS / IPT matrices: src_rgb_to_lms uses container primaries; src_lms_to_rgb uses gamut_src_xy */

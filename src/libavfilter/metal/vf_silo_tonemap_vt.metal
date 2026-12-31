@@ -196,12 +196,14 @@ struct SiloMitchellParams {
     float    chroma_shift_y;
     float    dv_chroma_dx;
     float    dv_chroma_dy;
+    uint     taps_stride_h;
+    uint     taps_stride_v;
     uint     _pad;
     uint64_t dovi_in_plane_stride;
     uint64_t dovi_h_plane_stride;
 };
 
-static_assert(sizeof(SiloMitchellParams) == 72, "SiloMitchellParams ABI mismatch");
+static_assert(sizeof(SiloMitchellParams) == 80, "SiloMitchellParams ABI mismatch");
 
 constant bool k_enable_dither [[function_constant(0)]];
 
@@ -892,128 +894,75 @@ static inline float2 trunc_half2(float2 x)
     return as_type<float2>(as_type<uint2>(x) & uint2(0xFFFFE000u));
 }
 
-static inline float mitchell_w_metal(float x)
-{
-    x = fabs(x);
-    if (x < 1.0f)
-        return ((21.0f * x - 36.0f) * x * x + 16.0f) * (1.0f / 18.0f);
-    if (x < 2.0f)
-        return (((-7.0f * x + 36.0f) * x - 60.0f) * x + 32.0f) * (1.0f / 18.0f);
-    return 0.0f;
-}
+/* A weight-table row (see fill_mitchell_table()): first source index, tap count, weights. */
+struct MitchellRow {
+    int first;
+    int count;
+    device const float *w;
+
+    MitchellRow(device const float *table, uint stride, uint pos)
+    {
+        device const float *row = table + size_t(pos) * size_t(stride);
+        first = int(row[0]);
+        count = int(row[1]);
+        w     = row + 2;
+    }
+};
 
 kernel void silo_mitchell_h_y_metal(
     texture2d<float, access::read> in_y [[texture(0)]],
-    device float *dst_hy [[buffer(0)]],
+    device half *dst_hy [[buffer(0)]],
     constant SiloMitchellParams &p [[buffer(1)]],
+    device const float *taps [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    if (gid.x >= p.out_w || gid.y >= p.in_h)
-        return;
-
-    float scale_x = float(p.in_w) / float(p.out_w);
-    float fs_x    = max(scale_x, 1.0f);
-    float inv_fs  = 1.0f / fs_x;
-    float rad     = 2.0f * fs_x;
-    float cx      = (float(gid.x) + 0.5f) * scale_x - 0.5f;
-    int x0        = int(ceil(cx - rad));
-    int x1        = int(floor(cx + rad));
-    int max_x     = int(p.in_w) - 1;
-
-    float sum = 0.0f, wsum = 0.0f;
-    for (int ix = x0; ix <= x1; ix++) {
-        float w = mitchell_w_metal((cx - float(ix)) * inv_fs);
-        uint sx = uint(clamp(ix, 0, max_x));
-        float v = in_y.read(uint2(sx, gid.y)).x;
-        sum = fma(w, v, sum);
-        wsum += w;
-    }
-
-    dst_hy[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] =
-        (wsum > 1e-6f) ? trunc_half((sum / wsum) * p.bit_scale) : 0.0f;
+    MitchellRow t(taps, p.taps_stride_h, gid.x);
+    int max_x = int(p.in_w) - 1;
+    float sum = 0.0f;
+    for (int k = 0; k < t.count; k++)
+        sum = fma(t.w[k], in_y.read(uint2(uint(clamp(t.first + k, 0, max_x)), gid.y)).x, sum);
+    dst_hy[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = half(trunc_half(sum * p.bit_scale));
 }
 
 kernel void silo_mitchell_h_uv_metal(
     texture2d<float, access::read> in_uv [[texture(0)]],
-    device float2 *dst_huv [[buffer(0)]],
+    device half2 *dst_huv [[buffer(0)]],
     constant SiloMitchellParams &p [[buffer(1)]],
+    device const float *taps [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    if (gid.x >= p.out_w || gid.y >= p.in_ch)
-        return;
-
-    float scale_x = float(p.in_cw) / float(p.out_w);
-    float fs_x    = max(scale_x, 1.0f);
-    float inv_fs  = 1.0f / fs_x;
-    float rad     = 2.0f * fs_x;
-    float ccx     = (float(gid.x) + 0.5f) * scale_x - 0.5f + p.chroma_shift_x;
-    int x0        = int(ceil(ccx - rad));
-    int x1        = int(floor(ccx + rad));
-    int max_x     = int(p.in_cw) - 1;
-
-    float2 sum = float2(0.0f, 0.0f);
-    float wsum = 0.0f;
-    for (int ix = x0; ix <= x1; ix++) {
-        float w = mitchell_w_metal((ccx - float(ix)) * inv_fs);
-        uint sx = uint(clamp(ix, 0, max_x));
-        float2 c = in_uv.read(uint2(sx, gid.y)).xy;
-        sum = fma(float2(w, w), c, sum);
-        wsum += w;
-    }
-
-    float inv = (wsum > 1e-6f) ? (p.bit_scale / wsum) : 0.0f;
-    dst_huv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = trunc_half2(sum * inv);
+    MitchellRow t(taps, p.taps_stride_h, gid.x);
+    int max_x = int(p.in_cw) - 1;
+    float2 sum = float2(0.0f);
+    for (int k = 0; k < t.count; k++)
+        sum = fma(float2(t.w[k]), in_uv.read(uint2(uint(clamp(t.first + k, 0, max_x)), gid.y)).xy, sum);
+    dst_huv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = half2(trunc_half2(sum * p.bit_scale));
 }
 
 kernel void silo_mitchell_v_tonemap_444_metal(
-    device const float *src_hy [[buffer(0)]],
-    device const float2 *src_huv [[buffer(1)]],
-    device float2 *dst_tm_uv [[buffer(2)]],
+    device const half *src_hy [[buffer(0)]],
+    device const half2 *src_huv [[buffer(1)]],
+    device half2 *dst_tm_uv [[buffer(2)]],
     constant SiloColorResolved &r [[buffer(3)]],
     constant SiloMitchellParams &p [[buffer(4)]],
+    device const float *taps_y [[buffer(5)]],
+    device const float *taps_c [[buffer(6)]],
     texture2d<float, access::write> out_y [[texture(0)]],
     texture3d<float, access::sample> gamut_lut [[texture(1)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    if (gid.x >= p.out_w || gid.y >= p.out_h)
-        return;
+    MitchellRow ty(taps_y, p.taps_stride_v, gid.y);
+    int max_y = int(p.in_h) - 1;
+    float y_val = 0.0f;
+    for (int k = 0; k < ty.count; k++)
+        y_val = fma(ty.w[k], float(src_hy[size_t(clamp(ty.first + k, 0, max_y)) * size_t(p.out_w) + size_t(gid.x)]), y_val);
 
-    float scale_y = float(p.in_h) / float(p.out_h);
-    float fs_y    = max(scale_y, 1.0f);
-    float inv_fsy = 1.0f / fs_y;
-    float rad_y   = 2.0f * fs_y;
-    float cy      = (float(gid.y) + 0.5f) * scale_y - 0.5f;
-    int y0        = int(ceil(cy - rad_y));
-    int y1        = int(floor(cy + rad_y));
-    int max_y     = int(p.in_h) - 1;
-
-    float sum_y = 0.0f, wsum_y = 0.0f;
-    for (int iy = y0; iy <= y1; iy++) {
-        float w = mitchell_w_metal((cy - float(iy)) * inv_fsy);
-        int sy = clamp(iy, 0, max_y);
-        sum_y = fma(w, src_hy[size_t(sy) * size_t(p.out_w) + size_t(gid.x)], sum_y);
-        wsum_y += w;
-    }
-    float y_val = (wsum_y > 1e-6f) ? (sum_y / wsum_y) : 0.0f;
-
-    float scale_cy = float(p.in_ch) / float(p.out_h);
-    float fs_cy    = max(scale_cy, 1.0f);
-    float inv_fscy = 1.0f / fs_cy;
-    float rad_cy   = 2.0f * fs_cy;
-    float ccy      = (float(gid.y) + 0.5f) * scale_cy - 0.5f + p.chroma_shift_y;
-    int cy0        = int(ceil(ccy - rad_cy));
-    int cy1        = int(floor(ccy + rad_cy));
-    int max_cy     = int(p.in_ch) - 1;
-
-    float2 sum_c = float2(0.0f, 0.0f);
-    float wsum_c = 0.0f;
-    for (int iy = cy0; iy <= cy1; iy++) {
-        float w = mitchell_w_metal((ccy - float(iy)) * inv_fscy);
-        int sy = clamp(iy, 0, max_cy);
-        sum_c = fma(float2(w, w), src_huv[size_t(sy) * size_t(p.out_w) + size_t(gid.x)], sum_c);
-        wsum_c += w;
-    }
-    float2 uv_val = (wsum_c > 1e-6f) ? trunc_half2(sum_c / wsum_c) : float2(0.5f, 0.5f);
+    MitchellRow tc(taps_c, p.taps_stride_v, gid.y);
+    int max_cy = int(p.in_ch) - 1;
+    float2 uv_val = float2(0.0f);
+    for (int k = 0; k < tc.count; k++)
+        uv_val = fma(float2(tc.w[k]), float2(src_huv[size_t(clamp(tc.first + k, 0, max_cy)) * size_t(p.out_w) + size_t(gid.x)]), uv_val);
+    uv_val = trunc_half2(uv_val);
     y_val = trunc_half(y_val);
 
     float3 out_yuv = eval_ycbcr_metal(r, gamut_lut, y_val, uv_val.x, uv_val.y);
@@ -1022,11 +971,11 @@ kernel void silo_mitchell_v_tonemap_444_metal(
         y_out = saturate(y_out + float(bayer_offset(gid.x, gid.y)));
 
     out_y.write(float4(y_out, 0.0f, 0.0f, 1.0f), gid);
-    dst_tm_uv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = trunc_half2(out_yuv.yz);
+    dst_tm_uv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = half2(trunc_half2(out_yuv.yz));
 }
 
 kernel void silo_chroma_h_mitchell_420_metal(
-    device const float2 *src_uv [[buffer(0)]],
+    device const half2 *src_uv [[buffer(0)]],
     device float2 *dst_uv_h [[buffer(1)]],
     constant SiloMitchellParams &p [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]])
@@ -1039,16 +988,16 @@ kernel void silo_chroma_h_mitchell_420_metal(
     const float w2 =   8.0f / 288.0f;
     const float w3 =  -5.0f / 288.0f;
 
-    device const float2 *row = src_uv + size_t(gid.y) * size_t(p.out_w);
+    device const half2 *row = src_uv + size_t(gid.y) * size_t(p.out_w);
     int x = int(gid.x) * 2;
     int max_x = int(p.out_w) - 1;
-    float2 xm3 = row[clamp(x - 3, 0, max_x)];
-    float2 xm2 = row[clamp(x - 2, 0, max_x)];
-    float2 xm1 = row[clamp(x - 1, 0, max_x)];
-    float2 x0  = row[clamp(x,     0, max_x)];
-    float2 xp1 = row[clamp(x + 1, 0, max_x)];
-    float2 xp2 = row[clamp(x + 2, 0, max_x)];
-    float2 xp3 = row[clamp(x + 3, 0, max_x)];
+    float2 xm3 = float2(row[clamp(x - 3, 0, max_x)]);
+    float2 xm2 = float2(row[clamp(x - 2, 0, max_x)]);
+    float2 xm1 = float2(row[clamp(x - 1, 0, max_x)]);
+    float2 x0  = float2(row[clamp(x,     0, max_x)]);
+    float2 xp1 = float2(row[clamp(x + 1, 0, max_x)]);
+    float2 xp2 = float2(row[clamp(x + 2, 0, max_x)]);
+    float2 xp3 = float2(row[clamp(x + 3, 0, max_x)]);
 
     dst_uv_h[size_t(gid.y) * size_t(p.out_cw) + size_t(gid.x)] =
         w0 * x0 + w1 * (xm1 + xp1) + w2 * (xm2 + xp2) + w3 * (xm3 + xp3);
@@ -1129,78 +1078,46 @@ kernel void silo_mitchell_h_rgb_metal(
     device const float *src_rgb [[buffer(0)]],
     device float *dst_hrgb [[buffer(1)]],
     constant SiloMitchellParams &p [[buffer(2)]],
+    device const float *taps [[buffer(3)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    if (gid.x >= p.out_w || gid.y >= p.in_h)
-        return;
-
-    float scale_x = float(p.in_w) / float(p.out_w);
-    float fs_x    = max(scale_x, 1.0f);
-    float inv_fs  = 1.0f / fs_x;
-    float rad     = 2.0f * fs_x;
-    float cx      = (float(gid.x) + 0.5f) * scale_x - 0.5f;
-    int x0        = int(ceil(cx - rad));
-    int x1        = int(floor(cx + rad));
-    int max_x     = int(p.in_w) - 1;
-
+    MitchellRow t(taps, p.taps_stride_h, gid.x);
+    int max_x = int(p.in_w) - 1;
     size_t ips = size_t(p.dovi_in_plane_stride);
     size_t row = size_t(gid.y) * size_t(p.in_w);
-    float sr = 0.0f, sg = 0.0f, sb = 0.0f, wsum = 0.0f;
-    for (int ix = x0; ix <= x1; ix++) {
-        float w = mitchell_w_metal((cx - float(ix)) * inv_fs);
-        size_t sidx = row + size_t(clamp(ix, 0, max_x));
-        sr = fma(w, src_rgb[sidx],           sr);
-        sg = fma(w, src_rgb[ips + sidx],     sg);
-        sb = fma(w, src_rgb[2 * ips + sidx], sb);
-        wsum += w;
+    float3 sum = float3(0.0f);
+    for (int k = 0; k < t.count; k++) {
+        size_t s = row + size_t(clamp(t.first + k, 0, max_x));
+        sum = fma(float3(t.w[k]), float3(src_rgb[s], src_rgb[ips + s], src_rgb[2 * ips + s]), sum);
     }
 
-    float inv = (wsum > 1e-6f) ? (1.0f / wsum) : 0.0f;
     size_t hps = size_t(p.dovi_h_plane_stride);
     size_t dst_idx = size_t(gid.y) * size_t(p.out_w) + size_t(gid.x);
-    dst_hrgb[dst_idx]           = sr * inv;
-    dst_hrgb[hps + dst_idx]     = sg * inv;
-    dst_hrgb[2 * hps + dst_idx] = sb * inv;
+    dst_hrgb[dst_idx]           = sum.x;
+    dst_hrgb[hps + dst_idx]     = sum.y;
+    dst_hrgb[2 * hps + dst_idx] = sum.z;
 }
 
 kernel void silo_mitchell_v_tonemap_rgb_metal(
     device const float *src_hrgb [[buffer(0)]],
-    device float2 *dst_tm_uv [[buffer(1)]],
+    device half2 *dst_tm_uv [[buffer(1)]],
     constant SiloColorResolved &r [[buffer(2)]],
     constant SiloMitchellParams &p [[buffer(3)]],
+    device const float *taps [[buffer(4)]],
     texture2d<float, access::write> out_y [[texture(0)]],
     texture3d<float, access::sample> gamut_lut [[texture(1)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    if (gid.x >= p.out_w || gid.y >= p.out_h)
-        return;
-
-    float scale_y = float(p.in_h) / float(p.out_h);
-    float fs_y    = max(scale_y, 1.0f);
-    float inv_fsy = 1.0f / fs_y;
-    float rad_y   = 2.0f * fs_y;
-    float cy      = (float(gid.y) + 0.5f) * scale_y - 0.5f;
-    int y0        = int(ceil(cy - rad_y));
-    int y1        = int(floor(cy + rad_y));
-    int max_y     = int(p.in_h) - 1;
-
+    MitchellRow t(taps, p.taps_stride_v, gid.y);
+    int max_y = int(p.in_h) - 1;
     size_t hps = size_t(p.dovi_h_plane_stride);
-    float sr = 0.0f, sg = 0.0f, sb = 0.0f, wsum = 0.0f;
-    for (int iy = y0; iy <= y1; iy++) {
-        float w = mitchell_w_metal((cy - float(iy)) * inv_fsy);
-        size_t sidx = size_t(clamp(iy, 0, max_y)) * size_t(p.out_w) + size_t(gid.x);
-        sr = fma(w, src_hrgb[sidx],           sr);
-        sg = fma(w, src_hrgb[hps + sidx],     sg);
-        sb = fma(w, src_hrgb[2 * hps + sidx], sb);
-        wsum += w;
+    float3 sum = float3(0.0f);
+    for (int k = 0; k < t.count; k++) {
+        size_t s = size_t(clamp(t.first + k, 0, max_y)) * size_t(p.out_w) + size_t(gid.x);
+        sum = fma(float3(t.w[k]), float3(src_hrgb[s], src_hrgb[hps + s], src_hrgb[2 * hps + s]), sum);
     }
 
-    float inv = (wsum > 1e-6f) ? (1.0f / wsum) : 0.0f;
-    float3 rgb10k = float3(
-        pq_eotf_10k(sr * inv),
-        pq_eotf_10k(sg * inv),
-        pq_eotf_10k(sb * inv)
-    );
+    float3 rgb10k = float3(pq_eotf_10k(sum.x), pq_eotf_10k(sum.y), pq_eotf_10k(sum.z));
     float3 lms10k = mat3_apply_c(r.src_rgb_to_lms, rgb10k);
     float3 out_yuv = eval_from_lms10k_metal(r, lms10k, gamut_lut);
 
@@ -1209,5 +1126,5 @@ kernel void silo_mitchell_v_tonemap_rgb_metal(
         y_out = saturate(y_out + float(bayer_offset(gid.x, gid.y)));
 
     out_y.write(float4(y_out, 0.0f, 0.0f, 1.0f), gid);
-    dst_tm_uv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = trunc_half2(out_yuv.yz);
+    dst_tm_uv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = half2(trunc_half2(out_yuv.yz));
 }

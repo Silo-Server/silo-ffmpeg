@@ -927,7 +927,8 @@ static int get_or_build_lut(AVFilterContext *ctx, const SiloFrameColorDesc *desc
     /* Match silo_color_resolve(). The RPU profile field is not the
      * container's Dolby Vision profile number. */
     const int is_dovi_pq_rgb_in = s->use_mitchell_scaled && !s->balanced &&
-                                  desc->apply_dovi && desc->dovi.active;
+                                  desc->apply_dovi && desc->dovi.active &&
+                                  !silo_dovi_is_bt2020_pq(desc);
 
     for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++) {
         SiloLutCacheEntry *e = &s->cache[i];
