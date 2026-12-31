@@ -249,6 +249,57 @@ done
 test -s "$tmp/seek.mp4"
 cmp "$tmp/seek.mp4" "$tmp/seek.mkv"
 
+# Some virtual Mac runners list VideoToolbox but cannot start a session.
+if [[ $(uname -s) == Darwin ]] && "$ffmpeg" -hide_banner -hwaccels | grep -qx videotoolbox; then
+    vt=(-threads 8 -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld)
+    if "$ffmpeg" -v verbose "${vt[@]}" -i "$tmp/reorder.mp4" -frames:v 1 \
+        -vf hwdownload,format=nv12 -f null - 2>"$tmp/vt.log"; then
+        # Each callback must fill its own picture: reordered hardware output
+        # has to match software decoding, delayed last pictures included.
+        for hw in software hardware; do
+            args=()
+            [[ $hw == hardware ]] && args=("${vt[@]}")
+            "$ffmpeg" -v error ${args[@]+"${args[@]}"} -i "$tmp/reorder.mp4" \
+                -vf "$([[ $hw == hardware ]] && echo hwdownload,)format=nv12" \
+                -fps_mode passthrough -f framemd5 "$tmp/$hw.md5"
+        done
+        cmp "$tmp/software.md5" "$tmp/hardware.md5"
+
+        # Damage the packet immediately before a non-IDR recovery picture.
+        # A late restart used to discard the next GOP's reference frame.
+        "$ffmpeg" -v error -f lavfi -i testsrc2=size=1920x1080:rate=30:duration=5 \
+            -c:v libx264 -preset veryfast -threads 4 -g 30 -bf 3 \
+            -x264-params open-gop=1:b-adapt=0:scenecut=0 "$tmp/open.mp4"
+        "$ffprobe" -v error -show_packets -show_entries packet=pos,size,flags \
+            -of json "$tmp/open.mp4" > "$tmp/packets.json"
+        python3 - "$tmp" <<'PYVT'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+packets = json.loads((root / "packets.json").read_text())["packets"]
+keys = [i for i, packet in enumerate(packets) if "K" in packet["flags"]]
+packet = packets[keys[2] - 1]
+pos, size = int(packet["pos"]), int(packet["size"])
+assert size > 40
+data = bytearray((root / "open.mp4").read_bytes())
+data[pos + 40:pos + size] = bytes(size - 40)
+(root / "broken.mp4").write_bytes(data)
+PYVT
+        # Download only the recovered GOP. Hashing earlier frames can slow
+        # packet submission enough to hide the late callback.
+        for clip in open broken; do
+            "$ffmpeg" -v error "${vt[@]}" -i "$tmp/$clip.mp4" \
+                -vf "select='gte(t,2.2)*lt(t,3)',hwdownload,format=nv12" \
+                -fps_mode passthrough -f framemd5 "$tmp/$clip.md5" 2>"$tmp/$clip.log"
+        done
+        test "$(grep -c '^0,' "$tmp/open.md5")" -eq 24
+        cmp "$tmp/open.md5" "$tmp/broken.md5"
+    else
+        grep -Eq 'Failed setup for format videotoolbox|No device available for decoder|VideoToolbox session not available' "$tmp/vt.log" ||
+            { cat "$tmp/vt.log" >&2; exit 1; }
+        echo "VideoToolbox decode tests skipped: no usable hardware decoder"
+    fi
+fi
+
 # A second track may lack a sync sample at the first seek. The MOV
 # demuxer can report success without moving that track's cursor.
 "$ffmpeg" -v error -i "$tmp/reorder.mp4" -ss 0.3 -i "$tmp/reorder.mp4" \
