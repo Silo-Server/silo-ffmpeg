@@ -336,7 +336,7 @@ static int init_metal(AVFilterContext *avctx)
         return 0;
 
     av_assert0(sizeof(SiloColorResolved) == 5192);
-    av_assert0(sizeof(SiloMitchellParams) == 72);
+    av_assert0(sizeof(SiloMitchellParams) == 80);
 
     ctx->mtl_device = MTLCreateSystemDefaultDevice();
     if (!ctx->mtl_device) {
