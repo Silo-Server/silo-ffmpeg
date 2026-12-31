@@ -254,6 +254,17 @@ if [[ $(uname -s) == Darwin ]] && "$ffmpeg" -hide_banner -hwaccels | grep -qx vi
     vt=(-threads 8 -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld)
     if "$ffmpeg" -v verbose "${vt[@]}" -i "$tmp/reorder.mp4" -frames:v 1 \
         -vf hwdownload,format=nv12 -f null - 2>"$tmp/vt.log"; then
+        # Each callback must fill its own picture: reordered hardware output
+        # has to match software decoding, delayed last pictures included.
+        for hw in software hardware; do
+            args=()
+            [[ $hw == hardware ]] && args=("${vt[@]}")
+            "$ffmpeg" -v error ${args[@]+"${args[@]}"} -i "$tmp/reorder.mp4" \
+                -vf "$([[ $hw == hardware ]] && echo hwdownload,)format=nv12" \
+                -fps_mode passthrough -f framemd5 "$tmp/$hw.md5"
+        done
+        cmp "$tmp/software.md5" "$tmp/hardware.md5"
+
         # Damage the packet immediately before a non-IDR recovery picture.
         # A late restart used to discard the next GOP's reference frame.
         "$ffmpeg" -v error -f lavfi -i testsrc2=size=1920x1080:rate=30:duration=5 \
@@ -285,6 +296,7 @@ PYVT
     else
         grep -Eq 'Failed setup for format videotoolbox|No device available for decoder|VideoToolbox session not available' "$tmp/vt.log" ||
             { cat "$tmp/vt.log" >&2; exit 1; }
+        echo "VideoToolbox decode tests skipped: no usable hardware decoder"
     fi
 fi
 
