@@ -114,6 +114,99 @@ static void test_color_rehash_and_eval(void)
            "PQ full-range black Y=%.4f diverged from limited %.4f", yof, yo);
 }
 
+static void dovi_base_layer_rpu(SiloFrameColorDesc *desc)
+{
+    static const float ycc[9] = { 9574, 0, 13802, 9574, -1540, -5348, 9574, 17610, 0 };
+    static const float lms[9] = { 7222, 8771, 390, 2654, 12430, 1300, 0, 422, 15962 };
+    SiloDoviParams *dv = &desc->dovi;
+
+    memset(desc, 0, sizeof(*desc));
+    desc->src_trc       = SILO_TRC_PQ;
+    desc->src_prim      = SILO_PRIM_BT2020;
+    desc->src_matrix    = SILO_MAT_BT2020NC;
+    desc->src_range     = SILO_RANGE_LIMITED;
+    desc->src_bit_depth = 10;
+    desc->dst_trc       = SILO_OUT_TRC_BT1886;
+    desc->dst_prim      = SILO_PRIM_BT709;
+    desc->dst_matrix    = SILO_MAT_BT709;
+    desc->dst_range     = SILO_RANGE_LIMITED;
+    desc->curve         = SILO_TM_BT2390;
+    desc->gamut_mode    = SILO_GAMUT_PERCEPTUAL;
+    desc->curve_param   = NAN;
+    desc->mdcv_max_nits = 4000.0f;
+    desc->apply_dovi    = 1;
+    dv->active        = 1;
+    dv->profile       = 1;
+    dv->source_max_pq = 3696.0f / 4095.0f;
+    dv->l1_max_pq     = 3079.0f / 4095.0f;
+    dv->l1_avg_pq     = 1229.0f / 4095.0f;
+    dv->ycc_to_rgb_offset[0] = 0.0625f;
+    dv->ycc_to_rgb_offset[1] = dv->ycc_to_rgb_offset[2] = 0.5f;
+    for (int i = 0; i < 9; i++) {
+        dv->ycc_to_rgb[i / 3][i % 3] = ycc[i] / 8192.0f;
+        dv->rgb_to_lms[i / 3][i % 3] = lms[i] / 16384.0f;
+    }
+    for (int c = 0; c < 3; c++) {
+        dv->comp[c].num_pivots = 2;
+        dv->comp[c].pivots[1] = 1.0f;
+        dv->comp[c].poly_coeffs[0][1] = 1.0f;
+    }
+}
+
+/* An RPU that leaves the BT.2020 PQ base layer alone may skip the reshape, but
+ * only then, and the picture must stay the one the reshape makes. */
+static void test_dovi_base_layer_rpu(void)
+{
+    SiloColorState st;
+    SiloFrameColorDesc desc, other;
+    SiloColorResolved plain, reshaped, r;
+
+    silo_color_state_init(&st);
+    dovi_base_layer_rpu(&desc);
+    silo_color_resolve(&st, &desc, &plain);
+    EXPECT(!plain.src_is_dovi_ipt, "a pass-through RPU must not take the reshape path");
+
+    other = desc;
+    other.apply_dovi = 0;
+    silo_color_resolve(&st, &other, &r);
+    EXPECT(memcmp(r.eetf_lut, plain.eetf_lut, sizeof(r.eetf_lut)) != 0,
+           "a pass-through RPU must keep its scene brightness");
+
+    /* The same RPU nudged just past the tolerance goes through the reshape. */
+    other = desc;
+    other.dovi.comp[0].poly_coeffs[0][2] = 2e-6f;
+    silo_color_resolve(&st, &other, &reshaped);
+    EXPECT(reshaped.src_is_dovi_ipt, "a curve that changes the signal must be applied");
+    float worst = 0.0f;
+    for (int y = 64; y <= 940; y += 73)
+        for (int cb = 384; cb <= 640; cb += 32)
+            for (int cr = 384; cr <= 640; cr += 32) {
+                float a[3], b[3];
+                silo_color_eval_ycbcr(&plain, y / 1023.0f, cb / 1023.0f, cr / 1023.0f, &a[0], &a[1], &a[2]);
+                silo_color_eval_ycbcr(&reshaped, y / 1023.0f, cb / 1023.0f, cr / 1023.0f, &b[0], &b[1], &b[2]);
+                for (int i = 0; i < 3; i++)
+                    worst = fmaxf(worst, fabsf(a[i] - b[i]));
+            }
+    EXPECT(worst < 1.0f / 255.0f, "pass-through and reshaped pictures differ by %.4f of 255", worst * 255.0f);
+
+    other = desc;
+    other.src_trc = SILO_TRC_HLG;
+    silo_color_resolve(&st, &other, &r);
+    EXPECT(r.src_is_dovi_ipt, "an RPU over an HLG base must be applied");
+    other = desc;
+    other.src_range = SILO_RANGE_FULL;
+    silo_color_resolve(&st, &other, &r);
+    EXPECT(r.src_is_dovi_ipt, "an RPU over a full-range base must be applied");
+    other = desc;
+    other.dovi.comp[1].method[0] = 1;
+    silo_color_resolve(&st, &other, &r);
+    EXPECT(r.src_is_dovi_ipt, "an MMR curve must be applied");
+    other = desc;
+    other.dovi.ycc_to_rgb[0][2] += 0.01f;
+    silo_color_resolve(&st, &other, &r);
+    EXPECT(r.src_is_dovi_ipt, "a different colour matrix must be applied");
+}
+
 static void test_scale_kernels(void)
 {
     /* Exact support radii */
@@ -244,6 +337,7 @@ int main(void)
 {
     test_abi_layout();
     test_color_rehash_and_eval();
+    test_dovi_base_layer_rpu();
     test_scale_kernels();
 #ifdef SILO_UNIT_WITH_FFMPEG
     test_scale_dims_and_options();

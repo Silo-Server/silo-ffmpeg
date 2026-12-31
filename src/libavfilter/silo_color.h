@@ -279,6 +279,8 @@ typedef struct SiloColorState {
 void silo_color_state_init(SiloColorState *st);
 
 /* Resolves metadata, matrices, tone-map EETF LUT, perceptual hue table, and hash. */
+bool silo_dovi_is_bt2020_pq(const SiloFrameColorDesc *desc);
+
 void silo_color_resolve(SiloColorState *st,
                         const SiloFrameColorDesc *desc,
                         SiloColorResolved *out);
