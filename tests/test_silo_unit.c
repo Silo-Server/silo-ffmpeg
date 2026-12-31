@@ -166,11 +166,14 @@ static void test_dovi_base_layer_rpu(void)
     silo_color_resolve(&st, &desc, &plain);
     EXPECT(!plain.src_is_dovi_ipt, "a pass-through RPU must not take the reshape path");
 
+    EXPECT(fabsf(plain.tm_input_max_pq - desc.dovi.l1_max_pq) < 1e-6f,
+           "a pass-through RPU must tone-map from its scene peak, got %.6f", plain.tm_input_max_pq);
+
     other = desc;
-    other.apply_dovi = 0;
+    other.dovi.l1_max_pq = 2081.0f / 4095.0f;
     silo_color_resolve(&st, &other, &r);
-    EXPECT(memcmp(r.eetf_lut, plain.eetf_lut, sizeof(r.eetf_lut)) != 0,
-           "a pass-through RPU must keep its scene brightness");
+    EXPECT(r.hash != plain.hash && memcmp(r.eetf_lut, plain.eetf_lut, sizeof(r.eetf_lut)) != 0,
+           "a new scene peak must give a new curve and cache key");
 
     /* The same RPU nudged just past the tolerance goes through the reshape. */
     other = desc;
@@ -179,8 +182,8 @@ static void test_dovi_base_layer_rpu(void)
     EXPECT(reshaped.src_is_dovi_ipt, "a curve that changes the signal must be applied");
     float worst = 0.0f;
     for (int y = 64; y <= 940; y += 73)
-        for (int cb = 384; cb <= 640; cb += 32)
-            for (int cr = 384; cr <= 640; cr += 32) {
+        for (int cb = 64; cb <= 960; cb += 64)
+            for (int cr = 64; cr <= 960; cr += 64) {
                 float a[3], b[3];
                 silo_color_eval_ycbcr(&plain, y / 1023.0f, cb / 1023.0f, cr / 1023.0f, &a[0], &a[1], &a[2]);
                 silo_color_eval_ycbcr(&reshaped, y / 1023.0f, cb / 1023.0f, cr / 1023.0f, &b[0], &b[1], &b[2]);
@@ -201,10 +204,15 @@ static void test_dovi_base_layer_rpu(void)
     other.dovi.comp[1].method[0] = 1;
     silo_color_resolve(&st, &other, &r);
     EXPECT(r.src_is_dovi_ipt, "an MMR curve must be applied");
+    /* One step of the RPU's own precision is already a different picture. */
     other = desc;
-    other.dovi.ycc_to_rgb[0][2] += 0.01f;
+    other.dovi.ycc_to_rgb[0][2] += 1.0f / 8192.0f;
     silo_color_resolve(&st, &other, &r);
-    EXPECT(r.src_is_dovi_ipt, "a different colour matrix must be applied");
+    EXPECT(r.src_is_dovi_ipt, "a different YCbCr matrix must be applied");
+    other = desc;
+    other.dovi.rgb_to_lms[0][0] -= 1.0f / 16384.0f;
+    silo_color_resolve(&st, &other, &r);
+    EXPECT(r.src_is_dovi_ipt, "a different LMS matrix must be applied");
 }
 
 static void test_scale_kernels(void)

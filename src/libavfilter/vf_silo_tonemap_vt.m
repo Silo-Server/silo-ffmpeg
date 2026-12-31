@@ -59,7 +59,9 @@ typedef struct SiloMitchellParams {
     float    chroma_shift_y;
     float    dv_chroma_dx;
     float    dv_chroma_dy;
-    uint32_t taps_stride;            /* floats per weight-table row */
+    uint32_t taps_stride_h;          /* floats per weight-table row */
+    uint32_t taps_stride_v;
+    uint32_t _pad;
     uint64_t dovi_in_plane_stride;
     uint64_t dovi_h_plane_stride;
 } SiloMitchellParams;
@@ -581,13 +583,13 @@ static int ensure_metal_scale_buffers(AVFilterContext *avctx,
 static int ensure_mitchell_tables(AVFilterContext *avctx, SiloMitchellParams *mp)
 {
     SiloTonemapVTContext *ctx = avctx->priv;
-    uint32_t stride = 2 + FFMAX(FFMAX(mitchell_taps(mp->in_w,  mp->out_w),
-                                      mitchell_taps(mp->in_h,  mp->out_h)),
-                                FFMAX(mitchell_taps(mp->in_cw, mp->out_w),
-                                      mitchell_taps(mp->in_ch, mp->out_h)));
+    const uint32_t sh = 2 + FFMAX(mitchell_taps(mp->in_w, mp->out_w), mitchell_taps(mp->in_cw, mp->out_w));
+    const uint32_t sv = 2 + FFMAX(mitchell_taps(mp->in_h, mp->out_h), mitchell_taps(mp->in_ch, mp->out_h));
+    const size_t w = (size_t)sh * mp->out_w, h = (size_t)sv * mp->out_h;
     int ret;
 
-    mp->taps_stride = stride;
+    mp->taps_stride_h = sh;
+    mp->taps_stride_v = sv;
     if (ctx->taps_buf && ctx->taps_shift_x == mp->chroma_shift_x && ctx->taps_shift_y == mp->chroma_shift_y)
         return 0;
 
@@ -596,21 +598,20 @@ static int ensure_mitchell_tables(AVFilterContext *avctx, SiloMitchellParams *mp
     if (ret < 0)
         return ret;
     ff_objc_release(&ctx->taps_buf);
-    ctx->taps_buf = [ctx->mtl_device newBufferWithLength:2 * sizeof(float) * stride * ((size_t)mp->out_w + mp->out_h)
+    ctx->taps_buf = [ctx->mtl_device newBufferWithLength:2 * sizeof(float) * (w + h)
                                                  options:MTLResourceStorageModeShared];
     if (!ctx->taps_buf)
         return AVERROR(ENOMEM);
 
-    const size_t w = (size_t)stride * mp->out_w, h = (size_t)stride * mp->out_h;
     float *base = ctx->taps_buf.contents;
     ctx->taps_off[SILO_TAPS_H_Y] = 0;
     ctx->taps_off[SILO_TAPS_H_C] = w * sizeof(float);
     ctx->taps_off[SILO_TAPS_V_Y] = 2 * w * sizeof(float);
     ctx->taps_off[SILO_TAPS_V_C] = (2 * w + h) * sizeof(float);
-    fill_mitchell_table(base,             stride, mp->in_w,  mp->out_w, 0.0f);
-    fill_mitchell_table(base + w,         stride, mp->in_cw, mp->out_w, mp->chroma_shift_x);
-    fill_mitchell_table(base + 2 * w,     stride, mp->in_h,  mp->out_h, 0.0f);
-    fill_mitchell_table(base + 2 * w + h, stride, mp->in_ch, mp->out_h, mp->chroma_shift_y);
+    fill_mitchell_table(base,             sh, mp->in_w,  mp->out_w, 0.0f);
+    fill_mitchell_table(base + w,         sh, mp->in_cw, mp->out_w, mp->chroma_shift_x);
+    fill_mitchell_table(base + 2 * w,     sv, mp->in_h,  mp->out_h, 0.0f);
+    fill_mitchell_table(base + 2 * w + h, sv, mp->in_ch, mp->out_h, mp->chroma_shift_y);
     ctx->taps_shift_x = mp->chroma_shift_x;
     ctx->taps_shift_y = mp->chroma_shift_y;
     return 0;

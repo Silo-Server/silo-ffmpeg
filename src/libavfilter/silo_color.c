@@ -879,7 +879,9 @@ static void build_rgb_to_ycbcr(SiloMatrix mat, SiloRange range, int bit_depth,
 
 /* An RPU whose curves pass every code value through and whose matrices are plain
  * BT.2020 PQ decodes to the base layer itself. Profile 8.1 files are usually
- * this: only the per-scene brightness (L1) differs from HDR10. */
+ * this: only the per-scene brightness (L1) differs from HDR10. The RPU stores
+ * these values as binary fractions that floats hold exactly, so any difference
+ * is a real colour change and has to be applied. */
 bool silo_dovi_is_bt2020_pq(const SiloFrameColorDesc *desc)
 {
     static const float ycc[3][3] = {
@@ -900,11 +902,10 @@ bool silo_dovi_is_bt2020_pq(const SiloFrameColorDesc *desc)
         dv->bl_full_range)
         return false;
     for (int i = 0; i < 3; i++) {
-        if (fabsf(dv->ycc_to_rgb_offset[i] - offset[i]) > 1e-6f)
+        if (dv->ycc_to_rgb_offset[i] != offset[i])
             return false;
         for (int j = 0; j < 3; j++) {
-            if (fabsf(dv->ycc_to_rgb[i][j] - ycc[i][j]) > 2.0f / 8192.0f ||
-                fabsf(dv->rgb_to_lms[i][j] - lms[i][j]) > 2.0f / 16384.0f)
+            if (dv->ycc_to_rgb[i][j] != ycc[i][j] || dv->rgb_to_lms[i][j] != lms[i][j])
                 return false;
         }
         const SiloDoviComp *comp = &dv->comp[i];
@@ -913,8 +914,7 @@ bool silo_dovi_is_bt2020_pq(const SiloFrameColorDesc *desc)
             return false;
         for (int s = 0; s < comp->num_pivots - 1; s++) {
             const float *k = comp->poly_coeffs[s];
-            if (comp->method[s] != 0 || fabsf(k[0]) > 1e-6f ||
-                fabsf(k[1] - 1.0f) > 1e-6f || fabsf(k[2]) > 1e-6f)
+            if (comp->method[s] != 0 || k[0] != 0.0f || k[1] != 1.0f || k[2] != 0.0f)
                 return false;
         }
     }

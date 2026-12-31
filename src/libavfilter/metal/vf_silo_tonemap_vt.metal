@@ -196,12 +196,14 @@ struct SiloMitchellParams {
     float    chroma_shift_y;
     float    dv_chroma_dx;
     float    dv_chroma_dy;
-    uint     taps_stride;
+    uint     taps_stride_h;
+    uint     taps_stride_v;
+    uint     _pad;
     uint64_t dovi_in_plane_stride;
     uint64_t dovi_h_plane_stride;
 };
 
-static_assert(sizeof(SiloMitchellParams) == 72, "SiloMitchellParams ABI mismatch");
+static_assert(sizeof(SiloMitchellParams) == 80, "SiloMitchellParams ABI mismatch");
 
 constant bool k_enable_dither [[function_constant(0)]];
 
@@ -914,7 +916,7 @@ kernel void silo_mitchell_h_y_metal(
     device const float *taps [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    MitchellRow t(taps, p.taps_stride, gid.x);
+    MitchellRow t(taps, p.taps_stride_h, gid.x);
     int max_x = int(p.in_w) - 1;
     float sum = 0.0f;
     for (int k = 0; k < t.count; k++)
@@ -929,7 +931,7 @@ kernel void silo_mitchell_h_uv_metal(
     device const float *taps [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    MitchellRow t(taps, p.taps_stride, gid.x);
+    MitchellRow t(taps, p.taps_stride_h, gid.x);
     int max_x = int(p.in_cw) - 1;
     float2 sum = float2(0.0f);
     for (int k = 0; k < t.count; k++)
@@ -949,13 +951,13 @@ kernel void silo_mitchell_v_tonemap_444_metal(
     texture3d<float, access::sample> gamut_lut [[texture(1)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    MitchellRow ty(taps_y, p.taps_stride, gid.y);
+    MitchellRow ty(taps_y, p.taps_stride_v, gid.y);
     int max_y = int(p.in_h) - 1;
     float y_val = 0.0f;
     for (int k = 0; k < ty.count; k++)
         y_val = fma(ty.w[k], float(src_hy[size_t(clamp(ty.first + k, 0, max_y)) * size_t(p.out_w) + size_t(gid.x)]), y_val);
 
-    MitchellRow tc(taps_c, p.taps_stride, gid.y);
+    MitchellRow tc(taps_c, p.taps_stride_v, gid.y);
     int max_cy = int(p.in_ch) - 1;
     float2 uv_val = float2(0.0f);
     for (int k = 0; k < tc.count; k++)
@@ -1079,7 +1081,7 @@ kernel void silo_mitchell_h_rgb_metal(
     device const float *taps [[buffer(3)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    MitchellRow t(taps, p.taps_stride, gid.x);
+    MitchellRow t(taps, p.taps_stride_h, gid.x);
     int max_x = int(p.in_w) - 1;
     size_t ips = size_t(p.dovi_in_plane_stride);
     size_t row = size_t(gid.y) * size_t(p.in_w);
@@ -1106,7 +1108,7 @@ kernel void silo_mitchell_v_tonemap_rgb_metal(
     texture3d<float, access::sample> gamut_lut [[texture(1)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    MitchellRow t(taps, p.taps_stride, gid.y);
+    MitchellRow t(taps, p.taps_stride_v, gid.y);
     int max_y = int(p.in_h) - 1;
     size_t hps = size_t(p.dovi_h_plane_stride);
     float3 sum = float3(0.0f);
